@@ -807,6 +807,11 @@ static bool continue_call(const char *endpoint, const char *owner, char **text, 
 	return music_call(endpoint, query, "", text, doc);
 }
 
+// Whether the last request on this thread left a next page behind. A search
+// answer holds about twenty rows, well under the page limit the page uses to
+// guess there is more, so the search screens ask this instead.
+bool ytm_more_pages(void) { return cont_token[0] != '\0'; }
+
 // ---------------------------------------------------------------------------
 // parsing list items
 // ---------------------------------------------------------------------------
@@ -1041,6 +1046,72 @@ typedef struct {
 	int count;
 } playlist_sink_t;
 
+// The first separator YouTube Music writes between parts of a byline: " • " on
+// the phone clients, " · " on some web answers. Returns the length of the text
+// before it and leaves `rest` just past it (NULL when there is none).
+static size_t byline_break(const char *line, const char **rest) {
+	if (rest) {
+		*rest = NULL;
+	}
+	const char *bullet = strstr(line, " \xE2\x80\xA2 ");
+	const char *dot = strstr(line, " \xC2\xB7 ");
+	const char *sep = !bullet ? dot : (!dot || bullet < dot ? bullet : dot);
+	if (!sep) {
+		return strlen(line);
+	}
+	const char *end = strchr(sep + 1, ' '); // the space that closes the separator
+	if (rest) {
+		*rest = end ? end + 1 : NULL;
+	}
+	return (size_t)(sep - line);
+}
+
+// The name part of a byline: the artist is what comes before the first
+// separator. Album, views and likes sit after it and are not a name.
+static void name_before(const char *line, char *out, size_t size) {
+	size_t n = byline_break(line, NULL);
+	if (n >= size) {
+		n = size - 1;
+	}
+	memcpy(out, line, n);
+	out[n] = '\0';
+	while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) {
+		out[--n] = '\0';
+	}
+}
+
+// The owner and the song count of a playlist row: "YouTube Music • 36 songs",
+// and the same line prefixed by the item kind ("Playlist • ..."). The kind is
+// not an owner; a number is the count, whether or not the row names it.
+static void owner_and_count(const char *line, char *owner, size_t size, int *count) {
+	owner[0] = '\0';
+	*count = 0;
+	bool named = false;
+	for (const char *p = line; p && *p;) {
+		const char *rest = NULL;
+		size_t n = byline_break(p, &rest);
+		char part[200];
+		if (n >= sizeof(part)) {
+			n = sizeof(part) - 1;
+		}
+		memcpy(part, p, n);
+		part[n] = '\0';
+		while (n > 0 && (part[n - 1] == ' ' || part[n - 1] == '\t')) {
+			part[--n] = '\0';
+		}
+		if (part[0] && isdigit((unsigned char)part[0])) {
+			if (*count == 0) {
+				*count = atoi(part);
+			}
+		} else if (part[0] && !named && strcmp(part, "Playlist") != 0 && strcmp(part, "Album") != 0 &&
+				   strcmp(part, "Song") != 0 && strcmp(part, "Video") != 0) {
+			snprintf(owner, size, "%s", part);
+			named = true;
+		}
+		p = rest;
+	}
+}
+
 static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 	playlist_sink_t *sink = user;
 	if (sink->count >= sink->max) {
@@ -1056,16 +1127,33 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 	snprintf(p->id, sizeof(p->id), "%s", bid); // keeps the "VL" prefix: it is what browse wants
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
-		text_of(doc, title, p->name, sizeof(p->name));
+		text_of(doc, title, p->name, sizeof(p->name)); // a card
 	} else {
 		int flex = json_get(doc, item, "flexColumns");
-		text_of(doc, find_in(doc, json_at(doc, flex, 0), json_at(doc, flex, 0), "text"), p->name, sizeof(p->name));
+		if (flex >= 0 && json_len(doc, flex) > 0) {
+			text_of(doc, find_in(doc, json_at(doc, flex, 0), json_at(doc, flex, 0), "text"), p->name,
+					sizeof(p->name));
+		}
 	}
 	int sub = json_get(doc, item, "subtitle");
 	if (sub >= 0) {
-		text_of(doc, sub, p->owner, sizeof(p->owner));
+		text_of(doc, sub, p->owner, sizeof(p->owner)); // a card
+	} else {
+		// A search row: "YouTube Music • 36 songs" in the second column. The
+		// owner is the named part; the count is the number, when the row states
+		// one at all.
+		int flex = json_get(doc, item, "flexColumns");
+		if (flex >= 0 && json_len(doc, flex) > 1) {
+			char line[300] = "";
+			text_of(doc, find_in(doc, json_at(doc, flex, 1), json_at(doc, flex, 1), "text"), line,
+					sizeof(line));
+			owner_and_count(line, p->owner, sizeof(p->owner), &p->track_count);
+		}
 	}
 	int thumb = json_get(doc, item, "thumbnailRenderer");
+	if (thumb < 0) {
+		thumb = json_get(doc, item, "thumbnail"); // a search row's musicThumbnailRenderer
+	}
 	if (thumb >= 0) {
 		cover_in(doc, thumb, p->image, sizeof(p->image));
 	}
@@ -1082,6 +1170,9 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 #define PARAMS_SONGS "EgWKAQIIAWoKEAQQBRAVEAoQEQ=="
 #define PARAMS_ALBUMS "EgWKAQIYAWoKEAQQBRAVEAoQEQ=="
 #define PARAMS_ARTISTS "EgWKAQIgAWoKEAQQBRAVEAoQEQ=="
+// "Featured playlists", the curated ones. Community playlists are a different
+// chip and are not offered.
+#define PARAMS_PLAYLISTS "EgeKAQQoADgBahIQBRAJEAMQChAEEBUQEBAOEBE="
 #define PARAMS_NONE ""
 
 // Runs a filtered search, or its next page. *text and *doc to free on true.
@@ -1164,6 +1255,21 @@ int ytm_search_artists(const char *query, int offset, ytm_artist_t *out, int max
 	}
 	artist_sink_t sink = {.out = out, .max = max};
 	for_each_renderer(&doc, "musicResponsiveListItemRenderer", artist_from_item, &sink);
+	json_free(&doc);
+	free(text);
+	return sink.count;
+}
+
+int ytm_search_playlists(const char *query, int offset, ytm_playlist_t *out, int max) {
+	clear_error();
+	char *text;
+	json_doc_t doc;
+	bool no_more;
+	if (!search_call(query, PARAMS_PLAYLISTS, offset, &text, &doc, &no_more)) {
+		return no_more ? 0 : -1;
+	}
+	playlist_sink_t sink = {.out = out, .max = max};
+	for_each_renderer(&doc, "musicResponsiveListItemRenderer", playlist_from_item, &sink);
 	json_free(&doc);
 	free(text);
 	return sink.count;
@@ -1389,6 +1495,94 @@ int ytm_featured_albums(const char *type, int offset, ytm_album_t *out, int max)
 	}
 	album_sink_t sink = {.out = out, .max = max};
 	for_each_renderer(&doc, "musicTwoRowItemRenderer", album_from_item, &sink);
+	json_free(&doc);
+	free(text);
+	return sink.count;
+}
+
+// ---------------------------------------------------------------------------
+// the mix: what to play after one song
+//
+// One request to the same `next` endpoint the watch page uses, with the seed
+// song as a radio playlist of its own ("RDAMVM" + video id). The answer is the
+// queue panel the phone client draws, so its rows are read from
+// playlistPanelVideoRenderer rather than the list renderers above.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	ytm_track_t *out;
+	int max;
+	int count;
+} mix_sink_t;
+
+static bool mix_from_item(const json_doc_t *doc, int item, void *user) {
+	mix_sink_t *sink = user;
+	if (sink->count >= sink->max) {
+		return false;
+	}
+	char video_id[24] = "";
+	find_str(doc, item, "videoId", video_id, sizeof(video_id));
+	if (!video_id[0]) {
+		return true; // a header row, not a song
+	}
+	ytm_track_t *t = &sink->out[sink->count];
+	memset(t, 0, sizeof(*t));
+	t->id = ytm_id_for(video_id);
+	t->streamable = true;
+	t->sample_rate = 44100;
+	t->bit_depth = 16;
+	text_of(doc, json_get(doc, item, "title"), t->title, sizeof(t->title));
+	if (!t->title[0]) {
+		return true;
+	}
+	// "Artist • Album • 2020" (or "Artist • 1.2B views"): only the first part
+	// is the artist.
+	char byline[400] = "";
+	int line = json_get(doc, item, "longBylineText");
+	if (line < 0) {
+		line = json_get(doc, item, "shortBylineText");
+	}
+	if (line >= 0) {
+		text_of(doc, line, byline, sizeof(byline));
+		name_before(byline, t->artist, sizeof(t->artist));
+	}
+	char length[32] = "";
+	text_of(doc, json_get(doc, item, "lengthText"), length, sizeof(length));
+	t->duration = parse_duration(length);
+	int thumb = json_get(doc, item, "thumbnail");
+	if (thumb >= 0) {
+		cover_in(doc, thumb, t->cover, sizeof(t->cover));
+	}
+	if (!t->cover[0]) {
+		snprintf(t->cover, sizeof(t->cover), "https://i.ytimg.com/vi/%s/hqdefault.jpg", video_id);
+	}
+	t->track_number = sink->count + 1;
+	sink->count++;
+	return true;
+}
+
+int ytm_start_mix(long track_id, ytm_track_t *out, int max) {
+	clear_error();
+	char video_id[YTM_ID_MAX];
+	if (!ytm_key_for(track_id, video_id, sizeof(video_id))) {
+		set_error("%s", tr("ytm_track_without_id"));
+		return -1;
+	}
+	// What YouTube Music's own client sends: the seed song, a radio playlist
+	// named after it, and the audio-only tuner setting.
+	char fields[600];
+	snprintf(fields, sizeof(fields),
+			 "\"videoId\":\"%s\",\"playlistId\":\"RDAMVM%s\",\"params\":\"wAEB\","
+			 "\"enablePersistentPlaylistPanel\":true,\"isAudioOnly\":true,"
+			 "\"tunerSettingValue\":\"AUTOMIX_SETTING_NORMAL\"",
+			 video_id, video_id);
+	char *text;
+	json_doc_t doc;
+	if (!music_call("next", NULL, fields, &text, &doc)) {
+		return -1;
+	}
+	mix_sink_t sink = {.out = out, .max = max};
+	for_each_renderer(&doc, "playlistPanelVideoRenderer", mix_from_item, &sink);
 	json_free(&doc);
 	free(text);
 	return sink.count;
