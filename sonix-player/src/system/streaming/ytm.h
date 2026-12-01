@@ -243,6 +243,10 @@ typedef struct {
 	char codecs[24];  // "flac", "mp4a.40.2"...
 	int sample_rate;  // Hz, 0 when not declared
 	int bit_depth;	  // 16 or 24, 0 when not declared
+	// From videoDetails.lengthSeconds in the player response: the length the
+	// service itself states, present even when the list row this track came
+	// from carried no duration text. 0 when the response did not say.
+	int duration_secs;
 
 	// YTM_STREAM_FILE
 	char url[YTM_URL_MAX];

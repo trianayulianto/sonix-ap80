@@ -447,3 +447,57 @@ bool opusdec_seek(opusdec_t *o, uint64_t frame) {
 	}
 	return op_pcm_seek(o->of, (ogg_int64_t)frame) == 0;
 }
+
+// ---------------------------------------------------------------------------
+// A cache file that is still being written
+//
+// opusfile is handed the growfile rather than a path: its read callback blocks
+// on growfile_read() until the next piece lands, so reaching the current end of
+// the file is not mistaken for the end of the track. Omit the seek callback:
+// opusfile probes with SEEK_CUR, so refusing only SEEK_END makes it index a
+// partial file. The caller owns the growfile and closes it after the decoder.
+// ---------------------------------------------------------------------------
+
+static int grow_opus_read(void *s, unsigned char *ptr, int n) {
+	if (n <= 0) {
+		return 0;
+	}
+	return (int)growfile_read((growfile_t *)s, ptr, (size_t)n);
+}
+
+static const OpusFileCallbacks GROW_CALLBACKS = {.read = grow_opus_read};
+
+opusdec_t *opusdec_open_growing(growfile_t *g) {
+	if (!g) {
+		return NULL;
+	}
+
+	int err = 0;
+	OggOpusFile *of = op_open_callbacks(g, &GROW_CALLBACKS, NULL, 0, &err);
+	if (!of) {
+		fprintf(stderr, "opus: growing stream does not open (error %d)\n", err);
+		return NULL;
+	}
+
+	int ch = channels_of(of);
+	if (ch == 0) {
+		fprintf(stderr, "opus: growing stream has a channel count we do not know how to handle\n");
+		op_free(of);
+		return NULL;
+	}
+
+	opusdec_t *o = calloc(1, sizeof(*o));
+	if (!o) {
+		op_free(of);
+		return NULL;
+	}
+	o->of = of;
+	o->force_stereo = (ch > 2);
+	o->channels = o->force_stereo ? 2 : ch;
+	// The stream has not ended: the total is not knowable yet, and zero is how
+	// the rest of the player says "still growing".
+	o->frames = 0;
+
+	printf("opus: growing stream opened -- 48000 Hz, %d ch\n", o->channels);
+	return o;
+}

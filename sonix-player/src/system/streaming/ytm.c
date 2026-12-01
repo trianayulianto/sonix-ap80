@@ -1462,6 +1462,14 @@ static bool try_player(const player_client_t *c, const char *video_id, ytm_strea
 	json_doc_t doc;
 	if (json_parse(text, &doc)) {
 		int root = json_root(&doc);
+		// The length the service states for the track. Kept here because the
+		// list row a track was picked from does not always carry one, and a
+		// track playing from a file that is still being written needs it for
+		// the clock and the bar (see ytmcache_duration_secs).
+		int vd = json_get(&doc, root, "videoDetails");
+		if (vd >= 0) {
+			out->duration_secs = (int)json_obj_long(&doc, vd, "lengthSeconds", 0);
+		}
 		char state[32] = "";
 		int ps = json_get(&doc, root, "playabilityStatus");
 		json_obj_str(&doc, ps, "status", state, sizeof(state));

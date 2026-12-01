@@ -20,11 +20,21 @@
 // a choice made here. It is lossy, so the source counts as 16 bit like mp3 and
 // Vorbis.
 
+#include "growfile.h"
+
 typedef struct opusdec opusdec_t;
 
 // NULL when the file does not open or is not valid Opus; the reason goes to the
 // log.
 opusdec_t *opusdec_open(const char *filepath);
+
+// The same for a cache file that is still being written: opusfile reads through
+// `g`, whose read waits for the next piece instead of reporting the end of what
+// has arrived. The stream is non-seekable (seeking to its end is refused), so
+// the duration is unknown and op_pcm_seek() fails rather than waiting. The
+// caller keeps ownership of `g` and closes it when the decoder is closed.
+opusdec_t *opusdec_open_growing(growfile_t *g);
+
 void opusdec_close(opusdec_t *o);
 
 int opusdec_channels(const opusdec_t *o);

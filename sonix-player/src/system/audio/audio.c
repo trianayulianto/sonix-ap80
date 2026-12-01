@@ -3502,9 +3502,13 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// from where it was, far better than playback dying for good.
 			uint64_t was_at = (uint64_t)(bytes_played / frame_bytes);
 			if (!decoder_seek_to_frame(dec, target_frame)) {
-				if (decoder_seek_to_frame(dec, was_at)) {
-					target_frame = was_at;
-				}
+				// The decoder would not move. Keep the position it really has:
+				// a file still growing whose end is not written cannot be
+				// seeked, and pretending the bar went where the finger asked
+				// would put the clock out of step with the sound for the rest
+				// of the track.
+				target_frame = was_at;
+				(void)decoder_seek_to_frame(dec, was_at);
 			}
 			// What it is holding belongs to the part of the book just left.
 			speed_reset(stretch);

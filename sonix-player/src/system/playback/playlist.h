@@ -228,6 +228,13 @@ int playlist_current_index(void); // position in playback order; -1 when empty
 bool playlist_path_at(int index, char *out, size_t out_size);
 bool playlist_set_current(int index);
 
+// Replaces the path stored at playback position `index` with `path`, for a
+// custom queue. Needed when a streaming track's real file name differs from
+// the one the queue was built with (the container is only known once the
+// manifest is seen). False for a library-backed row, which has no path of its
+// own to replace, and for an out-of-range index.
+bool playlist_replace_path(int index, const char *path);
+
 // Copies the current track's full path into `out`. Returns false (leaving
 // `out` untouched) if the queue is empty.
 bool playlist_current_path(char *out, size_t out_size);

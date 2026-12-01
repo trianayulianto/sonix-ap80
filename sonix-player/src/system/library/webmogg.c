@@ -451,3 +451,265 @@ webmogg_result_t webmogg_convert(const uint8_t *d, size_t size, FILE *out, long 
 	}
 	return result;
 }
+
+// --- streaming -------------------------------------------------------------
+
+typedef enum { EL_MORE = 0, EL_READY, EL_BAD } el_peek_t;
+
+// The id and size header of an element, with no assumption about the payload:
+// it is what the Segment header needs, since a Segment's declared size spans the
+// whole file and must never be waited for. EL_MORE means the header bytes have
+// simply not arrived.
+static el_peek_t peek_header(const uint8_t *d, size_t len, size_t at, uint32_t *id, size_t *payload, uint64_t *size,
+							 bool *unknown) {
+	size_t p = at;
+	if (p >= len) {
+		return EL_MORE;
+	}
+	uint8_t first = d[p];
+	int ilen = 1;
+	while (ilen <= 4 && !(first & (0x80 >> (ilen - 1)))) {
+		ilen++;
+	}
+	if (ilen > 4 || p + (size_t)ilen > len) {
+		return EL_MORE;
+	}
+	uint32_t v = 0;
+	for (int i = 0; i < ilen; i++) {
+		v = (v << 8) | d[p + (size_t)i];
+	}
+	p += (size_t)ilen;
+
+	if (p >= len) {
+		return EL_MORE;
+	}
+	uint8_t sf = d[p];
+	int slen = 1;
+	while (slen <= 8 && !(sf & (0x80 >> (slen - 1)))) {
+		slen++;
+	}
+	if (slen > 8 || p + (size_t)slen > len) {
+		return EL_MORE;
+	}
+	uint64_t s = sf & (0xFF >> slen);
+	bool all_ones = s == (uint64_t)(0xFF >> slen);
+	for (int i = 1; i < slen; i++) {
+		uint8_t b = d[p + (size_t)i];
+		s = (s << 8) | b;
+		all_ones = all_ones && b == 0xFF;
+	}
+	p += (size_t)slen;
+
+	*id = v;
+	*payload = p;
+	*size = s;
+	*unknown = all_ones;
+	return EL_READY;
+}
+
+// The whole element, header and payload: EL_MORE until the declared payload has
+// all arrived. `unknown` is the all-ones size (a live Segment), returned with
+// `end` at the end of the buffer.
+static el_peek_t peek_element(const uint8_t *d, size_t len, size_t at, uint32_t *id, size_t *payload, size_t *end,
+							  bool *unknown) {
+	uint64_t size = 0;
+	el_peek_t r = peek_header(d, len, at, id, payload, &size, unknown);
+	if (r != EL_READY) {
+		return r;
+	}
+	if (*unknown) {
+		*end = len;
+		return EL_READY;
+	}
+	if (size > (uint64_t)(len - *payload)) {
+		return EL_MORE; // not all of the payload has arrived yet
+	}
+	*end = *payload + (size_t)size;
+	return EL_READY;
+}
+
+struct webmogg_stream {
+	FILE *out;
+	uint8_t *buf;
+	size_t len;
+	size_t cap;
+	int stage; // 0 = EBML header, 1 = Segment header, 2 = Segment children
+	bool have_track;
+	webmogg_result_t result; // sticky once no longer WEBMOGG_OK
+	walk_t w;
+};
+
+static bool stream_append(webmogg_stream_t *s, const uint8_t *data, size_t len) {
+	if (s->len + len > s->cap) {
+		size_t cap = s->cap ? s->cap : 65536;
+		while (cap < s->len + len) {
+			cap *= 2;
+		}
+		uint8_t *bigger = realloc(s->buf, cap);
+		if (!bigger) {
+			return false;
+		}
+		s->buf = bigger;
+		s->cap = cap;
+	}
+	memcpy(s->buf + s->len, data, len);
+	s->len += len;
+	return true;
+}
+
+static void stream_consume(webmogg_stream_t *s, size_t n) {
+	if (n >= s->len) {
+		s->len = 0;
+		return;
+	}
+	memmove(s->buf, s->buf + n, s->len - n);
+	s->len -= n;
+}
+
+webmogg_stream_t *webmogg_stream_begin(FILE *out) {
+	webmogg_stream_t *s = calloc(1, sizeof(*s));
+	if (!s) {
+		return NULL;
+	}
+	crc_init();
+	s->out = out;
+	s->result = WEBMOGG_OK;
+	s->w.ogg.out = out;
+	s->w.ogg.serial = 0x59544D55; // "YTMU", as in webmogg_convert()
+	return s;
+}
+
+// Page 0: the OpusHead alone. Page 1: OpusTags, empty but for the vendor. Both
+// at granule 0, as RFC 7845 asks.
+static bool emit_opus_headers(webmogg_stream_t *s, size_t head, size_t head_len) {
+	static const char vendor[] = "sonix webmogg";
+	uint8_t tags[8 + 4 + sizeof(vendor) - 1 + 4];
+	size_t vl = sizeof(vendor) - 1;
+	memcpy(tags, "OpusTags", 8);
+	tags[8] = (uint8_t)vl;
+	tags[9] = tags[10] = tags[11] = 0;
+	memcpy(tags + 12, vendor, vl);
+	memset(tags + 12 + vl, 0, 4);
+	return page_add(&s->w.ogg, s->buf + head, head_len, 0) && page_flush(&s->w.ogg, 0x02) &&
+		   page_add(&s->w.ogg, tags, sizeof(tags), 0) && page_flush(&s->w.ogg, 0);
+}
+
+webmogg_result_t webmogg_stream_feed(webmogg_stream_t *s, const uint8_t *data, size_t len) {
+	if (!s) {
+		return WEBMOGG_BROKEN;
+	}
+	if (s->result != WEBMOGG_OK) {
+		return s->result;
+	}
+	if (len && !stream_append(s, data, len)) {
+		s->result = WEBMOGG_BROKEN;
+		return s->result;
+	}
+
+	for (;;) {
+		uint32_t id = 0;
+		size_t payload = 0, end = 0;
+		bool unknown = false;
+
+		if (s->stage == 1) {
+			// The Segment header only: its declared size spans the whole file,
+			// so waiting for it would defeat streaming. The children are walked
+			// as they complete.
+			uint64_t declared = 0;
+			el_peek_t h = peek_header(s->buf, s->len, 0, &id, &payload, &declared, &unknown);
+			if (h == EL_MORE) {
+				return WEBMOGG_OK;
+			}
+			if (h == EL_BAD || id != ID_SEGMENT) {
+				s->result = WEBMOGG_BROKEN;
+				return s->result;
+			}
+			stream_consume(s, payload);
+			s->stage = 2;
+			continue;
+		}
+
+		el_peek_t r = peek_element(s->buf, s->len, 0, &id, &payload, &end, &unknown);
+		if (r == EL_MORE) {
+			return WEBMOGG_OK;
+		}
+		if (r == EL_BAD) {
+			s->result = WEBMOGG_BROKEN;
+			return s->result;
+		}
+
+		if (s->stage == 0) {
+			if (unknown || id != ID_EBML) {
+				s->result = WEBMOGG_BROKEN;
+				return s->result;
+			}
+			stream_consume(s, end);
+			s->stage = 1;
+			continue;
+		}
+
+		// Segment children.
+		if (unknown) {
+			// A bounded element only: a live stream's unknown-size cluster is
+			// not something a downloaded file carries.
+			s->result = WEBMOGG_BROKEN;
+			return s->result;
+		}
+		if (id == ID_TRACKS) {
+			if (!s->have_track) {
+				element_t tracks = {id, payload, end};
+				size_t head = 0, head_len = 0;
+				if (!find_opus_track(s->buf, &tracks, &s->w.track, &head, &head_len)) {
+					s->result = WEBMOGG_NOT_OPUS;
+					return s->result;
+				}
+				s->have_track = true;
+				if (!emit_opus_headers(s, head, head_len)) {
+					s->result = WEBMOGG_WRITE_FAILED;
+					return s->result;
+				}
+			}
+			stream_consume(s, end);
+			continue;
+		}
+		if (id == ID_CLUSTER) {
+			if (!s->have_track) {
+				s->result = WEBMOGG_NOT_OPUS;
+				return s->result;
+			}
+			element_t cluster = {id, payload, end};
+			s->w.d = s->buf;
+			s->w.size = s->len;
+			webmogg_result_t rr = do_cluster(&s->w, &cluster);
+			if (rr != WEBMOGG_OK) {
+				s->result = rr;
+				return rr;
+			}
+			stream_consume(s, end);
+			continue;
+		}
+		stream_consume(s, end); // Cues, Info, anything else
+	}
+}
+
+long webmogg_stream_packets(const webmogg_stream_t *s) { return s ? s->w.packets : 0; }
+
+webmogg_result_t webmogg_stream_end(webmogg_stream_t *s) {
+	if (!s) {
+		return WEBMOGG_BROKEN;
+	}
+	webmogg_result_t r = s->result;
+	if (r == WEBMOGG_OK) {
+		if (!s->have_track) {
+			r = WEBMOGG_NOT_OPUS;
+		} else if (s->w.packets == 0) {
+			r = WEBMOGG_BROKEN;
+		} else if (!page_flush(&s->w.ogg, 0x04)) {
+			r = WEBMOGG_WRITE_FAILED;
+		}
+	}
+	free(s->w.ogg.body);
+	free(s->buf);
+	free(s);
+	return r;
+}

@@ -101,6 +101,12 @@ void ytmcache_abandon_all(void);
 // The id of the track downloading right now, 0 if none.
 long ytmcache_downloading_id(void);
 
+// The real cache path of the download in progress, into `out`. False when
+// nothing is downloading. The file name carries the container the manifest
+// chose, which can differ from the extension the queue was built with, so this
+// is how a caller finds the file a queued track is really being written to.
+bool ytmcache_downloading_path(char *out, size_t size);
+
 // "YouTube Music needs the network", even when nothing is downloading at this instant.
 // Needed by the Wi-Fi parking logic (power.c): see the long comment on
 // qobuzcache_set_network_wanted().
@@ -131,6 +137,13 @@ bool ytmcache_album_id(const char *path, char *out, size_t size);
 // Why the last ytmcache_start() failed, as a sentence fit to display. Empty
 // on success. Per thread, like http_last_error().
 const char *ytmcache_last_error(void);
+
+// The length of the track, in seconds, as the API gave it when it was
+// requested; 0 when this path is not a track of this cache or the length is
+// not known. Needed only while a track is still downloading: a growing file has
+// no length the decoder can report, so the now-playing bar takes it from here
+// until the last byte lands.
+int ytmcache_duration_secs(const char *path);
 
 // The YouTube Music track id from the local path, 0 if that path is not a track of this
 // cache. The file name is the id ("12345678.flac"): a playing file always maps

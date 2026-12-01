@@ -45,8 +45,25 @@ rockboxdevdir="$( $READLINK -f "$( dirname "${BASH_SOURCE[0]}" )" )"
 patch_dir="$rockboxdevdir/toolchain-patches"
 
 # Mirrors
-: "${GNU_MIRROR:=https://mirrors.kernel.org/gnu}"
+#
+# GitHub's runners cannot reach mirrors.kernel.org: the connection hangs for
+# over two minutes and then fails with "Could not connect to server". ftp.gnu.org
+# is the canonical host and answers there, so it comes first; the old mirror is
+# kept as a second chance for machines where it does work. GNU_MIRROR may hold
+# several mirrors, separated by spaces; gnu_urls() appends a path to each.
+: "${GNU_MIRROR:=https://ftp.gnu.org/gnu https://mirrors.kernel.org/gnu}"
 : "${LINUX_MIRROR:=https://www.kernel.org/pub/linux}"
+
+# Every GNU mirror with $1 appended, as the space-separated list getfile_ex()
+# expects. Appending to the whole string would glue the path to the last mirror
+# only and leave the others pointing at the mirror root.
+gnu_urls() {
+    local path="$1" m urls=""
+    for m in $GNU_MIRROR; do
+        urls="$urls $m/$path"
+    done
+    printf '%s' "${urls# }"
+}
 
 # Required host tools
 reqtools="gcc g++ xz bzip2 gzip $make patch makeinfo automake libtool autoconf"
@@ -108,11 +125,14 @@ getfile_ex() {
             tool="$tool -T 60 -O "
         else
             echo "ROCKBOXDEV: No downloader tool found (curl/wget)."
-            exit
+            exit 1
         fi
     else
         echo "ROCKBOXDEV: Downloading $1 using curl"
-        tool="$tool -fLo "
+        # Without a connect timeout a blocked mirror hangs for minutes; fail
+        # fast so the next URL in the list gets its turn. -o stays last: the
+        # option takes the next word as the file name.
+        tool="$tool -fL --connect-timeout 20 -o "
     fi
 
     shift 2
@@ -123,7 +143,7 @@ getfile_ex() {
         fi
     done
     echo "ROCKBOXDEV: couldn't download the file!"
-    exit
+    exit 1
 }
 
 getfile() {
@@ -141,19 +161,19 @@ gettool() {
             if version_lt "$version" "4.7"; then
                 srv_file="gcc-core-$version"
             fi
-            url="$GNU_MIRROR/gcc/gcc-$version"
+            url="$(gnu_urls "gcc/gcc-$version")"
             if ! version_lt "$version" "7.2"; then
                 ext="tar.xz"
             fi
             ;;
         binutils)
-            url="$GNU_MIRROR/binutils"
+            url="$(gnu_urls binutils)"
             if ! version_lt "$version" "2.28.1"; then
                 ext="tar.xz"
             fi
             ;;
         glibc)
-            url="$GNU_MIRROR/glibc"
+            url="$(gnu_urls glibc)"
             if ! version_lt "$version" "2.11"; then
                 ext="tar.xz"
             fi

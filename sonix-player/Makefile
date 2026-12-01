@@ -477,6 +477,10 @@ $(TARGET_BIN): $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS)
 $(CROSS_CC):
 	@echo "Building Rockbox toolchain..."
 	./rockboxdev/rockboxdev.sh
+	@test -x "$(CROSS_CC)" || { \
+		echo "rockboxdev.sh finished but $(CROSS_CC) is missing" >&2; \
+		exit 1; \
+	}
 
 # The flags FreeType and the audio libraries are built with. -march and -mplt as
 # in TARGET_CFLAGS: they are static, so they end up in the same executable. They

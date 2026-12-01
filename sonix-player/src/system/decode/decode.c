@@ -165,6 +165,8 @@ typedef struct {
 
 typedef struct {
 	FILE *f;
+	growfile_t *grow; // set instead of `f` while the cache file is still growing
+	bool growing;
 	aacdec_t *aac;
 
 	long first_frame_at; // where the stream starts (past any ID3 tag)
@@ -319,6 +321,68 @@ static bool adts_scan(adts_state_t *s) {
 
 	s->frame_total = count;
 	return count > 0;
+}
+
+// The growing-file opening: the header of the first frame, and nothing that
+// needs the end of the file. The frame count and the bookmark table are left
+// empty, so the length is reported as unknown (growfile_span knows how far it
+// has got) and a seek inside a still-downloading track is refused rather than
+// left waiting for bytes minutes away.
+static bool adts_probe_growing(adts_state_t *s) {
+	unsigned char head[4096];
+	size_t got = 0;
+	while (got < sizeof(head)) {
+		size_t n = growfile_read(s->grow, head + got, sizeof(head) - got);
+		if (n == 0) {
+			break;
+		}
+		got += n;
+	}
+	if (got < ADTS_HEADER_BYTES) {
+		return false;
+	}
+
+	size_t at = 0;
+	// An ID3v2 tag in front, as nearly every .aac carries. The YTM remux does
+	// not write one, but the same decoder opens both.
+	if (got >= 10 && memcmp(head, "ID3", 3) == 0) {
+		long tag = (long)(((uint32_t)(head[6] & 0x7F) << 21) | ((uint32_t)(head[7] & 0x7F) << 14) |
+						  ((uint32_t)(head[8] & 0x7F) << 7) | (uint32_t)(head[9] & 0x7F));
+		tag += 10;
+		if (tag < 0 || (size_t)tag > got) {
+			return false;
+		}
+		at = (size_t)tag;
+	}
+
+	bool found = false;
+	for (; at + ADTS_HEADER_BYTES <= got; at++) {
+		if (head[at] != 0xFF) {
+			continue;
+		}
+		int length = adts_frame_length(head + at);
+		if (length > 0) {
+			int index = (head[at + 2] >> 2) & 0x0F;
+			s->header_rate = ADTS_RATES[index];
+			s->header_channels = (int)(((head[at + 2] & 0x01) << 2) | ((head[at + 3] >> 6) & 0x03));
+			if (s->header_rate <= 0) {
+				return false;
+			}
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		return false;
+	}
+
+	s->first_frame_at = (long)at;
+	if (!growfile_seek(s->grow, s->first_frame_at, 0)) {
+		return false;
+	}
+	s->in_have = 0;
+	s->in_used = 0;
+	return true;
 }
 
 // The walk above, kept for the file it was made on: an hour-long .aac behind a
@@ -813,9 +877,10 @@ static bool adts_fill(decoder_t *dec) {
 
 		// Nothing held: feed it more.
 		if (s->in_used >= s->in_have) {
-			size_t got = fread(s->in, 1, sizeof(s->in), s->f);
+			size_t got = s->growing ? growfile_read(s->grow, s->in, sizeof(s->in))
+									: fread(s->in, 1, sizeof(s->in), s->f);
 			if (got == 0) {
-				return false; // end of file
+				return false; // end of file (or the download died)
 			}
 			s->in_have = (int)got;
 			s->in_used = 0;
@@ -823,6 +888,23 @@ static bool adts_fill(decoder_t *dec) {
 
 		int taken = aacdec_fill(s->aac, s->in + s->in_used, s->in_have - s->in_used);
 		if (taken <= 0) {
+			// A growing file can hand over a piece that ends in the middle of
+			// a frame, and the decoder takes whole frames only. Keep the
+			// leftover and wait for the rest: a short read here is not the end
+			// of the stream.
+			if (s->growing && s->in_have < (int)sizeof(s->in)) {
+				if (s->in_used > 0) {
+					memmove(s->in, s->in + s->in_used, (size_t)(s->in_have - s->in_used));
+					s->in_have -= s->in_used;
+					s->in_used = 0;
+				}
+				size_t got = growfile_read(s->grow, s->in + s->in_have, sizeof(s->in) - (size_t)s->in_have);
+				if (got == 0) {
+					return false;
+				}
+				s->in_have += (int)got;
+				continue;
+			}
 			return false; // the decoder refused: no way forward
 		}
 		s->in_used += taken;
@@ -2131,6 +2213,40 @@ static decoder_t *decoder_open_file(const char *filepath, decode_format_t format
 		}
 		dec->impl.adts = s;
 
+		// A YouTube Music track still arriving: read through growfile, which
+		// waits for the next piece instead of reporting the end of what is on
+		// the card so far. The complete-file path below is untouched.
+		if (growfile_is_growing(filepath)) {
+			dec->growing = growfile_open(filepath);
+			if (!dec->growing) {
+				adts_state_free(s);
+				free(dec);
+				return NULL;
+			}
+			s->grow = dec->growing;
+			s->growing = true;
+			s->pcm = malloc(ADTS_PCM_CAPACITY * sizeof(short));
+			if (!s->pcm || !adts_probe_growing(s)) {
+				adts_state_free(s);
+				growfile_close(dec->growing);
+				free(dec);
+				return NULL;
+			}
+			s->aac = aacdec_open_adts();
+			if (!s->aac) {
+				adts_state_free(s);
+				growfile_close(dec->growing);
+				free(dec);
+				return NULL;
+			}
+			// The end is not written yet: no total, and no bookmark table, so
+			// the player shows the length as unknown and seeking is refused.
+			dec->sample_rate = s->header_rate;
+			dec->channels = s->header_channels > 0 ? s->header_channels : 2;
+			dec->total_pcm_frames = 0;
+			break;
+		}
+
 		s->f = fopen(filepath, "rb");
 		s->pcm = malloc(ADTS_PCM_CAPACITY * sizeof(short));
 		if (!s->f || !s->pcm) {
@@ -2217,10 +2333,25 @@ static decoder_t *decoder_open_file(const char *filepath, decode_format_t format
 	}
 
 	case DECODE_FORMAT_OPUS:
-		dec->impl.opus = opusdec_open(filepath);
-		if (!dec->impl.opus) {
-			free(dec);
-			return NULL;
+		if (growfile_is_growing(filepath)) {
+			// Still arriving: hand opusfile a growfile-backed stream. The read
+			// waits for the next piece instead of answering end-of-file, and
+			// the stream is non-seekable, so no duration is promised and no
+			// seek is attempted into bytes that are minutes away.
+			dec->growing = growfile_open(filepath);
+			dec->impl.opus = dec->growing ? opusdec_open_growing(dec->growing) : NULL;
+			if (!dec->impl.opus) {
+				growfile_close(dec->growing);
+				dec->growing = NULL;
+				free(dec);
+				return NULL;
+			}
+		} else {
+			dec->impl.opus = opusdec_open(filepath);
+			if (!dec->impl.opus) {
+				free(dec);
+				return NULL;
+			}
 		}
 		dec->channels = opusdec_channels(dec->impl.opus);
 		dec->sample_rate = opusdec_sample_rate(dec->impl.opus);

@@ -30,4 +30,31 @@ typedef enum {
 // many audio packets were written.
 webmogg_result_t webmogg_convert(const uint8_t *data, size_t size, FILE *out, long *packets_out);
 
+// --- streaming -------------------------------------------------------------
+//
+// The same rewrite, for a file still arriving: a cluster is unwrapped as soon
+// as it is complete and its packets are laid into Ogg pages at once, so the
+// decoder has audio before the last byte lands. The Ogg page being filled, the
+// serial and the running granule position all live in the state, so a cluster
+// split across two reads is neither lost nor written twice.
+
+typedef struct webmogg_stream webmogg_stream_t;
+
+// NULL when the caller is out of memory. `out` must stay open until
+// webmogg_stream_end().
+webmogg_stream_t *webmogg_stream_begin(FILE *out);
+
+// Appends `len` bytes and writes every cluster that has become complete.
+// WEBMOGG_OK while more bytes are still wanted. Any other result is final.
+webmogg_result_t webmogg_stream_feed(webmogg_stream_t *s, const uint8_t *data, size_t len);
+
+// How many audio packets have been written so far.
+long webmogg_stream_packets(const webmogg_stream_t *s);
+
+// Flushes the last page with the end-of-stream flag and frees the state. The
+// result is WEBMOGG_OK only when at least one packet was written (a stream
+// that produced no audio is a failure, not a short track). Does not touch
+// `out`.
+webmogg_result_t webmogg_stream_end(webmogg_stream_t *s);
+
 #endif /* WEBMOGG_H */

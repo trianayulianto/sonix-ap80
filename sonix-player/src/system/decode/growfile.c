@@ -261,12 +261,17 @@ size_t growfile_read(growfile_t *g, void *out, size_t bytes) {
 
 		long need = g->pos + (long)(bytes - got);
 		long available = wait_for_bytes(g, need);
-		if (available < 0 || available <= g->pos) {
-			break; // nobody is writing it any more, or it did not grow
+		if (available >= 0 && available <= g->pos) {
+			break; // still being written, but nothing has arrived since the last read
 		}
 
 		// A short fread leaves the stream at end-of-file; without clearing it
-		// every later read returns zero no matter how much data arrived.
+		// every later read returns zero no matter how much data arrived. This
+		// has to run when the writer has finished too, not only while the file
+		// is still growing: the writer can finish while the reader is not
+		// looking (a pause), and the bytes that landed since the short read are
+		// still owed. With the old growing-only test those bytes read as 0 --
+		// an end of track that never was, to opusfile and to the player.
 		clearerr(g->f);
 		if (fseek(g->f, g->pos, SEEK_SET) != 0) {
 			break;

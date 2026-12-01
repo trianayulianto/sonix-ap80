@@ -261,6 +261,19 @@ void device_state_get(device_state_t *out) {
 		audio_get_current_file(out->current_file, sizeof(out->current_file));
 		audio_get_progress(&out->progress_current_secs, &out->progress_total_secs);
 
+		// A YouTube Music track still downloading has no length to report: its
+		// end is not on the card yet, so the growing decoder answers 0 and the
+		// clock and bar would read 0:00 for the whole song. The length the API
+		// gave when the track was requested is kept by the cache; use it until
+		// the file is complete. Only consulted when the decoder has nothing,
+		// which is the growing case -- a finished file answers for itself.
+		if (out->progress_total_secs <= 0 && out->current_file[0]) {
+			int known = ytmcache_duration_secs(out->current_file);
+			if (known > 0) {
+				out->progress_total_secs = (double)known;
+			}
+		}
+
 		// While a skip button is held the position shown is the one the thumb
 		// has run to, not the one the decoder is at: the seek itself happens
 		// when the button comes up (see the scrub section below).
