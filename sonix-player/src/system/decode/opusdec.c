@@ -453,10 +453,9 @@ bool opusdec_seek(opusdec_t *o, uint64_t frame) {
 //
 // opusfile is handed the growfile rather than a path: its read callback blocks
 // on growfile_read() until the next piece lands, so reaching the current end of
-// the file is not mistaken for the end of the track. A seek to the end is
-// refused (the end is not written), which is how opusfile is told the stream is
-// non-seekable: it then streams it and reports no total, and op_pcm_seek()
-// fails instead of parking the audio thread on bytes minutes away.
+// the file is not mistaken for the end of the track. Omit the seek callback:
+// opusfile probes with SEEK_CUR, so refusing only SEEK_END makes it index a
+// partial file. The caller owns the growfile and closes it after the decoder.
 // ---------------------------------------------------------------------------
 
 static int grow_opus_read(void *s, unsigned char *ptr, int n) {
@@ -466,22 +465,7 @@ static int grow_opus_read(void *s, unsigned char *ptr, int n) {
 	return (int)growfile_read((growfile_t *)s, ptr, (size_t)n);
 }
 
-static int grow_opus_seek(void *s, opus_int64 off, int whence) {
-	if (whence == SEEK_END || off < 0) {
-		return -1;
-	}
-	int origin = (whence == SEEK_CUR) ? 1 : 0;
-	return growfile_seek((growfile_t *)s, (long)off, origin) ? 0 : -1;
-}
-
-static opus_int64 grow_opus_tell(void *s) { return (opus_int64)growfile_tell((growfile_t *)s); }
-
-static int grow_opus_close(void *s) {
-	(void)s; // the caller owns the growfile and closes it
-	return 0;
-}
-
-static const OpusFileCallbacks GROW_CALLBACKS = {grow_opus_read, grow_opus_seek, grow_opus_tell, grow_opus_close};
+static const OpusFileCallbacks GROW_CALLBACKS = {.read = grow_opus_read};
 
 opusdec_t *opusdec_open_growing(growfile_t *g) {
 	if (!g) {
