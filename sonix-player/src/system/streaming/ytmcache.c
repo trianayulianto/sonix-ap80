@@ -741,12 +741,30 @@ void ytmcache_wait_idle(void) { streamturn_wait_idle(); }
 static pthread_mutex_t active_lock = PTHREAD_MUTEX_INITIALIZER;
 static http_stream_t *active_stream;
 static long active_track_id;
+// The real cache path of the download in progress. Needed because the queue is
+// built before the manifest is seen, with the extension the chosen quality
+// suggests -- and the manifest may hand over the other container, so the queue
+// path and the file being written can differ.
+static char active_path[512];
 
 long ytmcache_downloading_id(void) {
 	pthread_mutex_lock(&active_lock);
 	long id = active_track_id;
 	pthread_mutex_unlock(&active_lock);
 	return id;
+}
+
+bool ytmcache_downloading_path(char *out, size_t size) {
+	if (!out || size == 0) {
+		return false;
+	}
+	pthread_mutex_lock(&active_lock);
+	bool have = active_path[0] != '\0';
+	if (have) {
+		snprintf(out, size, "%s", active_path);
+	}
+	pthread_mutex_unlock(&active_lock);
+	return have;
 }
 
 static volatile bool network_wanted;
@@ -790,6 +808,7 @@ static void download_end(download_t *d, bool ok) {
 	}
 	if (active_track_id == d->track_id) {
 		active_track_id = 0;
+		active_path[0] = '\0';
 	}
 	pthread_mutex_unlock(&active_lock);
 
@@ -1095,6 +1114,12 @@ static bool open_output(download_t *d) {
 		set_error(errno == ENOSPC ? tr("card_full") : tr("card_write_failed"));
 		return false;
 	}
+	// The file this track is really being written to. Set here and not at the
+	// request, because the fallback download reopens under another name and the
+	// queue must be able to find whichever one is live.
+	pthread_mutex_lock(&active_lock);
+	snprintf(active_path, sizeof(active_path), "%s", d->path);
+	pthread_mutex_unlock(&active_lock);
 	return true;
 }
 

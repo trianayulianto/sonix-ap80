@@ -101,6 +101,12 @@ void ytmcache_abandon_all(void);
 // The id of the track downloading right now, 0 if none.
 long ytmcache_downloading_id(void);
 
+// The real cache path of the download in progress, into `out`. False when
+// nothing is downloading. The file name carries the container the manifest
+// chose, which can differ from the extension the queue was built with, so this
+// is how a caller finds the file a queued track is really being written to.
+bool ytmcache_downloading_path(char *out, size_t size);
+
 // "YouTube Music needs the network", even when nothing is downloading at this instant.
 // Needed by the Wi-Fi parking logic (power.c): see the long comment on
 // qobuzcache_set_network_wanted().

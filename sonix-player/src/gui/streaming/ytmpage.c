@@ -1036,6 +1036,28 @@ static bool waiting_for_track;
 static bool track_is_playable(const char *path);
 static void prefetch_urgent(const char *wanted_path);
 
+// The file this queued track is really on the card under: the complete one,
+// whatever container the manifest chose, or the one being written right now.
+// False when neither exists yet. The queue names the container it guessed from
+// the quality setting; the manifest decides the real one and it can differ, so
+// the queue's own path is not to be trusted when opening anything.
+static bool resolve_real_path(const char *path, char *out, size_t size) {
+	long id = ytmcache_track_id(path);
+	if (id == 0) {
+		return false;
+	}
+	if (ytmcache_find(id, out, size)) {
+		return true; // complete, under whichever extension it landed
+	}
+	char growing[512];
+	if (ytmcache_downloading_path(growing, sizeof(growing)) && ytmcache_track_id(growing) == id &&
+		growfile_is_growing(growing)) {
+		snprintf(out, size, "%s", growing);
+		return true;
+	}
+	return false;
+}
+
 static void resume_if_waiting_async(void *user) {
 	(void)user;
 	if (!waiting_for_track) {
@@ -1051,11 +1073,32 @@ static void resume_if_waiting_async(void *user) {
 	if (index < 0 || !playlist_path_at(index, path, sizeof(path))) {
 		return;
 	}
-	if (ytmcache_owns(path) && !track_is_playable(path)) {
-		// A different track arrived, not this one. Logged: when the resume
-		// does not fire, this is the place to look.
-		fprintf(stderr, "ytm: something arrived but the queue is waiting for '%s', which is not ready\n", path);
-		return;
+	// The queue was built before the manifest was seen, so its path may name
+	// the other container. Point the queue at the file that really exists
+	// before the player opens anything.
+	char real[512];
+	bool resolved = resolve_real_path(path, real, sizeof(real));
+	if (!resolved) {
+		if (ytmcache_owns(path)) {
+			// Nothing to play yet: a different track arrived, not this one.
+			// Logged, because when the resume does not fire this is the place
+			// to look.
+			fprintf(stderr, "ytm: something arrived but the queue is waiting for '%s', which is not ready\n", path);
+			return;
+		}
+	} else {
+		if (strcmp(real, path) != 0) {
+			if (!playlist_replace_path(index, real)) {
+				fprintf(stderr, "ytm: cannot point the queue at '%s'\n", real);
+				return;
+			}
+			fprintf(stderr, "ytm: queue path '%s' -> '%s'\n", path, real);
+			snprintf(path, sizeof(path), "%s", real);
+		}
+		if (ytmcache_owns(path) && !track_is_playable(path)) {
+			fprintf(stderr, "ytm: '%s' is not playable after all\n", path);
+			return;
+		}
 	}
 	waiting_for_track = false;
 	fprintf(stderr, "ytm: restarting the queue from slot %d ('%s')\n", index, path);
@@ -1082,13 +1125,11 @@ static bool track_is_playable(const char *path) {
 		fprintf(stderr, "ytm: '%s' -- growfile says %d, the cache says %d: THEY DISAGREE\n", path, growing,
 				downloading);
 	}
-	// Only a file growfile follows can be opened. Between the request and the
-	// first bytes (a second or two on Wi-Fi) the cache already counts the track
-	// as downloading but the file is still empty: opening it then fails ("does
-	// not open", error -129), the track "ends" and the queue skips on, which on
-	// the AP80 looked like a player stuck on "Downloading". Not ready yet: the
-	// caller asks for it and restarts the queue here once the bytes arrive.
-	return growing;
+	// Same answer the Qobuz page gives: either the file growfile follows can be
+	// opened, or the cache is writing this track right now. Callers reach this
+	// only with a path already resolved by resolve_real_path(), so a track that
+	// is downloading under another container is not mistaken for "not ready".
+	return growing || downloading;
 }
 
 // The "downloading" notice must go through gui_post.
@@ -1113,9 +1154,24 @@ bool ytmpage_prepare_track(const char *path) {
 	// at all -- device_state stops at the first refusal. So the flag is also
 	// cleared in queue_watch_cb, which runs every second regardless; a flag
 	// raised here and never lowered keeps the Wi-Fi awake forever.
-	if (track_is_playable(path)) {
-		waiting_for_track = false;
-		return true;
+	char real[512];
+	if (resolve_real_path(path, real, sizeof(real))) {
+		if (strcmp(real, path) == 0) {
+			waiting_for_track = false;
+			return true;
+		}
+		// The queue names the container it guessed; the file is under another
+		// one. Correct the entry and start the real file through the resume
+		// path, rather than handing the decoder the queue's path -- a stale
+		// partial under the guessed name is exactly the "plays 50 s and jumps"
+		// track, and a missing one fails outright.
+		int index = playlist_current_index();
+		if (index >= 0 && playlist_replace_path(index, real)) {
+			fprintf(stderr, "ytm: queue path '%s' -> '%s'\n", path, real);
+			waiting_for_track = true;
+			gui_post(resume_if_waiting_async, NULL);
+			return false;
+		}
 	}
 	// Not there. Log the reason in full: when this decision is wrong the
 	// player loops, and a silent log gives no way to see it.
