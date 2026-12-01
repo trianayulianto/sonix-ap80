@@ -1,0 +1,89 @@
+name: Player build
+
+# Two jobs, because they fail for different reasons and cost very different
+# time. The host tests need only a C compiler. The target build is MIPS and
+# bootstraps its own cross compiler on the first run: `make target` calls
+# rockboxdev.sh (binutils 2.38, gcc 9.5.0, glibc 2.27) and then builds FreeType
+# and the audio libraries with it, so the toolchain and the prefixes it filled
+# are cached. See ap80/BUILD.md.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'sonix-player/**'
+      - '.github/workflows/player-build.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'sonix-player/**'
+      - '.github/workflows/player-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # libsdl2-dev and libfreetype-dev are not linked by the tests; they keep
+      # the Makefile's own sdl2-config and pkg-config lookups quiet.
+      - name: Install the host build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsdl2-dev libfreetype-dev
+
+      - name: Unit tests
+        working-directory: sonix-player
+        run: make test
+
+      - name: Browser state test
+        working-directory: sonix-player
+        run: make test-browserstate
+
+  target:
+    name: Target build (MIPS)
+    runs-on: ubuntu-latest
+    # The first run builds the cross compiler from source: an hour or two.
+    # Every later run restores it from the cache below.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the cross build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libtool-bin texinfo \
+            libgmp-dev libmpfr-dev libmpc-dev gtk-doc-tools gettext autopoint \
+            libglib2.0-dev-bin gawk bison flex
+
+      # The key covers both inputs that decide what the cache holds: the
+      # toolchain script (the compiler's version) and the Makefile (the library
+      # versions). Change either and both are rebuilt, which is correct: the
+      # static libraries are built by that compiler.
+      - name: Restore the cross compiler and the static libraries
+        uses: actions/cache@v6
+        with:
+          path: |
+            sonix-player/rockbox-toolchain
+            sonix-player/freetype-target
+            sonix-player/audio-target
+            sonix-player/lvgl
+          key: player-target-${{ runner.os }}-${{ hashFiles('sonix-player/rockboxdev/**', 'sonix-player/Makefile') }}
+
+      - name: Build the player
+        working-directory: sonix-player
+        run: make -j"$(nproc)" target
+
+      - name: Upload the player
+        uses: actions/upload-artifact@v7
+        with:
+          name: sonix-player-ap80
+          path: |
+            sonix-player/sonix_player
+            sonix-player/sonix_launch
+          if-no-files-found: error
+          retention-days: 14
