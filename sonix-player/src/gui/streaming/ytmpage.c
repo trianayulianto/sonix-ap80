@@ -1427,13 +1427,19 @@ static void do_play(int index) {
 
 	device_state_play_list(path_ptr, queued_count, start);
 
-	// The cover now, with the music already playing: it is a download and not
-	// worth delaying the first note for. It goes before the player opens on
-	// purpose, so the image is already there when the page appears.
+	// Now Playing as soon as the prebuffer is on the card. The cover is one
+	// more download and must not hold the page back, so it is fetched after
+	// the screen is asked for and the player is refreshed when it lands.
+	gui_post(play_started_async, NULL);
+
 	ytmcache_write_sidecars(track->id, mime, track->title, track->artist, track->album, track->album_id,
 							  track->track_number, track->cover);
 
-	gui_post(play_started_async, NULL);
+	// The cover is on the card now, one refresh after the page appeared.
+	char *cover_owned = strdup(path);
+	if (cover_owned) {
+		gui_post(cover_ready_async, cover_owned);
+	}
 
 	// The following tracks are prefetched on their own thread.
 	prefetch_submit(start);

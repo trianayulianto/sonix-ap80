@@ -653,13 +653,25 @@ typedef struct {
 	char path[512];
 	char marker[544];
 	FILE *f;
-	long done;	// bytes written to the file
+	long done;	// bytes written to the file (the remuxed output on FILE)
 	long total; // bytes expected, 0 when unknown
 	unsigned generation;
 
 	ytm_stream_t stream;
 
 	// FILE
+	//
+	// Downloaded in bounded Range chunks and remuxed as it arrives, so playback
+	// can start from a prebuffer. `input_done` counts the bytes taken off the
+	// network and `done` the bytes written to the card: they differ for AAC and
+	// Opus, whose remux changes the size. `file_mode` says which remuxer is
+	// running; 2 is the ordinary-MP4 fallback, written raw.
+	int file_mode; // 0 = fMP4->ADTS, 1 = WebM->Ogg, 2 = raw .m4a
+	mp4adts_stream_t *adts;
+	webmogg_stream_t *webm;
+	long input_done;
+	long input_total;
+	bool fallback_m4a; // the stream turned out not to be fragmented
 	http_stream_t http;
 	bool http_open;
 
@@ -732,6 +744,22 @@ static void download_end(download_t *d, bool ok) {
 	}
 	pthread_mutex_unlock(&active_lock);
 
+	// The remuxer first: an Ogg stream needs its last page written, with the
+	// end-of-stream flag, before the file is closed. On a failed download the
+	// page is still flushed, but the marker below is what keeps it out of the
+	// cache, so a half-written stream is never mistaken for a finished one.
+	if (d->webm) {
+		webmogg_result_t wr = webmogg_stream_end(d->webm);
+		d->webm = NULL;
+		if (ok && wr != WEBMOGG_OK) {
+			ok = false;
+		}
+	}
+	if (d->adts) {
+		mp4adts_stream_end(d->adts);
+		d->adts = NULL;
+	}
+
 	if (d->f) {
 		if (fclose(d->f) != 0) {
 			ok = false;
@@ -743,8 +771,11 @@ static void download_end(download_t *d, bool ok) {
 		d->http_open = false;
 	}
 
-	if (ok && d->stream.kind == YTM_STREAM_FILE && d->total > 0 && d->done != d->total) {
-		fprintf(stderr, "ytmcache: %ld cut short at %ld of %ld bytes\n", d->track_id, d->done, d->total);
+	// FILE: what must add up is the INPUT from the network, not the remuxed
+	// output, whose size is not the track's content length.
+	if (ok && d->stream.kind == YTM_STREAM_FILE && d->input_total > 0 && d->input_done != d->input_total) {
+		fprintf(stderr, "ytmcache: %ld cut short at %ld of %ld input bytes\n", d->track_id, d->input_done,
+				d->input_total);
 		ok = false;
 	}
 	// On DASH the file starts with a locally written header, so it is never
@@ -781,37 +812,149 @@ static void download_end(download_t *d, bool ok) {
 }
 
 // --- the FILE shape --------------------------------------------------------
+//
+// One track as a single ranged URL, downloaded a chunk at a time and unwrapped
+// into the cache file as it arrives. The buffer is the chunk plus whatever a
+// remuxer needs to finish one fragment: never the whole song, which is what
+// used to hold playback back until the last byte landed.
 
+// Small enough that the first fragment arrives quickly, large enough that a
+// song's dozens of fragments cost a handful of requests rather than hundreds.
+#define YTM_RANGE_CHUNK (512L * 1024L)
+
+// A few seconds of music in hand before the decoder is allowed to start, and a
+// floor so a slow network's first hiccup does not stop playback right after it
+// starts. The seconds figure is turned into bytes from the track's own size and
+// duration, because half a megabyte is twelve seconds of one track and four of
+// another.
+#define YTM_STREAM_HEAD_SECS 12
+#define YTM_STREAM_HEAD_BYTES (256L * 1024L)
+
+// A remuxer that has taken this much input and still produced nothing is not
+// going to: refuse it rather than let the bounded buffer grow into the song.
+#define YTM_STREAM_GUARD_BYTES (16L * 1024L * 1024L)
+
+// One Range request. The response must lie inside the range asked for: a
+// server that answers with the whole file, or with a shifted range, would
+// leave a gap or a double in the middle of the track.
+static bool fetch_range(download_t *d, long from, long to, char **piece, size_t *piece_len) {
+	char headers[400];
+	snprintf(headers, sizeof(headers), "%s%s%sRange: bytes=%ld-%ld\r\n", d->stream.user_agent[0] ? "User-Agent: " : "",
+			 d->stream.user_agent, d->stream.user_agent[0] ? "\r\n" : "", from, to);
+	http_req_t req = {0};
+	req.extra_headers = headers;
+	req.allow_empty_body = true; // so a 206 counts as the success it is
+	int status = 0;
+	bool ok = http_request(d->stream.url, &req, piece, piece_len, (size_t)(to - from + 1) + 1024,
+						   FETCH_TIMEOUT_SECS * 2, &status);
+	if (!ok || !*piece || (status != 206 && status != 200) || *piece_len == 0 ||
+		(long)*piece_len > to - from + 1) {
+		const char *why = http_last_error();
+		fprintf(stderr, "ytmcache: %ld range %ld-%ld failed (HTTP %d, %zu bytes)%s%s\n", d->track_id, from, to, status,
+				*piece_len, why && why[0] ? ": " : "", why && why[0] ? why : "");
+		set_error(why && why[0] ? why : tr("ytm_cannot_reach_ytm"));
+		free(*piece);
+		*piece = NULL;
+		return false;
+	}
+	return true;
+}
+
+// How much output to have before the decoder may start. Fixed floor, raised to
+// a dozen seconds of this track when its size and duration are known.
+static long prebuffer_target(const download_t *d, int duration_secs) {
+	long want = YTM_STREAM_HEAD_BYTES;
+	if (d->input_total > 0 && duration_secs > 0) {
+		long per_sec = d->input_total / duration_secs;
+		long floor_bytes = per_sec * YTM_STREAM_HEAD_SECS;
+		if (floor_bytes > want) {
+			want = floor_bytes;
+		}
+	}
+	if (d->input_total > 0 && want > d->input_total) {
+		want = d->input_total;
+	}
+	return want;
+}
+
+// Downloads until `until` bytes of OUTPUT are on the card (or the whole track,
+// with until == 0), feeding each chunk to the remuxer. `*finished` is set when
+// the last input byte arrived.
 static bool pump_file(download_t *d, long until, bool *finished) {
-	char buf[FETCH_CHUNK];
 	*finished = false;
 
-	while (d->done < until || until == 0) {
+	if (d->input_total <= 0) {
+		set_error(tr("ytm_no_track_address"));
+		return false;
+	}
+
+	for (;;) {
+		if (until != 0 && d->done >= until) {
+			return true; // prebuffered enough: the rest may continue elsewhere
+		}
+		if (d->input_done >= d->input_total) {
+			*finished = true;
+			return true;
+		}
 		if (current_generation() != d->generation) {
 			return false; // something else is playing now
 		}
 
-		int n = http_stream_read(&d->http, buf, (int)sizeof(buf));
-		if (n < 0) {
+		long from = d->input_done;
+		long to = from + YTM_RANGE_CHUNK - 1;
+		if (to >= d->input_total) {
+			to = d->input_total - 1;
+		}
+
+		char *piece = NULL;
+		size_t piece_len = 0;
+		if (!fetch_range(d, from, to, &piece, &piece_len)) {
 			return false;
 		}
-		if (n == 0) {
-			*finished = true;
-			return true;
+
+		if (d->file_mode == 0) {
+			mp4adts_result_t r = mp4adts_stream_feed(d->adts, (const uint8_t *)piece, piece_len);
+			free(piece);
+			if (r == MP4ADTS_NOT_FRAGMENTED) {
+				d->fallback_m4a = true;
+				return false;
+			}
+			if (r != MP4ADTS_OK) {
+				set_error(r == MP4ADTS_WRITE_FAILED ? tr("card_write_failed") : tr("ytm_format_unsupported"));
+				return false;
+			}
+		} else if (d->file_mode == 1) {
+			webmogg_result_t r = webmogg_stream_feed(d->webm, (const uint8_t *)piece, piece_len);
+			free(piece);
+			if (r != WEBMOGG_OK) {
+				set_error(r == WEBMOGG_WRITE_FAILED ? tr("card_write_failed") : tr("ytm_format_unsupported"));
+				return false;
+			}
+		} else {
+			// Ordinary MP4 fallback: the bytes are the file.
+			if (fwrite(piece, 1, piece_len, d->f) != piece_len) {
+				fprintf(stderr, "ytmcache: write failed (card full?)\n");
+				free(piece);
+				return false;
+			}
+			free(piece);
 		}
-		if (fwrite(buf, 1, (size_t)n, d->f) != (size_t)n) {
-			fprintf(stderr, "ytmcache: write failed (card full?)\n");
-			return false;
-		}
+
+		d->input_done += (long)piece_len;
 
 		// Push out what was written before announcing it: without the fflush a
 		// reader would go looking on the card for bytes still sitting in the
 		// stdio buffer.
 		fflush(d->f);
-		d->done += n;
+		d->done = ftell(d->f);
 		growfile_progress(d->path, d->done);
+
+		if (d->done == 0 && d->input_done > YTM_STREAM_GUARD_BYTES) {
+			fprintf(stderr, "ytmcache: %ld took %ld KB with no audio produced\n", d->track_id, d->input_done / 1024);
+			set_error(tr("ytm_format_unsupported"));
+			return false;
+		}
 	}
-	return true;
 }
 
 // --- the DASH shape --------------------------------------------------------
@@ -994,132 +1137,132 @@ static bool start_dash(download_t *d, bool *consumed, char *out, size_t size) {
 	return true;
 }
 
-// YouTube Music: one request for the whole file, then the fragments are
-// rewritten as ADTS (see mp4adts.h) and the result written in one go.
-//
-// Unlike Tidal and Qobuz the track does not start playing while it downloads:
-// the ADTS reader indexes the file on open and wants all of it, and a song is
-// 3-5 MB, a few seconds on a home connection. The prefetch fetches the next
-// tracks while the current one plays, so the wait is only for the first.
+// YouTube Music: one URL for the whole track, downloaded in bounded Range
+// chunks and remuxed as it arrives (mp4adts.h / webmogg.h), so playback starts
+// from a prebuffer instead of after the last byte. The rest of the download
+// continues on a worker thread, exactly as the Qobuz path does.
 #define YTM_FILE_LIMIT (80L * 1024L * 1024L)
-#define YTM_CHUNK (8L * 1024L * 1024L)
 
-static bool start_file(download_t *d, bool *consumed, int duration_secs, char *out, size_t size) {
-	(void)duration_secs;
-	prune(d->stream.content_length > 0 ? d->stream.content_length + d->stream.content_length / 8 : 0);
+// The ordinary-MP4 fallback: the file is kept exactly as it came. It is rare
+// enough (itag 140 and 251 are always fragmented or WebM) that it need not
+// stream; a second, plain download is simpler than teaching the fragment
+// reader to hold back a whole file it cannot unwrap.
+static bool file_raw_m4a(download_t *d, char *out, size_t size, bool *consumed) {
+	d->file_mode = 2;
+	d->input_done = 0;
+	d->done = 0;
+	d->fallback_m4a = false;
 
-	struct timespec t0;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-
-	// In ranges, not one plain GET: googlevideo serves a GET without a Range
-	// at roughly real-time speed (a minute for a song), and a ranged one at
-	// full speed. Chunks of 8 MB, the way yt-dlp asks, so long tracks too.
-	long total = d->stream.content_length;
-	if (total <= 0 || total > YTM_FILE_LIMIT) {
-		set_error(total > YTM_FILE_LIMIT ? tr("download_failed") : tr("ytm_no_track_address"));
-		return false;
-	}
-	char *body = malloc((size_t)total);
-	if (!body) {
-		set_error(tr("out_of_memory"));
-		return false;
-	}
-	size_t len = 0;
-	int status = 0;
-	while ((long)len < total) {
-		if (current_generation() != d->generation) {
-			set_error(tr("download_cancelled"));
-			free(body);
-			return false;
-		}
-		long from = (long)len;
-		long to = from + YTM_CHUNK - 1;
-		if (to >= total) {
-			to = total - 1;
-		}
-		char headers[400];
-		snprintf(headers, sizeof(headers), "%s%s%sRange: bytes=%ld-%ld\r\n", d->stream.user_agent[0] ? "User-Agent: " : "",
-				 d->stream.user_agent, d->stream.user_agent[0] ? "\r\n" : "", from, to);
-		http_req_t req = {0};
-		req.extra_headers = headers;
-		req.allow_empty_body = true; // so a 206 counts as the success it is
-		char *piece = NULL;
-		size_t piece_len = 0;
-		bool ok = http_request(d->stream.url, &req, &piece, &piece_len, (size_t)(to - from + 1) + 1024,
-							   FETCH_TIMEOUT_SECS * 2, &status);
-		if (!ok || !piece || (status != 206 && status != 200) || piece_len == 0 ||
-			(long)piece_len > to - from + 1) {
-			const char *why = http_last_error();
-			fprintf(stderr, "ytmcache: %ld range %ld-%ld failed (HTTP %d, %zu bytes)%s%s\n", d->track_id, from, to,
-					status, piece_len, why && why[0] ? ": " : "", why && why[0] ? why : "");
-			set_error(why && why[0] ? why : tr("ytm_cannot_reach_ytm"));
-			free(piece);
-			free(body);
-			return false;
-		}
-		memcpy(body + len, piece, piece_len);
-		len += piece_len;
-		free(piece);
-	}
-	if (current_generation() != d->generation) {
-		set_error(tr("download_cancelled"));
-		free(body);
-		return false;
-	}
-
-	struct timespec t1;
-	clock_gettime(CLOCK_MONOTONIC, &t1);
-	double elapsed = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-	printf("ytmcache: %ld fetched %zu KB in %.1f s\n", d->track_id, len / 1024, elapsed);
-
+	path_with_ext(d->track_id, "m4a", d->path, sizeof(d->path));
+	marker_path(d->path, d->marker, sizeof(d->marker));
 	if (!open_output(d)) {
-		free(body);
 		return false;
 	}
-	growfile_announce(d->path, 0);
+	// Raw: the output is exactly the input, so its length is known.
+	growfile_announce(d->path, d->input_total);
 
-	long frames = 0;
-	int r;
-	if (strstr(d->stream.mime, "opus")) {
-		webmogg_result_t w = webmogg_convert((const uint8_t *)body, len, d->f, &frames);
-		r = w == WEBMOGG_OK ? MP4ADTS_OK : (w == WEBMOGG_WRITE_FAILED ? MP4ADTS_WRITE_FAILED : MP4ADTS_BROKEN);
-	} else {
-		r = mp4adts_convert((const uint8_t *)body, len, d->f, &frames);
-	}
-	if (r == MP4ADTS_NOT_FRAGMENTED) {
-		// An ordinary MP4 after all: kept as it came, under .m4a, which mp4.c
-		// reads. The .aac name announced above is dropped.
-		fclose(d->f);
-		d->f = NULL;
-		remove(d->path);
-		remove(d->marker);
-		growfile_finish(d->path, false);
-		path_with_ext(d->track_id, "m4a", d->path, sizeof(d->path));
-		marker_path(d->path, d->marker, sizeof(d->marker));
-		if (!open_output(d)) {
-			free(body);
-			return false;
-		}
-		growfile_announce(d->path, 0);
-		r = fwrite(body, 1, len, d->f) == len ? MP4ADTS_OK : MP4ADTS_WRITE_FAILED;
-	}
-	free(body);
-
-	if (r != MP4ADTS_OK) {
-		fprintf(stderr, "ytmcache: %ld remux failed (%d)\n", d->track_id, (int)r);
-		set_error(r == MP4ADTS_WRITE_FAILED ? tr("card_write_failed") : tr("ytm_format_unsupported"));
+	bool finished = false;
+	if (!pump_file(d, 0, &finished) || !finished) {
+		set_error(current_generation() != d->generation ? tr("download_cancelled") : tr("download_interrupted"));
 		download_end(d, false);
 		*consumed = true;
 		out[0] = '\0';
 		return false;
 	}
-	fflush(d->f);
-	d->done = ftell(d->f);
-	d->total = 0;
-	growfile_progress(d->path, d->done);
+
 	snprintf(out, size, "%.500s", d->path);
 	download_end(d, true);
 	*consumed = true;
+	return true;
+}
+
+static bool start_file(download_t *d, bool *consumed, int duration_secs, char *out, size_t size) {
+	long total = d->stream.content_length;
+	if (total <= 0 || total > YTM_FILE_LIMIT) {
+		set_error(total > YTM_FILE_LIMIT ? tr("download_failed") : tr("ytm_no_track_address"));
+		return false;
+	}
+	d->input_total = total;
+	d->input_done = 0;
+	d->done = 0;
+
+	// Opus arrives as WebM, rewritten as Ogg; everything else as a fragmented
+	// MP4, rewritten as ADTS.
+	d->file_mode = strstr(d->stream.mime, "opus") != NULL ? 1 : 0;
+
+	// Make room for the whole track before starting: the remuxed output is
+	// close enough to the content length that an eighth of it is comfortable.
+	prune(total + total / 8);
+
+	if (!open_output(d)) {
+		return false;
+	}
+	// A close estimate of the final size: the remux keeps the audio bytes and
+	// adds only framing, so the content length is within a percent or two. It
+	// is what growfile_span needs to know this file is still growing.
+	growfile_announce(d->path, total);
+
+	if (d->file_mode == 1) {
+		d->webm = webmogg_stream_begin(d->f);
+		if (!d->webm) {
+			set_error(tr("out_of_memory"));
+			download_end(d, false);
+			*consumed = true;
+			out[0] = '\0';
+			return false;
+		}
+	} else {
+		d->adts = mp4adts_stream_begin(d->f);
+		if (!d->adts) {
+			set_error(tr("out_of_memory"));
+			download_end(d, false);
+			*consumed = true;
+			out[0] = '\0';
+			return false;
+		}
+	}
+
+	bool finished = false;
+	if (!pump_file(d, prebuffer_target(d, duration_secs), &finished)) {
+		if (d->fallback_m4a) {
+			// Not fragmented after all: discard the ADTS half and keep the
+			// file as the plain .m4a it is.
+			char old_path[512];
+			snprintf(old_path, sizeof(old_path), "%s", d->path);
+			char old_marker[544];
+			snprintf(old_marker, sizeof(old_marker), "%s", d->marker);
+			if (d->adts) {
+				mp4adts_stream_end(d->adts);
+				d->adts = NULL;
+			}
+			if (d->f) {
+				fclose(d->f);
+				d->f = NULL;
+			}
+			remove(old_path);
+			remove(old_marker);
+			growfile_finish(old_path, false);
+			return file_raw_m4a(d, out, size, consumed);
+		}
+		set_error(current_generation() != d->generation ? tr("download_cancelled") : tr("download_interrupted"));
+		download_end(d, false);
+		*consumed = true;
+		out[0] = '\0';
+		return false;
+	}
+
+	if (finished) {
+		// Short track: the prebuffer was the whole thing.
+		snprintf(out, size, "%.500s", d->path);
+		download_end(d, true);
+		*consumed = true;
+		return true;
+	}
+
+	// The prebuffer is on the card: hand the path back so the decoder starts,
+	// and let the download continue on its thread.
+	snprintf(out, size, "%.500s", d->path);
+	*consumed = false;
 	return true;
 }
 

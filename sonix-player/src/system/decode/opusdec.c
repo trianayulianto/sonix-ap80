@@ -447,3 +447,73 @@ bool opusdec_seek(opusdec_t *o, uint64_t frame) {
 	}
 	return op_pcm_seek(o->of, (ogg_int64_t)frame) == 0;
 }
+
+// ---------------------------------------------------------------------------
+// A cache file that is still being written
+//
+// opusfile is handed the growfile rather than a path: its read callback blocks
+// on growfile_read() until the next piece lands, so reaching the current end of
+// the file is not mistaken for the end of the track. A seek to the end is
+// refused (the end is not written), which is how opusfile is told the stream is
+// non-seekable: it then streams it and reports no total, and op_pcm_seek()
+// fails instead of parking the audio thread on bytes minutes away.
+// ---------------------------------------------------------------------------
+
+static int grow_opus_read(void *s, unsigned char *ptr, int n) {
+	if (n <= 0) {
+		return 0;
+	}
+	return (int)growfile_read((growfile_t *)s, ptr, (size_t)n);
+}
+
+static int grow_opus_seek(void *s, opus_int64 off, int whence) {
+	if (whence == SEEK_END || off < 0) {
+		return -1;
+	}
+	int origin = (whence == SEEK_CUR) ? 1 : 0;
+	return growfile_seek((growfile_t *)s, (long)off, origin) ? 0 : -1;
+}
+
+static opus_int64 grow_opus_tell(void *s) { return (opus_int64)growfile_tell((growfile_t *)s); }
+
+static int grow_opus_close(void *s) {
+	(void)s; // the caller owns the growfile and closes it
+	return 0;
+}
+
+static const OpusFileCallbacks GROW_CALLBACKS = {grow_opus_read, grow_opus_seek, grow_opus_tell, grow_opus_close};
+
+opusdec_t *opusdec_open_growing(growfile_t *g) {
+	if (!g) {
+		return NULL;
+	}
+
+	int err = 0;
+	OggOpusFile *of = op_open_callbacks(g, &GROW_CALLBACKS, NULL, 0, &err);
+	if (!of) {
+		fprintf(stderr, "opus: growing stream does not open (error %d)\n", err);
+		return NULL;
+	}
+
+	int ch = channels_of(of);
+	if (ch == 0) {
+		fprintf(stderr, "opus: growing stream has a channel count we do not know how to handle\n");
+		op_free(of);
+		return NULL;
+	}
+
+	opusdec_t *o = calloc(1, sizeof(*o));
+	if (!o) {
+		op_free(of);
+		return NULL;
+	}
+	o->of = of;
+	o->force_stereo = (ch > 2);
+	o->channels = o->force_stereo ? 2 : ch;
+	// The stream has not ended: the total is not knowable yet, and zero is how
+	// the rest of the player says "still growing".
+	o->frames = 0;
+
+	printf("opus: growing stream opened -- 48000 Hz, %d ch\n", o->channels);
+	return o;
+}

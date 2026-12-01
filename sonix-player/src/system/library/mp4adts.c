@@ -1,5 +1,6 @@
 #include "mp4adts.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static uint32_t be32(const uint8_t *p) {
@@ -289,6 +290,21 @@ static mp4adts_result_t do_moof(const uint8_t *d, size_t size, const box_t *moof
 	return MP4ADTS_OK;
 }
 
+// The two things a moof needs from the moov: the codec config, and the default
+// sample size the fragments may leave out.
+static bool parse_moov(const uint8_t *d, const box_t *moov, asc_t *asc, uint32_t *trex_size) {
+	if (!find_asc(d, moov, asc)) {
+		return false;
+	}
+	*trex_size = 0;
+	box_t mvex, trex;
+	if (find_child(d, moov->payload, moov->end, "mvex", &mvex) &&
+		find_child(d, mvex.payload, mvex.end, "trex", &trex) && trex.payload + 24 <= trex.end) {
+		*trex_size = be32(d + trex.payload + 16);
+	}
+	return true;
+}
+
 mp4adts_result_t mp4adts_convert(const uint8_t *d, size_t size, FILE *out, long *frames_out) {
 	long frames = 0;
 	if (frames_out) {
@@ -300,16 +316,9 @@ mp4adts_result_t mp4adts_convert(const uint8_t *d, size_t size, FILE *out, long 
 		return MP4ADTS_BROKEN;
 	}
 	asc_t asc;
-	if (!find_asc(d, &moov, &asc)) {
-		return MP4ADTS_NOT_AAC;
-	}
-
-	// trex may carry the default sample size the fragments then leave out.
 	uint32_t trex_size = 0;
-	box_t mvex, trex;
-	if (find_child(d, moov.payload, moov.end, "mvex", &mvex) &&
-		find_child(d, mvex.payload, mvex.end, "trex", &trex) && trex.payload + 24 <= trex.end) {
-		trex_size = be32(d + trex.payload + 16);
+	if (!parse_moov(d, &moov, &asc, &trex_size)) {
+		return MP4ADTS_NOT_AAC;
 	}
 
 	bool any_moof = false;
@@ -333,4 +342,179 @@ mp4adts_result_t mp4adts_convert(const uint8_t *d, size_t size, FILE *out, long 
 		*frames_out = frames;
 	}
 	return frames > 0 ? MP4ADTS_OK : MP4ADTS_BROKEN;
+}
+
+// --- streaming -------------------------------------------------------------
+
+typedef enum { BOX_MORE = 0, BOX_READY, BOX_BAD } box_peek_t;
+
+// Like read_box(), but for a growing buffer: a box whose declared size the
+// buffer does not hold yet is BOX_MORE, not an error. A size of zero ("to the
+// end of the enclosing space") cannot be bounded, so it is refused: YouTube's
+// fragments always state their size.
+static box_peek_t peek_box(const uint8_t *d, size_t len, size_t at, box_t *b) {
+	if (at + 8 > len) {
+		return BOX_MORE;
+	}
+	uint64_t size = be32(d + at);
+	size_t header = 8;
+	if (size == 1) {
+		if (at + 16 > len) {
+			return BOX_MORE;
+		}
+		size = be64(d + at + 8);
+		header = 16;
+	} else if (size == 0) {
+		return BOX_BAD;
+	}
+	if (size < header) {
+		return BOX_BAD;
+	}
+	memcpy(b->type, d + at + 4, 4);
+	b->type[4] = '\0';
+	b->start = at;
+	b->payload = at + header;
+	if (size > (uint64_t)(len - at)) {
+		return BOX_MORE;
+	}
+	b->end = at + (size_t)size;
+	return BOX_READY;
+}
+
+struct mp4adts_stream {
+	FILE *out;
+	uint8_t *buf;
+	size_t len;
+	size_t cap;
+	bool have_moov;
+	mp4adts_result_t result; // sticky once no longer MP4ADTS_OK
+	asc_t asc;
+	uint32_t trex_size;
+	long frames;
+};
+
+static bool stream_append(mp4adts_stream_t *s, const uint8_t *data, size_t len) {
+	if (s->len + len > s->cap) {
+		size_t cap = s->cap ? s->cap : 65536;
+		while (cap < s->len + len) {
+			cap *= 2;
+		}
+		uint8_t *bigger = realloc(s->buf, cap);
+		if (!bigger) {
+			return false;
+		}
+		s->buf = bigger;
+		s->cap = cap;
+	}
+	memcpy(s->buf + s->len, data, len);
+	s->len += len;
+	return true;
+}
+
+static void stream_consume(mp4adts_stream_t *s, size_t n) {
+	if (n >= s->len) {
+		s->len = 0;
+		return;
+	}
+	memmove(s->buf, s->buf + n, s->len - n);
+	s->len -= n;
+}
+
+mp4adts_stream_t *mp4adts_stream_begin(FILE *out) {
+	mp4adts_stream_t *s = calloc(1, sizeof(*s));
+	if (!s) {
+		return NULL;
+	}
+	s->out = out;
+	s->result = MP4ADTS_OK;
+	return s;
+}
+
+mp4adts_result_t mp4adts_stream_feed(mp4adts_stream_t *s, const uint8_t *data, size_t len) {
+	if (!s) {
+		return MP4ADTS_BROKEN;
+	}
+	if (s->result != MP4ADTS_OK) {
+		return s->result;
+	}
+	if (len && !stream_append(s, data, len)) {
+		s->result = MP4ADTS_BROKEN;
+		return s->result;
+	}
+
+	for (;;) {
+		if (s->len < 8) {
+			return MP4ADTS_OK; // a box header needs eight bytes
+		}
+
+		box_t b;
+		box_peek_t pb = peek_box(s->buf, s->len, 0, &b);
+		if (pb == BOX_MORE) {
+			return MP4ADTS_OK;
+		}
+		if (pb == BOX_BAD) {
+			s->result = MP4ADTS_BROKEN;
+			return s->result;
+		}
+
+		if (!s->have_moov) {
+			bool is_moov = memcmp(b.type, "moov", 4) == 0;
+			bool is_fragment = memcmp(b.type, "moof", 4) == 0;
+			bool is_media = memcmp(b.type, "mdat", 4) == 0;
+			if (is_media || is_fragment) {
+				// The sample tables still have to come: an ordinary MP4,
+				// which has to be kept whole as .m4a.
+				s->result = MP4ADTS_NOT_FRAGMENTED;
+				return s->result;
+			}
+			if (is_moov) {
+				if (!parse_moov(s->buf, &b, &s->asc, &s->trex_size)) {
+					s->result = MP4ADTS_NOT_AAC;
+					return s->result;
+				}
+				s->have_moov = true;
+			}
+			stream_consume(s, b.end);
+			continue;
+		}
+
+		if (memcmp(b.type, "moof", 4) == 0) {
+			// The samples live in the mdat that follows: wait for it whole,
+			// then unwrap the pair. b.start is zero, which is what do_moof()
+			// expects for its default-base-is-moof arithmetic.
+			box_t m;
+			box_peek_t pm = peek_box(s->buf, s->len, b.end, &m);
+			if (pm == BOX_MORE) {
+				return MP4ADTS_OK;
+			}
+			if (pm == BOX_BAD || memcmp(m.type, "mdat", 4) != 0) {
+				s->result = MP4ADTS_BROKEN;
+				return s->result;
+			}
+			mp4adts_result_t r = do_moof(s->buf, m.end, &b, s->trex_size, &s->asc, s->out, &s->frames);
+			if (r != MP4ADTS_OK) {
+				s->result = r;
+				return s->result;
+			}
+			stream_consume(s, m.end);
+			continue;
+		}
+		if (memcmp(b.type, "mdat", 4) == 0) {
+			// Media with no fragment around it.
+			s->result = MP4ADTS_NOT_FRAGMENTED;
+			return s->result;
+		}
+
+		stream_consume(s, b.end);
+	}
+}
+
+long mp4adts_stream_frames(const mp4adts_stream_t *s) { return s ? s->frames : 0; }
+
+void mp4adts_stream_end(mp4adts_stream_t *s) {
+	if (!s) {
+		return;
+	}
+	free(s->buf);
+	free(s);
 }
