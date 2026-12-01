@@ -35,6 +35,55 @@
 
 static char cache_dir[512];
 
+// The length the API gave for a track, kept for the now-playing bar while the
+// file is still being written. A growing file has no length the decoder can
+// report -- its end is not on the card yet -- so without this the whole song
+// reads as 0:00 until the last byte lands, which is exactly the stretch the
+// listener is going through. A handful of slots is enough: only the track
+// playing and the one or two prefetched ahead of it are ever asked about.
+#define YTMCACHE_DURATIONS 8
+static struct {
+	long id;
+	int secs;
+} durations[YTMCACHE_DURATIONS];
+static int durations_next;
+static pthread_mutex_t durations_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void durations_set(long id, int secs) {
+	if (id <= 0 || secs <= 0) {
+		return;
+	}
+	pthread_mutex_lock(&durations_lock);
+	for (int i = 0; i < YTMCACHE_DURATIONS; i++) {
+		if (durations[i].id == id) {
+			durations[i].secs = secs;
+			pthread_mutex_unlock(&durations_lock);
+			return;
+		}
+	}
+	durations[durations_next].id = id;
+	durations[durations_next].secs = secs;
+	durations_next = (durations_next + 1) % YTMCACHE_DURATIONS;
+	pthread_mutex_unlock(&durations_lock);
+}
+
+int ytmcache_duration_secs(const char *path) {
+	long id = ytmcache_track_id(path);
+	if (id <= 0) {
+		return 0;
+	}
+	int secs = 0;
+	pthread_mutex_lock(&durations_lock);
+	for (int i = 0; i < YTMCACHE_DURATIONS; i++) {
+		if (durations[i].id == id) {
+			secs = durations[i].secs;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&durations_lock);
+	return secs;
+}
+
 static __thread char last_error[192];
 
 const char *ytmcache_last_error(void) { return last_error; }
@@ -1290,6 +1339,10 @@ bool ytmcache_start(long track_id, const ytm_stream_t *stream, int duration_secs
 		set_error(tr("ytm_manifest_incomplete"));
 		return false;
 	}
+
+	// Kept for the now-playing bar before the file is complete: the decoder
+	// cannot know the length of a file whose end has not been written.
+	durations_set(track_id, duration_secs);
 
 	const char *ext = ytmcache_extension(stream);
 

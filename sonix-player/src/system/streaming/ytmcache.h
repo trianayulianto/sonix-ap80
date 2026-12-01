@@ -132,6 +132,13 @@ bool ytmcache_album_id(const char *path, char *out, size_t size);
 // on success. Per thread, like http_last_error().
 const char *ytmcache_last_error(void);
 
+// The length of the track, in seconds, as the API gave it when it was
+// requested; 0 when this path is not a track of this cache or the length is
+// not known. Needed only while a track is still downloading: a growing file has
+// no length the decoder can report, so the now-playing bar takes it from here
+// until the last byte lands.
+int ytmcache_duration_secs(const char *path);
+
 // The YouTube Music track id from the local path, 0 if that path is not a track of this
 // cache. The file name is the id ("12345678.flac"): a playing file always maps
 // back to the YouTube Music track, which is what lets the player's favourite star and

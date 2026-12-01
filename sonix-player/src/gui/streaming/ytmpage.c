@@ -1290,7 +1290,11 @@ static bool prepare_track(const ytm_track_t *track, char *path, size_t size) {
 		return false;
 	}
 
-	if (!ytmcache_start(track->id, stream, track->duration, path, size)) {
+	// The list row's duration when it had one, otherwise the length the player
+	// response stated. The cache needs it for the prebuffer and keeps it for
+	// the now-playing bar until the file is complete.
+	int duration = track->duration > 0 ? track->duration : stream->duration_secs;
+	if (!ytmcache_start(track->id, stream, duration, path, size)) {
 		free(stream);
 		return false;
 	}
@@ -1351,7 +1355,8 @@ static void do_play(int index) {
 	}
 
 	char path[512];
-	if (!ytmcache_start(track->id, stream, track->duration, path, sizeof(path))) {
+	int duration = track->duration > 0 ? track->duration : stream->duration_secs;
+	if (!ytmcache_start(track->id, stream, duration, path, sizeof(path))) {
 		// The cache says what went wrong: no card, no network, card full. The
 		// generic "download failed" is only for when even it does not know.
 		const char *why = ytmcache_last_error();
