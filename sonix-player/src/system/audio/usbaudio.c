@@ -736,10 +736,3 @@ bool usbaudio_output_pcm(char *out, size_t out_size) {
 }
 
 bool usbaudio_has_volume_control(void) { return active_card >= 0 && volume_control[0] && volume_max > volume_min; }
-
-void usbaudio_card_name(char *out, size_t out_size) {
-	if (!out || out_size == 0) {
-		return;
-	}
-	snprintf(out, out_size, "%s", active_name);
-}

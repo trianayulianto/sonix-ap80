@@ -1171,16 +1171,6 @@ static bool raw_from_cover(const cover_image_t *src, raw_image_t *out) {
 	return true;
 }
 
-bool cover_blur_copy(const cover_image_t *src, cover_image_t *out) {
-	if (!src) {
-		if (out) {
-			memset(out, 0, sizeof(*out));
-		}
-		return false;
-	}
-	return cover_blur_fill(src, (int)src->dsc.header.w, (int)src->dsc.header.h, out);
-}
-
 bool cover_blur_fill(const cover_image_t *src, int out_w, int out_h, cover_image_t *out) {
 	if (!out) {
 		return false;
@@ -1447,13 +1437,6 @@ bool cover_load_for_file(const char *filepath, int box_w, int box_h, cover_fit_t
 
 	image_request_t req = {.w = box_w, .h = box_h, .fit = fit, .backdrop = false};
 	return build_from_sources(filepath, false, &req, 1, out) == COVER_BUILD_OK;
-}
-
-bool cover_load_for_dir(const char *dirpath, int box_w, int box_h, cover_fit_t fit, cover_image_t *out) {
-	memset(out, 0, sizeof(*out));
-
-	image_request_t req = {.w = box_w, .h = box_h, .fit = fit, .backdrop = false};
-	return build_from_sources(dirpath, true, &req, 1, out) == COVER_BUILD_OK;
 }
 
 // A picture that is simply a file, with no track and no folder behind it.

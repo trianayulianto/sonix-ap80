@@ -1,5 +1,7 @@
 #include "webmogg.h"
 
+#include "src/system/core/utils.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -539,32 +541,7 @@ struct webmogg_stream {
 	walk_t w;
 };
 
-static bool stream_append(webmogg_stream_t *s, const uint8_t *data, size_t len) {
-	if (s->len + len > s->cap) {
-		size_t cap = s->cap ? s->cap : 65536;
-		while (cap < s->len + len) {
-			cap *= 2;
-		}
-		uint8_t *bigger = realloc(s->buf, cap);
-		if (!bigger) {
-			return false;
-		}
-		s->buf = bigger;
-		s->cap = cap;
-	}
-	memcpy(s->buf + s->len, data, len);
-	s->len += len;
-	return true;
-}
 
-static void stream_consume(webmogg_stream_t *s, size_t n) {
-	if (n >= s->len) {
-		s->len = 0;
-		return;
-	}
-	memmove(s->buf, s->buf + n, s->len - n);
-	s->len -= n;
-}
 
 webmogg_stream_t *webmogg_stream_begin(FILE *out) {
 	webmogg_stream_t *s = calloc(1, sizeof(*s));
@@ -601,7 +578,7 @@ webmogg_result_t webmogg_stream_feed(webmogg_stream_t *s, const uint8_t *data, s
 	if (s->result != WEBMOGG_OK) {
 		return s->result;
 	}
-	if (len && !stream_append(s, data, len)) {
+	if (len && !utils_growbuf_append(&s->buf, &s->len, &s->cap, data, len)) {
 		s->result = WEBMOGG_BROKEN;
 		return s->result;
 	}
@@ -624,7 +601,7 @@ webmogg_result_t webmogg_stream_feed(webmogg_stream_t *s, const uint8_t *data, s
 				s->result = WEBMOGG_BROKEN;
 				return s->result;
 			}
-			stream_consume(s, payload);
+			utils_growbuf_consume(s->buf, &s->len, payload);
 			s->stage = 2;
 			continue;
 		}
@@ -643,7 +620,7 @@ webmogg_result_t webmogg_stream_feed(webmogg_stream_t *s, const uint8_t *data, s
 				s->result = WEBMOGG_BROKEN;
 				return s->result;
 			}
-			stream_consume(s, end);
+			utils_growbuf_consume(s->buf, &s->len, end);
 			s->stage = 1;
 			continue;
 		}
@@ -669,7 +646,7 @@ webmogg_result_t webmogg_stream_feed(webmogg_stream_t *s, const uint8_t *data, s
 					return s->result;
 				}
 			}
-			stream_consume(s, end);
+			utils_growbuf_consume(s->buf, &s->len, end);
 			continue;
 		}
 		if (id == ID_CLUSTER) {
@@ -685,14 +662,12 @@ webmogg_result_t webmogg_stream_feed(webmogg_stream_t *s, const uint8_t *data, s
 				s->result = rr;
 				return rr;
 			}
-			stream_consume(s, end);
+			utils_growbuf_consume(s->buf, &s->len, end);
 			continue;
 		}
-		stream_consume(s, end); // Cues, Info, anything else
+		utils_growbuf_consume(s->buf, &s->len, end); // Cues, Info, anything else
 	}
 }
-
-long webmogg_stream_packets(const webmogg_stream_t *s) { return s ? s->w.packets : 0; }
 
 webmogg_result_t webmogg_stream_end(webmogg_stream_t *s) {
 	if (!s) {

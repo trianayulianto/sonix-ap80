@@ -33,7 +33,6 @@
 // The card, and with it where backups live: <sd_root>/Playlist. Called once at
 // startup, and again whenever a card is mounted.
 void playlists_init(const char *sd_root);
-const char *playlists_dir(void);
 
 // The card folder: when on, the playlists are the .m3u and .m3u8 files in
 // <sd_root>/Playlists instead of the index's own, which are left as they are
@@ -78,15 +77,6 @@ bool playlists_move(const char *name, int from, int to);
 void playlists_track_names(const char *track_path, char *title, size_t title_size, char *artist,
 						   size_t artist_size);
 
-// Reads a playlist. `paths_out` receives the resolved paths; `titles_out` and
-// `artists_out` (either may be NULL) receive the name each row should show,
-// taken from the track's own tags -- the #EXTINF line, when there is one, is
-// only a fallback, and the stock player's playlists carry none at all. An entry
-// in `artists_out` may be NULL where the track has no artist. Every returned
-// array is freed with playlists_free_list().
-int playlists_load(const char *name, char ***paths_out, char ***titles_out, char ***artists_out);
-void playlists_free_list(char **list, int count);
-
 // Drops the playlist. Its backup, if it has one, is left alone.
 bool playlists_delete(const char *name);
 
@@ -108,14 +98,11 @@ bool playlists_has_track(const char *name, const char *track_path);
 int playlists_remove_positions(const char *name, const int *positions, int count);
 
 // How many tracks a playlist holds: a COUNT over its table, so no card is
-// touched and nothing is read. The two are the same question, and
-// playlists_count_lines() is kept only as the older name for it.
+// touched and nothing is read.
 int playlists_count_tracks(const char *name);
-int playlists_count_lines(const char *name);
 
 // The backup file's path, modification time and size. False when there is no
 // backup.
-bool playlists_file_stamp(const char *name, char *path_out, size_t path_size, long *mtime_out, long *size_out);
 
 // Writes the playlist out as <card>/Playlist/<name>.m3u, replacing an earlier
 // backup of the same name. Every entry goes in, missing files included: a

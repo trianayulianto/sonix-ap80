@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "src/system/core/utils.h"
 #include <strings.h>
 
 // A language is a table: one arena holding all the text, one array of entries
@@ -162,17 +164,6 @@ static const char *table_find_by_value(const table_t *t, const char *value) {
 // files
 // ---------------------------------------------------------------------------
 
-static char *trim(char *s) {
-	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
-		s++;
-	}
-	char *end = s + strlen(s);
-	while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
-		end--;
-	}
-	*end = '\0';
-	return s;
-}
 
 // The escapes a one-line INI needs: a translation may want a line break, and
 // it has to be able to write a backslash.
@@ -208,7 +199,7 @@ static bool load_file(table_t *t, const char *path) {
 
 	char line[1024]; // twice the longest sentence in the interface
 	while (fgets(line, sizeof(line), f)) {
-		char *s = trim(line);
+		char *s = utils_str_trim(line);
 		if (!s[0] || s[0] == '#' || s[0] == ';' || s[0] == '[') {
 			continue;
 		}
@@ -219,8 +210,8 @@ static bool load_file(table_t *t, const char *path) {
 			continue;
 		}
 		*eq = '\0';
-		char *key = trim(s);
-		char *value = trim(eq + 1);
+		char *key = utils_str_trim(s);
+		char *value = utils_str_trim(eq + 1);
 		unescape(key);
 		unescape(value);
 		table_add(t, key, value);
@@ -512,7 +503,7 @@ static bool read_declared_name(const char *name, char *out, size_t size) {
 	bool got = false;
 	char line[256];
 	while (!got && fgets(line, sizeof(line), f)) {
-		char *s = trim(line);
+		char *s = utils_str_trim(line);
 		if (s[0] != '[') {
 			continue;
 		}
@@ -528,7 +519,7 @@ static bool read_declared_name(const char *name, char *out, size_t size) {
 		if (!colon) {
 			continue;
 		}
-		char *value = trim(colon + 1);
+		char *value = utils_str_trim(colon + 1);
 		if (value[0]) {
 			snprintf(out, size, "%s", value);
 			got = true;

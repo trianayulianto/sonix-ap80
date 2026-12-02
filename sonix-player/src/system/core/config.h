@@ -60,7 +60,6 @@ config_store_t *config_main_store(void);
 config_store_t *config_ebook_store(void);
 
 bool config_store_init(config_store_t *store, const char *path);
-const char *config_store_path(const config_store_t *store);
 
 const char *config_store_get(config_store_t *store, const char *section, const char *key, const char *fallback);
 long config_store_get_int(config_store_t *store, const char *section, const char *key, long fallback);

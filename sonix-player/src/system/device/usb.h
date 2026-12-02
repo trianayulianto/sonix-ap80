@@ -35,7 +35,6 @@ bool usb_storage_active(void);
 // mass-storage gadget over the audio one, and the computer both loses the
 // audio stream and gains a microSD it should not have.
 void usb_set_dac_mode(bool on);
-bool usb_dac_mode(void);
 
 // Coordination with ADB, whose init script needs the one USB controller for
 // its own gadget: yield unbinds the storage gadget before adbd starts, reclaim
@@ -54,8 +53,6 @@ bool usb_vbus_present(void);
 // this SoC will not suspend past -- the board reset instead of resuming.
 // prepare() hands the controller back before the SoC goes down; restore()
 // rebuilds and rebinds the gadget afterwards.
-void usb_suspend_prepare(void);
-void usb_resume_restore(void);
 
 // The product string: the model's name without the maker's
 const char *usb_product(void);

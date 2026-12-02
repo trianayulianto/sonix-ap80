@@ -54,7 +54,6 @@ mp4adts_stream_t *mp4adts_stream_begin(FILE *out);
 mp4adts_result_t mp4adts_stream_feed(mp4adts_stream_t *s, const uint8_t *data, size_t len);
 
 // How many ADTS frames have been written so far.
-long mp4adts_stream_frames(const mp4adts_stream_t *s);
 
 // Frees the state. Does not touch `out`.
 void mp4adts_stream_end(mp4adts_stream_t *s);

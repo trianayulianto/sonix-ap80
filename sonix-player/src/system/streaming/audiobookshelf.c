@@ -369,23 +369,6 @@ const char *audiobookshelf_server(void) {
 	return display;
 }
 
-void audiobookshelf_set_credentials(const char *server, const char *token) {
-	pthread_mutex_lock(&credentials_lock);
-	normalize_server(server, server_url, sizeof(server_url));
-	snprintf(bearer_token, sizeof(bearer_token), "%s", token ? token : "");
-	config_set("audiobookshelf", "server", server_url);
-	config_set("audiobookshelf", "token", bearer_token);
-	pthread_mutex_unlock(&credentials_lock);
-	config_save();
-	if (audiobookshelf_configured()) pthread_once(&progress_once, progress_worker_start);
-	pthread_mutex_lock(&progress_lock);
-	progress_wake = true;
-	pthread_cond_signal(&progress_cond);
-	pthread_mutex_unlock(&progress_lock);
-}
-
-void audiobookshelf_clear_credentials(void) { audiobookshelf_set_credentials("", ""); }
-
 static void error_from_response(int status, const char *body) {
 	if (status == 401 || status == 403) {
 		set_error("Audiobookshelf refused the token.");
@@ -1104,10 +1087,6 @@ int audiobookshelf_libraries(audiobookshelf_library_t *out, int max) {
 	free(body);
 	diag_record(true, "libraries", diag_key, "", diag_now_ms());
 	return written;
-}
-
-int audiobookshelf_items(const char *library_id, int page, audiobookshelf_item_t *out, int max, int *total_out) {
-	return audiobookshelf_filtered_items(library_id, page, "", out, max, total_out);
 }
 
 // Legacy M1 entry point, kept for the un-migrated GUI (§10.3). The request

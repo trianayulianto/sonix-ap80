@@ -39,7 +39,6 @@ void replaygain_load(const song_metadata_t *meta);
 
 // What is being applied right now, in dB, and whether anything is. For the
 // interface to be able to say so.
-bool replaygain_active(void);
 double replaygain_current_db(void);
 
 // In place on interleaved PCM, audio thread only. A no-op when off or when the

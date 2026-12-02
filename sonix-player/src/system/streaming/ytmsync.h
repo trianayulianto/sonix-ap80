@@ -42,8 +42,6 @@ typedef void (*ytmsync_done_cb)(bool ok, const char *error, void *user);
 // put back if the request fails.
 void ytmsync_favorite_toggle(long track_id, bool want, ytmsync_done_cb done, void *user);
 
-void ytmsync_playlist_add(const char *playlist_id, long track_id, ytmsync_done_cb done, void *user);
-void ytmsync_playlist_create_with(const char *name, long track_id, ytmsync_done_cb done, void *user);
 
 // Adds or removes an album from the favourites. Albums have no mirror like
 // tracks do: in the lists the menu already states which way it will go (add
@@ -57,8 +55,5 @@ void ytmsync_playlist_remove(const char *playlist_id, ytmsync_done_cb done, void
 
 #define YTMSYNC_PLAYLISTS_MAX 60
 
-void ytmsync_playlists_refresh(void (*done)(void));
-int ytmsync_playlists(ytm_playlist_t *out, int max);
-bool ytmsync_playlists_known(void);
 
 #endif /* YTMSYNC_H */

@@ -148,7 +148,6 @@ int qobuz_playlist_tracks(long playlist_id, int offset, qobuz_track_t *out, int 
 
 int qobuz_favorite_tracks(int offset, qobuz_track_t *out, int max);
 int qobuz_favorite_albums(int offset, qobuz_album_t *out, int max);
-int qobuz_favorite_artists(int offset, qobuz_artist_t *out, int max);
 int qobuz_user_playlists(int offset, qobuz_playlist_t *out, int max);
 
 // The collections Qobuz curates: `type` is one of its own ("new-releases",

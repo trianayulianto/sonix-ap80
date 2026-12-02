@@ -33,7 +33,6 @@ typedef struct {
 // any icon in the opposite corner, so the cards never sit under them.
 // Repaints one tile in place: its picture and its caption, so a page whose
 // tiles change does not have to build its grid again.
-void gridpage_set_tile(lv_obj_t *grid, int index, const lv_image_dsc_t *icon, const char *label);
 
 lv_obj_t *gridpage_build(lv_obj_t *screen, gui_config_t *cfg, const grid_entry_t *entries, int count, int columns, int rows,
 					bool clear_corner_buttons);
@@ -68,7 +67,6 @@ typedef void (*grid_moved_cb_t)(const char *label, int position);
 void gridpage_set_arrangeable(lv_obj_t *grid, const char *key, grid_moved_cb_t moved);
 
 // True while a tile is being carried.
-bool gridpage_carry_active(void);
 
 // Lets a grid built with more entries than `columns` x `rows` scroll to the
 // rest, the tiles keeping the size that grid gives them.

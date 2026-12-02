@@ -45,7 +45,6 @@ bool albumart_load_for_file(const char *filepath, albumart_t *out);
 
 // Same, but only looks for a cover image file inside `dirpath`. Used for
 // folder rows in the file browser, where there is no single track to read.
-bool albumart_load_for_dir(const char *dirpath, albumart_t *out);
 
 // The same two sources, one at a time and best first (0 = the embedded
 // picture, 1 = a cover file in the folder; for a directory, 0 = the cover file,

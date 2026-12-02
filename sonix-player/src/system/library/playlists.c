@@ -63,8 +63,6 @@ void playlists_init(const char *sd_root) {
 	pthread_mutex_unlock(&card_lock);
 }
 
-const char *playlists_dir(void) { return dir_path; }
-
 void playlists_set_card_folder_mode(bool on) {
 	pthread_mutex_lock(&card_lock);
 	card_mode = on;
@@ -920,103 +918,12 @@ static int rows_from_file(const char *name, const char *file_path, const char *b
 // that wants the lot in one go has it.
 // ---------------------------------------------------------------------------
 
-int playlists_load(const char *name, char ***paths_out, char ***titles_out, char ***artists_out) {
-	if (paths_out) {
-		*paths_out = NULL;
-	}
-	if (titles_out) {
-		*titles_out = NULL;
-	}
-	if (artists_out) {
-		*artists_out = NULL;
-	}
-	if (!name_is_usable(name)) {
-		return 0;
-	}
-
-	int capacity = playlists_count_tracks(name);
-	if (capacity <= 0) {
-		return 0;
-	}
-
-	char **paths = malloc((size_t)capacity * sizeof(*paths));
-	char **titles = malloc((size_t)capacity * sizeof(*titles));
-	char **artists = malloc((size_t)capacity * sizeof(*artists));
-	if (!paths || !titles || !artists) {
-		free(paths);
-		free(titles);
-		free(artists);
-		return 0;
-	}
-
-	library_playlist_row_t page[PLAYLIST_PAGE];
-	int count = 0;
-	for (int offset = 0; count < capacity; offset += PLAYLIST_PAGE) {
-		int got = library_playlist_page(name, offset, PLAYLIST_PAGE, page);
-		if (got <= 0) {
-			break;
-		}
-		for (int i = 0; i < got && count < capacity; i++) {
-			if (!page[i].present) {
-				continue;
-			}
-			paths[count] = strdup(page[i].path);
-			titles[count] = strdup(page[i].title);
-			artists[count] = page[i].artist[0] ? strdup(page[i].artist) : NULL;
-			if (!paths[count] || !titles[count]) {
-				goto done;
-			}
-			count++;
-		}
-		if (got < PLAYLIST_PAGE) {
-			break;
-		}
-	}
-done:
-
-	if (count == 0) {
-		playlists_free_list(paths, 0);
-		playlists_free_list(titles, 0);
-		playlists_free_list(artists, 0);
-		return 0;
-	}
-
-	if (paths_out) {
-		*paths_out = paths;
-	} else {
-		playlists_free_list(paths, count);
-	}
-	if (titles_out) {
-		*titles_out = titles;
-	} else {
-		playlists_free_list(titles, count);
-	}
-	if (artists_out) {
-		*artists_out = artists;
-	} else {
-		playlists_free_list(artists, count);
-	}
-	return count;
-}
-
-void playlists_free_list(char **list, int count) {
-	if (!list) {
-		return;
-	}
-	for (int i = 0; i < count; i++) {
-		free(list[i]);
-	}
-	free(list);
-}
-
 // Both counters are the same question asked of the same column, and the answer
 // is a COUNT over one small table: no card, no file, nothing to correct
 // afterwards.
 int playlists_count_tracks(const char *name) {
 	return name_is_usable(name) ? library_playlist_count(name) : 0;
 }
-
-int playlists_count_lines(const char *name) { return playlists_count_tracks(name); }
 
 // ---------------------------------------------------------------------------
 // import
@@ -1483,27 +1390,6 @@ bool playlists_backup(const char *name, char *path_out, size_t path_size) {
 	}
 	if (path_out && path_size) {
 		copy_capped(path_out, path_size, target);
-	}
-	return true;
-}
-
-bool playlists_file_stamp(const char *name, char *path_out, size_t path_size, long *mtime_out, long *size_out) {
-	char path[600];
-	if (!file_for(name, path, sizeof(path))) {
-		return false;
-	}
-	struct stat st;
-	if (stat(path, &st) != 0) {
-		return false;
-	}
-	if (path_out && path_size > 0) {
-		snprintf(path_out, path_size, "%s", path);
-	}
-	if (mtime_out) {
-		*mtime_out = (long)st.st_mtime;
-	}
-	if (size_out) {
-		*size_out = (long)st.st_size;
 	}
 	return true;
 }

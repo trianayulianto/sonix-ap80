@@ -237,15 +237,6 @@ static int scan(entry_t *out, int max, long long *total_out) {
 	return count;
 }
 
-long long podcastcache_bytes(void) {
-	if (!podcastcache_ready()) {
-		return 0;
-	}
-	long long total = 0;
-	scan(NULL, 0, &total);
-	return total;
-}
-
 #define PRUNE_MAX_ENTRIES 512
 
 static bool is_protected_stem(const char *stem);
@@ -384,8 +375,6 @@ static void clear_files(bool keep_playing) {
 	printf("podcastcache: cleared (%d files)\n", removed);
 }
 
-void podcastcache_clear(void) { clear_files(false); }
-
 // ---------------------------------------------------------------------------
 // the periodic clear
 //
@@ -420,27 +409,6 @@ static bool is_recent_stem(const char *stem) {
 	}
 	pthread_mutex_unlock(&recent_lock);
 	return match;
-}
-
-void podcastcache_note_played(const char *path) {
-	if (!podcastcache_ready()) {
-		return;
-	}
-
-	if (path && path[0]) {
-		pthread_mutex_lock(&recent_lock);
-		snprintf(recent_paths[recent_next], sizeof(recent_paths[0]), "%s", path);
-		recent_next = (recent_next + 1) % RECENT_MAX;
-		pthread_mutex_unlock(&recent_lock);
-	}
-
-	played_since_clear++;
-	if (played_since_clear < PODCASTCACHE_CLEAR_EVERY) {
-		return;
-	}
-	played_since_clear = 0;
-	printf("podcastcache: %d episodes since the last sweep, cleaning up\n", PODCASTCACHE_CLEAR_EVERY);
-	clear_files(true);
 }
 
 // Cover art lives in a sibling directory of the episodes (.local/podcast-art
@@ -1053,8 +1021,6 @@ bool podcastcache_start(long long episode_id, const char *url, const char *mime,
 // ---------------------------------------------------------------------------
 // sidecars: what the API knows and the audio file does not
 // ---------------------------------------------------------------------------
-
-const char *podcastcache_dir(void) { return cache_dir[0] ? cache_dir : NULL; }
 
 bool podcastcache_owns(const char *path) {
 	return path && cache_dir[0] && strncmp(path, cache_dir, strlen(cache_dir)) == 0;

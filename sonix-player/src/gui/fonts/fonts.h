@@ -123,6 +123,5 @@ void fonts_preview_close(lv_font_t *font);
 
 // For the developer options page: which font files are in use, e.g.
 // "default.otf, bold.otf, Korean + Thai + Arabic". Never NULL.
-const char *fonts_summary(void);
 
 #endif // FONTS_H

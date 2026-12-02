@@ -307,24 +307,6 @@ void ytmsync_favorite_toggle(long track_id, bool want, ytmsync_done_cb done, voi
 	submit(&job);
 }
 
-void ytmsync_playlist_add(const char *playlist_id, long track_id, ytmsync_done_cb done, void *user) {
-	if (!playlist_id || !playlist_id[0]) {
-		if (done) {
-			done(false, tr("ytm_playlist_without_id"), user);
-		}
-		return;
-	}
-	job_t job = {.kind = JOB_PLAYLIST_ADD, .track_id = track_id, .done = done, .user = user};
-	snprintf(job.playlist_id, sizeof(job.playlist_id), "%s", playlist_id);
-	submit(&job);
-}
-
-void ytmsync_playlist_create_with(const char *name, long track_id, ytmsync_done_cb done, void *user) {
-	job_t job = {.kind = JOB_PLAYLIST_CREATE, .track_id = track_id, .done = done, .user = user};
-	snprintf(job.name, sizeof(job.name), "%s", name ? name : "");
-	submit(&job);
-}
-
 void ytmsync_album_favorite(const char *album_id, bool want, ytmsync_done_cb done, void *user) {
 	if (!album_id || !album_id[0]) {
 		if (done) {
@@ -347,30 +329,4 @@ void ytmsync_playlist_remove(const char *playlist_id, ytmsync_done_cb done, void
 	job_t job = {.kind = JOB_PLAYLIST_REMOVE, .done = done, .user = user};
 	snprintf(job.playlist_id, sizeof(job.playlist_id), "%s", playlist_id);
 	submit(&job);
-}
-
-void ytmsync_playlists_refresh(void (*done)(void)) {
-	if (!ytm_logged_in()) {
-		return;
-	}
-	job_t job = {.kind = JOB_PLAYLISTS_LOAD, .changed = done};
-	submit(&job);
-}
-
-bool ytmsync_playlists_known(void) {
-	pthread_mutex_lock(&lock);
-	bool known = playlists_loaded;
-	pthread_mutex_unlock(&lock);
-	return known;
-}
-
-int ytmsync_playlists(ytm_playlist_t *out, int max) {
-	if (!out || max <= 0) {
-		return 0;
-	}
-	pthread_mutex_lock(&lock);
-	int count = playlists_count < max ? playlists_count : max;
-	memcpy(out, playlists, sizeof(ytm_playlist_t) * (size_t)count);
-	pthread_mutex_unlock(&lock);
-	return count;
 }

@@ -731,16 +731,6 @@ int waveform_get(const char *path, uint8_t *out) {
 	return ready;
 }
 
-bool waveform_pending(const char *path) {
-	if (!path || !path[0]) {
-		return false;
-	}
-	pthread_mutex_lock(&lock);
-	bool busy = strcmp(computing, path) == 0 || (strcmp(wanted, path) == 0 && strcmp(have_path, path) != 0);
-	pthread_mutex_unlock(&lock);
-	return busy;
-}
-
 // See the note in waveform.h: this does not hold the worker back. It records
 // the screen state and signals on the way back up; waking a thread that is
 // already awake costs nothing.

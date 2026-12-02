@@ -158,7 +158,6 @@ void clock_set_use_24h(bool on); // stored in the configuration
 
 // "14:05" or "2:05 PM", per the setting. `hour` is always the real hour, 0 to
 // 23; the conversion happens here.
-void clock_format_hm(char *out, size_t out_size, int hour, int minute);
 
 // The same in two parts, for a clock that draws AM and PM apart from the
 // figures: "2:05" and "PM", or "14:05" and "".

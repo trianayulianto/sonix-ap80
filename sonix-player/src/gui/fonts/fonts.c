@@ -822,4 +822,3 @@ void fonts_set_language(const char *name) {
 // Empty until the faces have been opened, which is before any page is built.
 // The stand-in is resolved here rather than stored, so it follows the language
 // the same way every other line on the page does.
-const char *fonts_summary(void) { return summary[0] ? summary : tr("none"); }

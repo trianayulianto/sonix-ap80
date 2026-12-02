@@ -54,6 +54,36 @@ uint64_t utils_isqrt64(uint64_t v) {
 	return root;
 }
 
+// A growable byte buffer: append doubles the capacity from 64 KiB, consume
+// drops bytes off the front. Shared by the MP4/ADTS and WebM/OGG stream
+// demuxers, which copy the same data into the same shape.
+bool utils_growbuf_append(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *data, size_t n) {
+	if (*len + n > *cap) {
+		size_t bigger_cap = *cap ? *cap : 65536;
+		while (bigger_cap < *len + n) {
+			bigger_cap *= 2;
+		}
+		uint8_t *bigger = realloc(*buf, bigger_cap);
+		if (!bigger) {
+			return false;
+		}
+		*buf = bigger;
+		*cap = bigger_cap;
+	}
+	memcpy(*buf + *len, data, n);
+	*len += n;
+	return true;
+}
+
+void utils_growbuf_consume(uint8_t *buf, size_t *len, size_t n) {
+	if (n >= *len) {
+		*len = 0;
+		return;
+	}
+	memmove(buf, buf + n, *len - n);
+	*len -= n;
+}
+
 char *read_file_content(const char *filename) {
 	FILE *file = fopen(filename, "rb");
 	if (file == NULL) {
@@ -159,32 +189,21 @@ int formatDoubleSeconds(double total_seconds, char *buffer, size_t max_len) {
 	}
 }
 
+// Formats a track length as m:ss, or leaves the buffer empty when the length
+// is unknown. The streaming pages show nothing rather than 0:00.
+void formatDurationMmss(int seconds, char *out, size_t size) {
+	if (!out || size == 0) {
+		return;
+	}
+	if (seconds <= 0) {
+		out[0] = '\0';
+		return;
+	}
+	snprintf(out, size, "%d:%02d", seconds / 60, seconds % 60);
+}
+
 // Formats a pair of times as "HH:MM:SS/HH:MM:SS", each part as
 // formatDoubleSeconds writes it.
-void formatDoubleProgress(double current_secs, double total_secs, char *buffer, size_t max_len) {
-	if (max_len == 0 || buffer == NULL)
-		return;
-
-	int chars_written = formatDoubleSeconds(current_secs, buffer, max_len);
-
-	// snprintf returns what it wanted to write, not what it wrote, so a value
-	// at or past the capacity means the buffer is already full.
-	if ((size_t)chars_written >= max_len) {
-		return;
-	}
-
-	buffer += chars_written;
-	max_len -= chars_written;
-
-	// Room for '/' and the terminator.
-	if (max_len < 2) {
-		return;
-	}
-	*buffer++ = '/';
-	max_len--;
-
-	formatDoubleSeconds(total_secs, buffer, max_len);
-}
 
 // See utils.h. SCHED_IDLE is per-thread on Linux and needs no privileges to
 // *lower* a thread this far. The fallback nice(19)-equivalent via setpriority

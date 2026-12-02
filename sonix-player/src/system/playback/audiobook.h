@@ -89,7 +89,6 @@ void audiobook_set_rewind_seconds(int seconds);
 void audiobook_track_changed(const char *filepath);
 
 bool audiobook_is_playing(void);
-const char *audiobook_current_path(void);
 
 // The parts of the folder book playing now: its files, one per chapter, in
 // order. Zero parts for a book in one file. `path_out` is the file.
@@ -118,13 +117,11 @@ int audiobook_chapter_at(double seconds);
 
 // Bumped whenever the loaded book (or its chapter list) changes, so a page can
 // redraw only when there is something new.
-unsigned audiobook_serial(void);
 
 // Where this book was left last time, in seconds. 0 when it is new, when it
 // is not a book, when it was heard to the end -- a finished book starts over,
 // and is listed as finished so that fact is not simply lost -- or when `filepath`
 // is a part of a folder book other than the one it was left in.
-double audiobook_saved_position(const char *filepath);
 
 // Notes how far into the book playback has got. Throttled: a write every ten
 // seconds while playing is enough to lose no more than that, and an SD card

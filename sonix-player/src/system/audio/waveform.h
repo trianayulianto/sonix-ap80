@@ -64,7 +64,6 @@ int waveform_get(const char *path, uint8_t *out);
 
 // Whether the worker is busy on `path` right now, so the page can say "working
 // on it" rather than "there is nothing here".
-bool waveform_pending(const char *path);
 
 // Told when the screen goes dark or comes back. It does NOT stop the worker: a
 // shape is worked out for the file, not for the moment, and is kept in
