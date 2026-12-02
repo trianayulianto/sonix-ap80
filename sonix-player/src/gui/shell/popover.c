@@ -98,19 +98,30 @@ void popover_show(lv_obj_t *anchor, const popover_item_t *items, int count) {
 		lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
 		lv_obj_set_style_min_height(row, POPOVER_ROW_HEIGHT, 0);
 		lv_obj_set_style_pad_ver(row, 12, 0);
-		// With a check mark the entry lays out as a row: text left, mark right.
-		// Without one it stays a column, which is what the two-line text of long
-		// entries needs.
-		lv_obj_set_flex_flow(row, items[i].checked ? LV_FLEX_FLOW_ROW : LV_FLEX_FLOW_COLUMN);
-		lv_obj_set_flex_align(row, items[i].checked ? LV_FLEX_ALIGN_START : LV_FLEX_ALIGN_CENTER,
-							  LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
+		// A tick or a glyph makes the entry a row: the glyph on the left, the
+		// text filling the middle and, with a tick, the mark on the right.
+		// Without either it stays a column, which is what the two-line text of
+		// long entries needs.
+		bool as_row = items[i].checked || items[i].icon;
+		lv_obj_set_flex_flow(row, as_row ? LV_FLEX_FLOW_ROW : LV_FLEX_FLOW_COLUMN);
+		lv_obj_set_flex_align(row, as_row ? LV_FLEX_ALIGN_START : LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+							  LV_FLEX_ALIGN_START);
 		lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
 		lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
 		lv_obj_set_style_radius(row, 10, 0);
 		lv_obj_set_style_border_width(row, 0, 0);
 		lv_obj_set_style_shadow_width(row, 0, 0);
 		lv_obj_set_style_pad_hor(row, 14, 0);
+		if (as_row) {
+			lv_obj_set_style_pad_column(row, 12, 0);
+		}
 		lv_obj_add_event_cb(row, item_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+		if (items[i].icon) {
+			lv_obj_t *glyph = lv_image_create(row);
+			lv_image_set_src(glyph, items[i].icon);
+			lv_obj_add_style(glyph, &theme_style_icon, 0);
+		}
 
 		lv_obj_t *label = lv_label_create(row);
 		lv_label_set_text(label, tr(items[i].label));
@@ -120,13 +131,14 @@ void popover_show(lv_obj_t *anchor, const popover_item_t *items, int count) {
 		// aligned on both lines: a menu is read down its left edge, and centred
 		// second lines would make that edge ragged.
 		lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
-		if (items[i].checked) {
+		if (as_row) {
 			lv_obj_set_flex_grow(label, 1);
-
-			lv_obj_t *check = lv_image_create(row);
-			lv_image_set_src(check, &icon_check);
-			lv_obj_set_style_image_recolor(check, theme()->accent, 0);
-			lv_obj_set_style_image_recolor_opa(check, LV_OPA_COVER, 0);
+			if (items[i].checked) {
+				lv_obj_t *check = lv_image_create(row);
+				lv_image_set_src(check, &icon_check);
+				lv_obj_set_style_image_recolor(check, theme()->accent, 0);
+				lv_obj_set_style_image_recolor_opa(check, LV_OPA_COVER, 0);
+			}
 		} else {
 			lv_obj_set_width(label, lv_pct(100));
 		}

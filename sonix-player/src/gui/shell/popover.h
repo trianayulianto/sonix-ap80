@@ -18,6 +18,8 @@ typedef struct {
 	// actions but a choice between alternatives (Qobuz audio quality): there
 	// the current entry has to be visible.
 	bool checked;
+	// Optional glyph on the left. Leave NULL for text-only actions.
+	const lv_image_dsc_t *icon;
 } popover_item_t;
 
 // Builds the (hidden) veil and card once. Call from gui_init.
