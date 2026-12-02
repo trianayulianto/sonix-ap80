@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "src/system/core/utils.h"
 #include <unistd.h>
 
 // A player's settings are a handful of short strings, so a fixed table keeps
@@ -63,24 +65,8 @@ config_store_t *config_main_store(void) { return &g_main; }
 config_store_t *config_ebook_store(void) { return &g_ebook; }
 
 const char *config_path(void) { return g_main.path[0] ? g_main.path : NULL; }
-const char *config_store_path(const config_store_t *store) {
-	return store && store->path[0] ? store->path : NULL;
-}
 
 // Trims leading and trailing whitespace in place, returning the new start.
-static char *trim(char *s) {
-	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
-		s++;
-	}
-
-	char *end = s + strlen(s);
-	while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
-		end--;
-	}
-	*end = '\0';
-
-	return s;
-}
 
 static config_entry_t *find(config_store_t *store, const char *section, const char *key) {
 	for (int i = 0; i < store->count; i++) {
@@ -111,7 +97,7 @@ bool config_store_init(config_store_t *store, const char *path) {
 	char section[CONFIG_SECTION_LEN] = "";
 
 	while (fgets(line, sizeof(line), f)) {
-		char *text = trim(line);
+		char *text = utils_str_trim(line);
 
 		if (text[0] == '\0' || text[0] == '#' || text[0] == ';') {
 			continue; // blank or comment
@@ -121,7 +107,7 @@ bool config_store_init(config_store_t *store, const char *path) {
 			char *close = strchr(text, ']');
 			if (close) {
 				*close = '\0';
-				snprintf(section, sizeof(section), "%s", trim(text + 1));
+				snprintf(section, sizeof(section), "%s", utils_str_trim(text + 1));
 			}
 			continue;
 		}
@@ -132,7 +118,7 @@ bool config_store_init(config_store_t *store, const char *path) {
 		}
 
 		*equals = '\0';
-		config_store_set(store, section, trim(text), trim(equals + 1));
+		config_store_set(store, section, utils_str_trim(text), utils_str_trim(equals + 1));
 	}
 
 	fclose(f);

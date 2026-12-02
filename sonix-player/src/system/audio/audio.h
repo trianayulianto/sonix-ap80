@@ -59,7 +59,6 @@ bool audio_suspend_freeze(int timeout_ms);
 
 // True while play_file() is running, paused included; used by the test bench
 // and the logs.
-bool audio_playback_context_active(void);
 
 // After a suspend to memory, or an attempt at one: writes the route again,
 // which on the R3 Pro II powers the HBC3000 back up and reloads it, then puts
@@ -196,7 +195,6 @@ void audio_seek(double seconds);
 // so the pitch does not move -- see speed.h. Only the 16-bit path honours it,
 // which is every audiobook and every lossy track; a hi-res FLAC ignores it.
 void audio_set_speed(double factor);
-double audio_get_speed(void);
 
 // Which ALSA device playback opens. "default" is the DAC and the jacks;
 // Bluetooth hands in a bluealsa PCM name ("bluealsa:DEV=..,PROFILE=a2dp"), so

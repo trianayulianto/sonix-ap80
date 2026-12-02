@@ -308,8 +308,6 @@ bool audiobook_is_playing(void) {
 	return value;
 }
 
-const char *audiobook_current_path(void) { return current_path; }
-
 struct resume_find {
 	const char *wanted;
 	char first[512];
@@ -440,29 +438,6 @@ int audiobook_chapter_at(double seconds) {
 	}
 	pthread_mutex_unlock(&lock);
 	return found;
-}
-
-unsigned audiobook_serial(void) { return serial; }
-
-double audiobook_saved_position(const char *filepath) {
-	if (!filepath || !filepath[0]) {
-		return 0;
-	}
-
-	char book[512];
-	if (!audiobookdb_book_for_file(filepath, book, sizeof(book))) {
-		return 0;
-	}
-
-	char file[512];
-	double seconds = 0;
-	if (!audiobookdb_get_position(book, file, sizeof(file), &seconds)) {
-		return 0;
-	}
-	if (file[0] && strcmp(file, filepath) != 0) {
-		return 0; // the book was left in a different file of the same set
-	}
-	return seconds > 0 ? seconds : 0;
 }
 
 bool audiobook_sync_import(const audiobookdb_abs_checkpoint_t *expected, const char *server,

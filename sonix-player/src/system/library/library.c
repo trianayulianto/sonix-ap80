@@ -7925,15 +7925,6 @@ bool library_scan_running(void) { return scan_running; }
 
 int library_scan_found(void) { return scan_found; }
 
-void library_scan_current_folder(char *out, size_t size) {
-	if (!out || size == 0) {
-		return;
-	}
-	pthread_mutex_lock(&scan_folder_lock);
-	snprintf(out, size, "%s", scan_folder);
-	pthread_mutex_unlock(&scan_folder_lock);
-}
-
 void library_scan_stop(void) {
 	if (!scan_running) {
 		return;
@@ -8366,27 +8357,6 @@ static int playlist_row_total(const char *name) {
 	return count;
 }
 
-int library_playlist_rows(const char *name, library_playlist_row_t **rows_out) {
-	if (rows_out) {
-		*rows_out = NULL;
-	}
-	int total = playlist_row_total(name);
-	if (total <= 0) {
-		return 0;
-	}
-	library_playlist_row_t *rows = malloc((size_t)total * sizeof(*rows));
-	if (!rows) {
-		return 0;
-	}
-	int got = library_playlist_page(name, 0, total, rows);
-	if (rows_out) {
-		*rows_out = rows;
-	} else {
-		free(rows);
-	}
-	return got;
-}
-
 // ---------------------------------------------------------------------------
 // Writing one, a row at a time
 //
@@ -8497,21 +8467,6 @@ bool library_playlist_write_end(library_playlist_writer_t *writer, bool keep) {
 	pthread_mutex_unlock(&db_lock);
 	free(writer);
 	return ok;
-}
-
-bool library_playlist_append_all(const char *name, const library_playlist_row_t *rows, int count) {
-	if (!rows || count < 0) {
-		return false;
-	}
-	library_playlist_writer_t *writer = library_playlist_write_begin(name);
-	if (!writer) {
-		return false;
-	}
-	bool ok = true;
-	for (int i = 0; i < count && ok; i++) {
-		ok = library_playlist_write_row(writer, &rows[i]);
-	}
-	return library_playlist_write_end(writer, ok);
 }
 
 // Moves one entry of a playlist from one position to another.
@@ -8822,26 +8777,6 @@ int library_playlist_count_get(const char *path, long mtime, long size) {
 	}
 	pthread_mutex_unlock(&db_lock);
 	return tracks;
-}
-
-bool library_playlist_count_is_verified(const char *path, long mtime, long size) {
-	if (!path || !path[0]) {
-		return false;
-	}
-	bool verified = false;
-	pthread_mutex_lock(&db_lock);
-	sqlite3_stmt *stmt = NULL;
-	if (db && sqlite3_prepare_v2(db, "SELECT 1 FROM PLAYLIST_COUNTS WHERE path=? AND mtime=? AND size=? AND mount=?",
-								 -1, &stmt, NULL) == SQLITE_OK) {
-		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_int64(stmt, 2, mtime);
-		sqlite3_bind_int64(stmt, 3, size);
-		sqlite3_bind_int64(stmt, 4, mount_serial);
-		verified = sqlite3_step(stmt) == SQLITE_ROW;
-		sqlite3_finalize(stmt);
-	}
-	pthread_mutex_unlock(&db_lock);
-	return verified;
 }
 
 void library_playlist_count_save(const char *path, long mtime, long size, int tracks) {

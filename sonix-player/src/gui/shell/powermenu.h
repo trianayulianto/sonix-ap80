@@ -10,11 +10,9 @@
 void powermenu_init(gui_config_t *cfg);
 
 void powermenu_show(void);
-bool powermenu_is_open(void);
 
 // Safe to call from the input thread: the panel is raised on the UI thread via
 // lv_async_call rather than from underneath it.
-void powermenu_request_show(void);
 
 // Flushes everything and restarts the device, as the slider does. Used after
 // Sonix updated itself; only logs on the host build.

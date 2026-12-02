@@ -34,6 +34,10 @@ static void remember_builtin(void) {
 	remembered = true;
 }
 
+static int pack_name_cmp(const void *a, const void *b) {
+	return strcasecmp((const char *)a, (const char *)b);
+}
+
 int iconpack_count(void) {
 	name_count = 0;
 	DIR *d = opendir(PACK_DIR);
@@ -53,14 +57,7 @@ int iconpack_count(void) {
 		}
 	}
 	closedir(d);
-	for (int i = 1; i < name_count; i++) {
-		for (int j = i; j > 0 && strcasecmp(names[j - 1], names[j]) > 0; j--) {
-			char t[64];
-			memcpy(t, names[j], sizeof(t));
-			memcpy(names[j], names[j - 1], sizeof(t));
-			memcpy(names[j - 1], t, sizeof(t));
-		}
-	}
+	qsort(names, (size_t)name_count, sizeof(names[0]), pack_name_cmp);
 	return name_count;
 }
 

@@ -1598,18 +1598,6 @@ static void sheet_drag_end(void) {
 	sheet_slide_to(open ? 0 : sheet_h, true);
 }
 
-void coverflow_open(void) {
-	if (sheet_open) {
-		return;
-	}
-	if (!sheet_prepare()) {
-		return;
-	}
-	sheet_open = true;
-	lv_obj_set_y(sheet, sheet_h);
-	sheet_slide_to(0, true);
-}
-
 // ---------------------------------------------------------------------------
 // the gesture on the column
 // ---------------------------------------------------------------------------

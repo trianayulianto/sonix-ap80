@@ -119,15 +119,6 @@ static void resolve_url(const char *base, const char *ref, char *out, size_t out
 // the manifest
 // ---------------------------------------------------------------------------
 
-bool hls_url_looks_like(const char *url) {
-	if (!url) {
-		return false;
-	}
-	const char *q = strpbrk(url, "?#");
-	size_t len = q ? (size_t)(q - url) : strlen(url);
-	return len >= 5 && strncasecmp(url + len - 5, ".m3u8", 5) == 0;
-}
-
 bool hls_text_looks_like(const char *text, size_t len) {
 	if (!text || len < 7) {
 		return false;

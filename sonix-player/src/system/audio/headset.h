@@ -51,6 +51,5 @@ void headset_suspend_finish(void);
 
 // True when the module's sysfs file exists: on a device without the module
 // loaded (or on the desktop build) the option has nothing to switch on.
-bool headset_supported(void);
 
 #endif /* HEADSET_H */

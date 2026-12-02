@@ -578,20 +578,6 @@ static bool fetch_to_file(const char *endpoint, const char *params, const char *
 	return true;
 }
 
-bool subsonic_get_cover(const char *cover_id, const char *out_path) {
-	if (!cover_id || !cover_id[0] || !out_path) {
-		return false;
-	}
-	char encoded[SUBSONIC_ID_MAX * 3 + 1];
-	http_url_encode(cover_id, encoded, sizeof(encoded));
-
-	// 512 is the largest size every server in this family honours; asking for
-	// the original can hand back a scan of several megabytes.
-	char params[SUBSONIC_ID_MAX * 3 + 32];
-	snprintf(params, sizeof(params), "id=%s&size=512", encoded);
-	return fetch_to_file("getCoverArt.view", params, out_path, NULL);
-}
-
 bool subsonic_download(const char *song_id, const char *out_path, unsigned long long *bytes_out) {
 	if (!song_id || !song_id[0] || !out_path) {
 		return false;

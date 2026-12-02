@@ -295,14 +295,6 @@ bool tls_available(void) {
 	return ensure_loaded();
 }
 
-const char *tls_version(void) {
-	return version_text;
-}
-
-const char *tls_ca_source(void) {
-	return ca_source[0] ? ca_source : NULL;
-}
-
 void tls_set_card_root(const char *sd_root) {
 	if (sd_root && sd_root[0]) {
 		snprintf(card_root, sizeof(card_root), "%s", sd_root);

@@ -50,7 +50,6 @@ typedef enum {
 bool cover_load_for_file(const char *filepath, int box_w, int box_h, cover_fit_t fit, cover_image_t *out);
 
 // Same for a folder: only looks at cover.jpg / folder.png / ... inside it.
-bool cover_load_for_dir(const char *dirpath, int box_w, int box_h, cover_fit_t fit, cover_image_t *out);
 
 // A picture given by path, with no track and no folder to search: the file
 // itself is the artwork. AirPlay is the caller -- shairport writes what the
@@ -124,7 +123,6 @@ bool cover_load_screensaver_images(const char *path, int w, int h, cover_image_t
 // as the original. What the sleeve turns into when the VU meters are opened
 // over it, treated exactly like the block behind the controls so the two read
 // as one surface. The caller owns `out` and must cover_free() it.
-bool cover_blur_copy(const cover_image_t *src, cover_image_t *out);
 
 // The same treatment at another size: the picture centre-cropped to the shape
 // of out_w x out_h, then blurred and dimmed at that size. What the lyrics put
