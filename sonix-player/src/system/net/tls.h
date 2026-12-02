@@ -38,12 +38,10 @@
 bool tls_available(void);
 
 // What OpenSSL says it is, for the log. Empty when unavailable.
-const char *tls_version(void);
 
 // Where the CA bundle was actually loaded from, or NULL when none was found.
 // Worth logging once: "cannot open https" and "found no certificates" are very
 // different problems with identical symptoms.
-const char *tls_ca_source(void);
 
 // The card's root, so <card>/.local/cacert.pem can be looked for. Call once at
 // startup, before the first connection. NULL or unset simply drops that entry

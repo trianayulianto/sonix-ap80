@@ -821,12 +821,3 @@ void clock_format_hm_parts(char *time_out, size_t time_size, char *suffix_out, s
 		snprintf(suffix_out, suffix_size, "%s", hour < 12 ? "AM" : "PM");
 	}
 }
-
-void clock_format_hm(char *out, size_t out_size, int hour, int minute) {
-	if (!out || out_size == 0) {
-		return;
-	}
-	char time_text[16], suffix[8];
-	clock_format_hm_parts(time_text, sizeof(time_text), suffix, sizeof(suffix), hour, minute);
-	snprintf(out, out_size, suffix[0] ? "%s %s" : "%s", time_text, suffix);
-}

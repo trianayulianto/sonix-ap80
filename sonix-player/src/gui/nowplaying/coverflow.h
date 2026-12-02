@@ -40,7 +40,6 @@ void coverflow_init(gui_config_t *cfg);
 
 // Brings the sheet up on its own, without a finger on it. Safe to call when the
 // library is closed: it says so rather than opening an empty page.
-void coverflow_open(void);
 
 // The setting behind it. Off by default: it is a second way to reach the albums,
 // not a replacement for the list, and it costs a database of decoded covers.

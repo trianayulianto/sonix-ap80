@@ -62,8 +62,6 @@ typedef struct {
 static slide_t slide_off;
 static slide_t slide_reboot;
 
-bool powermenu_is_open(void) { return panel && !lv_obj_is_hidden(panel); }
-
 // ---------------------------------------------------------------------------
 // opening and closing
 // ---------------------------------------------------------------------------
@@ -95,8 +93,6 @@ static void async_show_cb(void *unused) {
 	(void)unused;
 	powermenu_show();
 }
-
-void powermenu_request_show(void) { gui_post(async_show_cb, NULL); }
 
 // Both actions flush first: the settings file and the thumbnail cache are
 // written lazily, and a DAP that loses them on every shutdown would be worse

@@ -82,6 +82,5 @@ const char *streamkeys_lastfm_secret(void);
 
 // Where they were read from, for the log and the information page. NULL when
 // none were found.
-const char *streamkeys_source(void);
 
 #endif /* STREAMKEYS_H */

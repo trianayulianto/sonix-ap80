@@ -115,8 +115,6 @@ static bool usbc_attached(void) {
 	return false;
 }
 
-bool usbc_port_attached(void) { return usbc_attached(); }
-
 // ---------------------------------------------------------------------------
 // The R1's audio board
 //
@@ -224,77 +222,6 @@ long alsa_volume_gain_db100(int percent) {
 // Switch" accepts a 4 at all (a maximum of 3 means there is no digital route on
 // this hardware), and whether the "SPDIF Output" control the stock binary
 // writes is registered.
-void alsa_list_controls(char *out, size_t out_size) {
-	snd_ctl_t *ctl;
-	snd_ctl_elem_list_t *list;
-
-	if (!out || out_size == 0) {
-		return;
-	}
-	out[0] = '\0';
-
-	if (snd_ctl_open(&ctl, "hw:0", 0) < 0) {
-		snprintf(out, out_size, "  (no hw:0 card)\n");
-		return;
-	}
-
-	snd_ctl_elem_list_alloca(&list);
-	if (snd_ctl_elem_list(ctl, list) < 0) {
-		snprintf(out, out_size, "  (list not readable)\n");
-		snd_ctl_close(ctl);
-		return;
-	}
-
-	unsigned int count = snd_ctl_elem_list_get_count(list);
-	if (snd_ctl_elem_list_alloc_space(list, count) < 0 || snd_ctl_elem_list(ctl, list) < 0) {
-		snprintf(out, out_size, "  (%u controls, space could not be allocated)\n", count);
-		snd_ctl_close(ctl);
-		return;
-	}
-
-	size_t at = 0;
-	for (unsigned int i = 0; i < count; i++) {
-		snd_ctl_elem_id_t *id;
-		snd_ctl_elem_info_t *info;
-		snd_ctl_elem_value_t *value;
-
-		snd_ctl_elem_id_alloca(&id);
-		snd_ctl_elem_info_alloca(&info);
-		snd_ctl_elem_value_alloca(&value);
-
-		snd_ctl_elem_list_get_id(list, i, id);
-		snd_ctl_elem_info_set_id(info, id);
-		if (snd_ctl_elem_info(ctl, info) < 0) {
-			continue;
-		}
-		snd_ctl_elem_value_set_id(value, id);
-
-		const char *name = snd_ctl_elem_info_get_name(info);
-		char line[160];
-		if (snd_ctl_elem_info_get_type(info) == SND_CTL_ELEM_TYPE_INTEGER) {
-			long now = snd_ctl_elem_read(ctl, value) < 0 ? -1 : snd_ctl_elem_value_get_integer(value, 0);
-			snprintf(line, sizeof(line), "  %s = %ld (%ld..%ld)\n", name, now,
-					 snd_ctl_elem_info_get_min(info), snd_ctl_elem_info_get_max(info));
-		} else {
-			snprintf(line, sizeof(line), "  %s\n", name);
-		}
-
-		size_t len = strlen(line);
-		if (at + len + 1 >= out_size) {
-			break;
-		}
-		memcpy(out + at, line, len);
-		at += len;
-		out[at] = '\0';
-	}
-
-	if (!at) {
-		snprintf(out, out_size, "  (no controls)\n");
-	}
-
-	snd_ctl_elem_list_free_space(list);
-	snd_ctl_close(ctl);
-}
 
 // ---------------------------------------------------------------------------
 // The route re-init after mem (see alsa-controls.h)
@@ -637,8 +564,6 @@ void set_dac_dop(int enabled) {
 	}
 }
 
-int get_dac_dop(void) { return current_dop < 0 ? 0 : current_dop; }
-
 // ---------------------------------------------------------------------------
 // After a system suspend -- and why this has no caller
 //
@@ -978,13 +903,7 @@ void volume_profile_init(int wired_percent, int bt_percent) {
 	profile_dirty = false;
 }
 
-volume_output_t volume_profile_output(void) { return profile_out; }
-
 bool volume_profile_is_bluetooth(void) { return profile_out == VOLUME_OUTPUT_BLUETOOTH; }
-
-int volume_profile_level(bool bluetooth) {
-	return bluetooth ? level[VOLUME_OUTPUT_BLUETOOTH] : level[VOLUME_OUTPUT_PHONES];
-}
 
 static void write_profiles(void) {
 	for (int i = 0; i < VOLUME_OUTPUT_COUNT; i++) {
@@ -1038,14 +957,6 @@ void volume_profile_set_output(volume_output_t out) {
 	printf("volume: %s -> %s, %d%%\n", PROFILE_NAMES[leaving], PROFILE_NAMES[out], wanted);
 	set_volume_percent(wanted);
 	volume_profile_persist();
-}
-
-void volume_profile_set_bluetooth(bool bluetooth) {
-	if (bluetooth) {
-		volume_profile_set_output(VOLUME_OUTPUT_BLUETOOTH);
-	} else if (profile_out == VOLUME_OUTPUT_BLUETOOTH) {
-		volume_profile_set_output(VOLUME_OUTPUT_PHONES);
-	}
 }
 
 int get_volume_percent(void) { return current_percent; }
@@ -1214,8 +1125,6 @@ void set_high_gain(int enabled) {
 		set_volume_percent(current_percent);
 	}
 }
-
-int get_high_gain(void) { return high_gain; }
 
 
 // Which jack is occupied right now: reads the same switch nodes the output

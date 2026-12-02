@@ -108,8 +108,6 @@ void speed_set_factor(speed_t *s, double factor) {
 	s->factor = factor;
 }
 
-double speed_factor(const speed_t *s) { return s ? s->factor : 1.0; }
-
 void speed_reset(speed_t *s) {
 	if (!s) {
 		return;

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "src/system/core/utils.h"
+
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/scrolltext.h"
@@ -184,14 +186,6 @@ static void rebuild_home(void);
 static void row_clicked_cb(lv_event_t *e);
 
 // "3:42"
-static void duration_text(int seconds, char *out, size_t size) {
-	if (seconds <= 0) {
-		out[0] = '\0';
-		return;
-	}
-	snprintf(out, size, "%d:%02d", seconds / 60, seconds % 60);
-}
-
 // One list row: name on top, detail below. No cover in this version: fetching
 // one per row is a request per row, and the first version is about connecting
 // and playing.
@@ -289,7 +283,7 @@ static void fill_list(void) {
 		case JOB_PLAYLIST_SONGS: {
 			const subsonic_song_t *s = &results.songs[i];
 			char length[16];
-			duration_text(s->duration, length, sizeof(length));
+			formatDurationMmss(s->duration, length, sizeof(length));
 			char base[SUBSONIC_NAME_MAX + 32];
 			if (s->track > 0 && length[0]) {
 				snprintf(base, sizeof(base), "%d \xC2\xB7 %s", s->track, length);

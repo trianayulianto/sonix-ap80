@@ -395,8 +395,6 @@ bool power_charge_limit_supported(void) {
 	return g_charge_node != NULL;
 }
 
-int power_get_charge_limit(void) { return g_charge_limit; }
-
 bool power_charging_held(void) {
 	if (g_driver_limit) {
 		return driver_limit_held() || axpcharge_holding();
@@ -780,103 +778,6 @@ bool power_energy_saver(void) { return g_energy_saver; }
 static uint32_t radio_park_after_ms(void) { return g_radio_park_after_ms; }
 
 uint32_t power_main_loop_max_sleep_ms(void) { return g_saver_dark ? SAVER_LOOP_SLEEP_MS : POWER_TICK_MS; }
-
-// Wi-Fi power save (the radio sleeps between beacons), the same two calls
-// wifitransfer.c makes to switch it off, the other way round. Only while
-// nothing on the player is a server: in power save the AP80's CYW43438 misses
-// unsolicited traffic, which is all AirPlay, DLNA, SonixLink and the transfer
-// page live on. Streaming, radio and downloads are connections the player
-// opens itself and do not mind.
-#define SAVER_SIOCSIWPOWER 0x8B2C
-struct saver_iwreq {
-	char ifname[IFNAMSIZ];
-	union {
-		struct {
-			int value;
-			unsigned char fixed;
-			unsigned char disabled;
-			unsigned short flags;
-		} power;
-		char pad[16];
-	} u;
-};
-struct saver_wl_ioctl {
-	unsigned int cmd;
-	void *buf;
-	unsigned int len;
-	unsigned char set;
-	unsigned int used;
-	unsigned int needed;
-};
-
-// The PM value the radio had before the saver touched it, put back at the wake
-// so the screen-on behaviour is exactly what it was without the saver. -1:
-// nothing to put back.
-static int g_wifi_pm_saved = -1;
-
-static int wl_pm_ioctl(int fd, unsigned int cmd, int *pm) {
-	struct saver_wl_ioctl wl = {.cmd = cmd, .buf = pm, .len = sizeof(*pm), .set = cmd == 86};
-	struct ifreq ifr;
-	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", "wlan0");
-	ifr.ifr_data = (char *)&wl;
-	return ioctl(fd, SIOCDEVPRIVATE, &ifr);
-}
-
-__attribute__((unused)) static void wifi_power_save_on(void) {
-	if (!wifi_get_enabled() || wifitransfer_get_enabled() || airplay_get_enabled() || dlna_get_enabled() ||
-		sonixlink_get_enabled()) {
-		return;
-	}
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) {
-		return;
-	}
-	int before = -1;
-	if (wl_pm_ioctl(fd, 85 /* WLC_GET_PM */, &before) != 0) {
-		before = -1;
-	}
-	if (before == 2) {
-		close(fd);
-		printf("power: saver: Wi-Fi power save was already on\n");
-		return;
-	}
-
-	struct saver_iwreq wrq;
-	memset(&wrq, 0, sizeof(wrq));
-	snprintf(wrq.ifname, sizeof(wrq.ifname), "%s", "wlan0");
-	wrq.u.power.disabled = 0;
-	int r1 = ioctl(fd, SAVER_SIOCSIWPOWER, &wrq);
-	int e1 = r1 < 0 ? errno : 0;
-
-	int pm = 2; // PM_FAST: sleeps between beacons, wakes at once for traffic
-	int r2 = wl_pm_ioctl(fd, 86 /* WLC_SET_PM */, &pm);
-	int e2 = r2 < 0 ? errno : 0;
-	close(fd);
-	if (r2 == 0 && before >= 0) {
-		g_wifi_pm_saved = before;
-	}
-	printf("power: saver: Wi-Fi power save on (was PM %d): wext %s, wl PM 2 %s\n", before,
-		   r1 == 0 ? "ok" : strerror(e1), r2 == 0 ? "ok" : strerror(e2));
-}
-
-__attribute__((unused)) static void wifi_power_save_restore(void) {
-	if (g_wifi_pm_saved < 0) {
-		return;
-	}
-	int pm = g_wifi_pm_saved;
-	g_wifi_pm_saved = -1;
-	if (!wifi_get_enabled()) {
-		return; // the radio went down meanwhile and comes back with its own default
-	}
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) {
-		return;
-	}
-	int r = wl_pm_ioctl(fd, 86 /* WLC_SET_PM */, &pm);
-	close(fd);
-	printf("power: saver: Wi-Fi power save back to PM %d (%s)\n", pm, r == 0 ? "ok" : strerror(errno));
-}
 
 // Every LVGL timer still running with the screen dark, written down once per
 // dark spell: each of them wakes the core, and this is the list to look at
@@ -2221,12 +2122,6 @@ void power_set_double_tap_wake(bool enabled) {
 
 void power_set_screen_off_enabled(bool enabled) { g_cfg.screen_off_enabled = enabled; }
 void power_set_screen_off_timeout(uint32_t ms) { g_cfg.screen_off_timeout_ms = ms; }
-
-void power_get_config(power_config_t *out) {
-	if (out) {
-		*out = g_cfg;
-	}
-}
 
 void power_init(const power_config_t *cfg, lv_display_t *disp) {
 	g_cfg = *cfg;

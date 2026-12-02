@@ -1281,10 +1281,6 @@ int tidal_favorite_albums(int offset, tidal_album_t *out, int max) {
 	return favorites("albums", offset, album_reader, out, max);
 }
 
-int tidal_favorite_artists(int offset, tidal_artist_t *out, int max) {
-	return favorites("artists", offset, artist_reader, out, max);
-}
-
 int tidal_user_playlists(int offset, tidal_playlist_t *out, int max) {
 	if (max <= 0) {
 		return 0;

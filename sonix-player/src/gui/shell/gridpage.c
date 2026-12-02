@@ -237,8 +237,6 @@ static lv_obj_t *hold_tile;
 static lv_point_t hold_from;
 static uint32_t hold_since;
 
-bool gridpage_carry_active(void) { return carry_tile != NULL; }
-
 static arrange_t *arrange_for(lv_obj_t *grid) {
 	for (int i = 0; i < arrange_count; i++) {
 		if (arranges[i].grid == grid) {
@@ -544,28 +542,6 @@ void gridpage_set_arrangeable(lv_obj_t *grid, const char *key, grid_moved_cb_t m
 	}
 	if (key) {
 		order_apply(grid, key);
-	}
-}
-
-void gridpage_set_tile(lv_obj_t *grid, int index, const lv_image_dsc_t *icon, const char *label) {
-	if (!grid || index < 0 || index >= (int)lv_obj_get_child_count(grid)) {
-		return;
-	}
-	lv_obj_t *tile = lv_obj_get_child(grid, index);
-	if (!tile) {
-		return;
-	}
-	if (icon) {
-		lv_obj_t *image = lv_obj_get_child(tile, TILE_ICON_CHILD);
-		lv_obj_set_user_data(image, (void *)icon);
-		lv_image_set_src(image, icon);
-		apply_tile_icon_mode(image);
-	}
-	if (label) {
-		lv_label_set_text(lv_obj_get_child(tile, TILE_LABEL_CHILD), tr(label));
-		if (theme_text_menu()) {
-			text_tile_words(tile);
-		}
 	}
 }
 

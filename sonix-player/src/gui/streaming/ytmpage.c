@@ -242,14 +242,6 @@ static void list_nav_commit(void);
 static void list_nav_drop(void);
 
 // "3:42"
-static void duration_text(int seconds, char *out, size_t size) {
-	if (seconds <= 0) {
-		out[0] = '\0';
-		return;
-	}
-	snprintf(out, size, "%d:%02d", seconds / 60, seconds % 60);
-}
-
 // ---------------------------------------------------------------------------
 // the per-row menu
 //
@@ -902,7 +894,7 @@ static void fill_list(int from) {
 		case JOB_FAV_TRACKS: {
 			const ytm_track_t *t = &result_tracks[i];
 			char length[16];
-			duration_text(t->duration, length, sizeof(length));
+			formatDurationMmss(t->duration, length, sizeof(length));
 			if (!t->streamable) {
 				snprintf(detail, sizeof(detail), "%s \xC2\xB7 %s", t->artist, tr("not_included"));
 			} else if (t->hires && t->sample_rate > 0) {

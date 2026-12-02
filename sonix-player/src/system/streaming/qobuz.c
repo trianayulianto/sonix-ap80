@@ -600,10 +600,6 @@ int qobuz_favorite_albums(int offset, qobuz_album_t *out, int max) {
 	return favorites("albums", "albums", offset, album_reader, out, max);
 }
 
-int qobuz_favorite_artists(int offset, qobuz_artist_t *out, int max) {
-	return favorites("artists", "artists", offset, artist_reader, out, max);
-}
-
 int qobuz_user_playlists(int offset, qobuz_playlist_t *out, int max) {
 	if (max <= 0) {
 		return 0;

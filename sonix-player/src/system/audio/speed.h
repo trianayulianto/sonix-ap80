@@ -31,7 +31,6 @@ void speed_close(speed_t *s);
 // 1.0 is untouched. Clamped to [0.25, 4.0]; anything outside is nonsense for
 // speech. Changing it takes effect on the next block, without a click.
 void speed_set_factor(speed_t *s, double factor);
-double speed_factor(const speed_t *s);
 
 // Throws away what is buffered: after a seek, the samples held back belong to
 // a part of the book that is no longer playing.

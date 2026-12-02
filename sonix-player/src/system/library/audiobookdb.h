@@ -117,7 +117,6 @@ bool audiobookdb_index_stale(const audiobookdb_index_t *ix);
 int audiobookdb_index_window(const audiobookdb_index_t *ix, int offset, int count, audiobook_row_cb cb, void *user);
 
 // Bumped whenever the row ids may have moved.
-unsigned audiobookdb_revision(void);
 
 // ---------------------------------------------------------------------------
 // Authors and series

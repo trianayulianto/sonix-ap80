@@ -204,12 +204,9 @@ void audiobookshelf_init(void);
 
 bool audiobookshelf_configured(void);
 const char *audiobookshelf_server(void);
-void audiobookshelf_set_credentials(const char *server, const char *token);
-void audiobookshelf_clear_credentials(void);
 
 // All network calls block and belong on a worker thread.
 int audiobookshelf_libraries(audiobookshelf_library_t *out, int max);
-int audiobookshelf_items(const char *library_id, int page, audiobookshelf_item_t *out, int max, int *total_out);
 
 // ---------------------------------------------------------------------------
 // Bounded book browsing (§10.1, §10.3). The three building blocks:

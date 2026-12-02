@@ -210,10 +210,6 @@ void usb_set_dac_mode(bool on) {
 	suppress_popups = false;
 }
 
-bool usb_dac_mode(void) {
-	return dac_owns_usb;
-}
-
 // ---------------------------------------------------------------------------
 // The Type-C role
 //
@@ -573,25 +569,6 @@ static void adb_keep_controller(void) {
 // truthful answer: a PC that enumerates the card must never have the gadget
 // pulled out from under it.
 bool usb_vbus_present(void) { return vbus_present(); }
-
-void usb_suspend_prepare(void) {
-	if (!sd_device[0]) {
-		return; // USB mode was never started (host build, or no card)
-	}
-	// Every gadget, not just ours: with ADB on it is adbd's gadget that holds
-	// the controller.
-	int rc = system("for u in /sys/kernel/config/usb_gadget/*/UDC; do echo '' > $u 2>/dev/null; done");
-	(void)rc;
-	fprintf(stderr, "usb: gadgets unbound for suspend\n");
-}
-
-void usb_resume_restore(void) {
-	if (!sd_device[0]) {
-		return;
-	}
-	ensure_storage_gadget();
-	fprintf(stderr, "usb: storage gadget rebound after resume\n");
-}
 
 // Adds the mass-storage function to the ADB gadget and rebinds it, giving the
 // host a composite adb+storage device. Shell, because this is precisely the

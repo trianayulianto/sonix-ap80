@@ -185,23 +185,6 @@ static sw_action_t gain_now(int64_t *gain) {
 // being the stock player's sample for sample.
 #define SWVOLUME_SCALE(sample, gain) (((int64_t)(sample) * (gain)) >> 31)
 
-void swvolume_apply_u8(unsigned char *samples, int count) {
-	int64_t gain = 0;
-	sw_action_t action = gain_now(&gain);
-	if (action == SW_PASS) {
-		return;
-	}
-	if (action == SW_MUTE) {
-		// Not zero: unsigned 8-bit PCM has silence at the middle of its range.
-		memset(samples, 0x80, (size_t)count);
-		return;
-	}
-	for (int i = 0; i < count; i++) {
-		int sample = (int)samples[i] - 128;
-		samples[i] = (unsigned char)(SWVOLUME_SCALE(sample, gain) + 128);
-	}
-}
-
 void swvolume_apply_s16(short *samples, int count) {
 	int64_t gain = 0;
 	sw_action_t action = gain_now(&gain);
@@ -222,28 +205,6 @@ void swvolume_apply_s16(short *samples, int count) {
 // before the multiply and only three bytes written back -- the byte after the
 // last sample belongs to the next frame, or to whatever follows the PCM in the
 // buffer.
-void swvolume_apply_s24_3le(unsigned char *samples, int count) {
-	int64_t gain = 0;
-	sw_action_t action = gain_now(&gain);
-	if (action == SW_PASS) {
-		return;
-	}
-	if (action == SW_MUTE) {
-		memset(samples, 0, (size_t)count * 3);
-		return;
-	}
-	for (int i = 0; i < count; i++) {
-		unsigned char *p = samples + (size_t)i * 3;
-		int32_t sample = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
-		if (sample & 0x800000) {
-			sample -= 0x1000000;
-		}
-		int32_t scaled = (int32_t)SWVOLUME_SCALE(sample, gain);
-		p[0] = (unsigned char)(scaled & 0xFF);
-		p[1] = (unsigned char)((scaled >> 8) & 0xFF);
-		p[2] = (unsigned char)((scaled >> 16) & 0xFF);
-	}
-}
 
 void swvolume_apply_s32(int32_t *samples, int count) {
 	int64_t gain = 0;

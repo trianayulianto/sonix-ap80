@@ -350,10 +350,6 @@ bool gui_card_available(void) {
 
 void gui_notify_no_card(void) { gui_notify_popup(usb_storage_active() ? "usb_storage_shared" : "sd_card_missing"); }
 
-void gui_notify_popup_icon(const char *text, const lv_image_dsc_t *icon, lv_color_t color) {
-	popup_notify(text, icon, color);
-}
-
 // ---------------------------------------------------------------------------
 // The modal: a notice that stays until whatever it is about is over
 //
@@ -421,10 +417,6 @@ void gui_modal_hide(void) {
 	if (modal_backdrop) {
 		lv_obj_set_hidden(modal_backdrop, true);
 	}
-}
-
-bool gui_modal_visible(void) {
-	return modal_backdrop && !lv_obj_is_hidden(modal_backdrop);
 }
 
 static bool tree_holds(const lv_obj_t *parent, const lv_obj_t *obj) {

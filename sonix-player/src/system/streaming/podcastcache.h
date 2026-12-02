@@ -111,7 +111,6 @@ bool podcastcache_owns(const char *path);
 // is dressed for a podcast; podcastcache_owns() is only about the cache.
 bool podcastcache_is_episode(const char *path);
 
-const char *podcastcache_dir(void);
 
 // The sidecars: what the catalogue knows and the file does not. A podcast
 // enclosure is often an MP3 carrying another episode's tags, or no tags at all,
@@ -160,7 +159,6 @@ long long podcastcache_episode_id(const char *path);
 
 // How many played episodes between sweeps.
 #define PODCASTCACHE_CLEAR_EVERY 10
-void podcastcache_note_played(const char *path);
 
 // Queued episodes the pruning must not touch.
 #define PODCASTCACHE_PROTECTED_MAX 64
@@ -169,7 +167,5 @@ void podcastcache_set_protected(const char *const *paths, int count);
 // Emptied at shutdown, like the other two.
 void podcastcache_clear_on_exit(void);
 
-long long podcastcache_bytes(void);
-void podcastcache_clear(void);
 
 #endif /* PODCASTCACHE_H */

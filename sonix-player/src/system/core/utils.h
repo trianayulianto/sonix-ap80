@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/types.h>
 #include <time.h>
 
@@ -26,6 +27,24 @@ uint32_t utils_isqrt32(uint32_t v);
 uint64_t utils_isqrt64(uint64_t v);
 
 char *read_file_content(const char *filename);
+// Trims leading and trailing whitespace in place, returning the new start.
+// Inline so the tiny config/lang parsers do not have to link utils.c.
+static inline char *utils_str_trim(char *s) {
+	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
+		s++;
+	}
+
+	char *end = s + strlen(s);
+	while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
+		end--;
+	}
+	*end = '\0';
+
+	return s;
+}
+// Growable byte buffer shared by the stream demuxers.
+bool utils_growbuf_append(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *data, size_t n);
+void utils_growbuf_consume(uint8_t *buf, size_t *len, size_t n);
 bool file_matches(const char *filename, const char *expected);
 
 // Case-insensitive check of whether `name` ends with `ext` (e.g. ".wav").
@@ -49,7 +68,8 @@ void file_identity_read(const char *path, file_identity_t *out);
 bool file_identity_changed(const char *path, const file_identity_t *was);
 
 int formatDoubleSeconds(double total_seconds, char *buffer, size_t max_len);
-void formatDoubleProgress(double current_secs, double total_secs, char *buffer, size_t max_len);
+// m:ss, or an empty string when the length is unknown (<= 0).
+void formatDurationMmss(int seconds, char *out, size_t size);
 
 // Marks the calling thread as background work. The X1600E has one core, so any
 // worker at the default priority competes with the interface thread and a JPEG

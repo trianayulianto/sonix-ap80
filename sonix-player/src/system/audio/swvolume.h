@@ -67,9 +67,7 @@ int64_t swvolume_coefficient(int percent);
 //
 // All four return at once when the software volume is not in circuit, and fill
 // the buffer with silence at index 0.
-void swvolume_apply_u8(unsigned char *samples, int count);
 void swvolume_apply_s16(short *samples, int count);
-void swvolume_apply_s24_3le(unsigned char *samples, int count);
 void swvolume_apply_s32(int32_t *samples, int count);
 
 #endif /* SWVOLUME_H */

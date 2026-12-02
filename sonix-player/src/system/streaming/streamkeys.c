@@ -352,5 +352,3 @@ const char *streamkeys_podcast_secret(void) { return or_null(podcast_secret); }
 
 const char *streamkeys_lastfm_key(void) { return or_null(lastfm_key); }
 const char *streamkeys_lastfm_secret(void) { return or_null(lastfm_secret); }
-
-const char *streamkeys_source(void) { return loaded_any ? source_path : NULL; }

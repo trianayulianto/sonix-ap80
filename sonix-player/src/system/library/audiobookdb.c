@@ -65,13 +65,6 @@ static void position_queue_drain(void);
 // Call with db_lock held.
 static void bump_generation(void) { generation++; }
 
-unsigned audiobookdb_revision(void) {
-	pthread_mutex_lock(&db_lock);
-	unsigned value = generation;
-	pthread_mutex_unlock(&db_lock);
-	return value;
-}
-
 static pthread_t scan_thread;
 static volatile bool scan_running;
 static volatile bool scan_cancel;

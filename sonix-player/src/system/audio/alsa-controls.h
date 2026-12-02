@@ -9,7 +9,6 @@ int alsa_set_control(const char *name, long value);
 // Every mixer control the card has, one per line, with the range and the
 // current value for the integer ones. For the diagnostic page: the maximum of
 // "Output Port Switch" says which routes exist at all.
-void alsa_list_controls(char *out, size_t out_size);
 
 int detect_output(void); // the "Output Port Switch" value for what is plugged in now
 
@@ -72,7 +71,6 @@ int get_dac_nos(void);
 // the DAC to look for the DoP marker instead of reading the words as PCM, so
 // leaving it on would turn the next ordinary track into noise.
 void set_dac_dop(int enabled);
-int get_dac_dop(void);
 
 // DSD gain compensation, 0..6, where the number is the compensation in dB and
 // 0 is none.
@@ -93,7 +91,6 @@ int alsa_dsd_gain_index(void);
 // Low/high gain: a 6 dB shift of the whole volume scale, the way the stock
 // player's per-gain volume tables do it. Off (low gain) by default.
 void set_high_gain(int enabled);
-int get_high_gain(void);
 
 // What is plugged into the jacks right now.
 #define JACK_NONE 0
@@ -150,7 +147,6 @@ void set_volume_percent(int percent);
 // rather than a charger or a PC. Read by the diagnostic page; nothing acts on
 // it, since USB audio arrives as its own sound card (see usbaudio.c) and not as
 // a route on this one.
-bool usbc_port_attached(void);
 
 bool lineout_is_active(void);
 void lineout_set(bool on);
@@ -184,12 +180,9 @@ void volume_profile_init(int wired_percent, int bt_percent);
 // carry. Silent about a percent outside 0..100: that is "no level yet".
 void volume_profile_set_level(volume_output_t out, int percent);
 void volume_profile_set_output(volume_output_t out);
-volume_output_t volume_profile_output(void);
 // Bluetooth on or off, resolving the wired side to the 3.5 mm profile. Kept for
 // callers that only know whether the sound is going over the air.
-void volume_profile_set_bluetooth(bool bluetooth);
 bool volume_profile_is_bluetooth(void);
-int volume_profile_level(bool bluetooth);
 void volume_profile_persist(void);
 // Writes every level down whether or not one has moved.
 void volume_profile_persist_now(void);

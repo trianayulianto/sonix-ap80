@@ -49,7 +49,6 @@ webmogg_stream_t *webmogg_stream_begin(FILE *out);
 webmogg_result_t webmogg_stream_feed(webmogg_stream_t *s, const uint8_t *data, size_t len);
 
 // How many audio packets have been written so far.
-long webmogg_stream_packets(const webmogg_stream_t *s);
 
 // Flushes the last page with the end-of-stream flag and frees the state. The
 // result is WEBMOGG_OK only when at least one packet was written (a stream

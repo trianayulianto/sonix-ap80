@@ -130,7 +130,6 @@ void ytm_set_quality(int q) {
 	config_set_int("ytmusic", "quality", quality);
 	config_save();
 }
-const char *ytm_quality_name(int q) { return q == YTM_QUALITY_AAC128 ? "AAC 128" : "Opus 160"; }
 const char *ytm_expected_mime(void) { return quality == YTM_QUALITY_AAC128 ? "audio/aac" : "audio/opus"; }
 
 // ---------------------------------------------------------------------------
@@ -1442,24 +1441,6 @@ int ytm_favorite_albums(int offset, ytm_album_t *out, int max) {
 	return sink.count;
 }
 
-int ytm_favorite_artists(int offset, ytm_artist_t *out, int max) {
-	clear_error();
-	if (need_login()) {
-		return -1;
-	}
-	char *text;
-	json_doc_t doc;
-	bool no_more;
-	if (!browse_call("FEmusic_library_corpus_track_artists", offset, &text, &doc, &no_more)) {
-		return no_more ? 0 : -1;
-	}
-	artist_sink_t sink = {.out = out, .max = max};
-	for_each_renderer(&doc, "musicResponsiveListItemRenderer", artist_from_item, &sink);
-	json_free(&doc);
-	free(text);
-	return sink.count;
-}
-
 int ytm_user_playlists(int offset, ytm_playlist_t *out, int max) {
 	clear_error();
 	if (need_login()) {
@@ -1775,10 +1756,6 @@ void ytm_cover_url(const char *uuid, int size_px, char *out, size_t out_size) {
 }
 
 int ytm_cover_px(void) { return cover_px; }
-
-void ytm_artist_image_url(const char *uuid, int size_px, char *out, size_t out_size) {
-	ytm_cover_url(uuid, size_px, out, out_size);
-}
 
 // ---------------------------------------------------------------------------
 // writing to the account

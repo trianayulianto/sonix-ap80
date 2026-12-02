@@ -52,7 +52,6 @@ typedef enum {
 // Recognises an HLS URL by its name. Not reliable on its own -- plenty of
 // stations serve a manifest from a URL with no extension -- but a true answer
 // is always right.
-bool hls_url_looks_like(const char *url);
 
 // Recognises a manifest by its content: the first line of an .m3u8 is always
 // #EXTM3U, and an HLS manifest carries at least one #EXT-X- tag. This is the

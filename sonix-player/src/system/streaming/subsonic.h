@@ -109,7 +109,6 @@ int subsonic_get_playlist_songs(const char *playlist_id, subsonic_song_t *out, i
 
 // Writes the cover art to `out_path`. False on any failure; the caller leaves
 // the destination as it was.
-bool subsonic_get_cover(const char *cover_id, const char *out_path);
 
 // Downloads one song to `out_path`. The caller has already decided the
 // destination and that there is room; this only fetches. `bytes_out` may be

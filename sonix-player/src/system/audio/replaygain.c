@@ -104,7 +104,6 @@ void replaygain_load(const song_metadata_t *meta) {
 	printf("replaygain: %s %+.2f dB (peak %.4f)\n", mode == REPLAYGAIN_ALBUM ? "album" : "track", db, peak);
 }
 
-bool replaygain_active(void) { return active != 0; }
 double replaygain_current_db(void) { return current_db; }
 
 void replaygain_process(short *frames, int frame_count, int channels) {

@@ -69,7 +69,6 @@ typedef enum {
 
 int ytm_get_quality(void);
 void ytm_set_quality(int quality);
-const char *ytm_quality_name(int quality);
 
 // Always "audio/aac": the cache rewrites the fragmented MP4 into plain ADTS,
 // which the AAC decoder plays directly.
@@ -223,7 +222,6 @@ int ytm_playlist_tracks(const char *playlist_id, int offset, ytm_track_t *out, i
 
 int ytm_favorite_tracks(int offset, ytm_track_t *out, int max);
 int ytm_favorite_albums(int offset, ytm_album_t *out, int max);
-int ytm_favorite_artists(int offset, ytm_artist_t *out, int max);
 int ytm_user_playlists(int offset, ytm_playlist_t *out, int max);
 
 // The collections YouTube Music features. `type` is one of the local short names, not
@@ -299,7 +297,6 @@ void ytm_cover_url(const char *uuid, int size_px, char *out, size_t out_size);
 // file: the size is part of the name, so changing it yields a new file instead
 // of keeping the old one forever.
 int ytm_cover_px(void);
-void ytm_artist_image_url(const char *uuid, int size_px, char *out, size_t out_size);
 
 // ---------------------------------------------------------------------------
 // Writing to the account

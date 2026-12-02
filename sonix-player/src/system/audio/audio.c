@@ -4443,8 +4443,6 @@ bool audio_suspend_quiesce(int timeout_ms) {
 	return !pcm_device_open && !gapless_holding();
 }
 
-bool audio_playback_context_active(void) { return playback_context_active; }
-
 // The real freeze, for mem. ALSA objects are not enough: a paused track keeps
 // play_file() alive with the decoder and a FILE* open on the card, the card
 // loses power in mem, and the first play after wake -- an unpause of that
@@ -4660,13 +4658,6 @@ void audio_set_speed(double factor) {
 	pthread_mutex_lock(&audio_mutex);
 	playback_speed = factor;
 	pthread_mutex_unlock(&audio_mutex);
-}
-
-double audio_get_speed(void) {
-	pthread_mutex_lock(&audio_mutex);
-	double value = playback_speed;
-	pthread_mutex_unlock(&audio_mutex);
-	return value;
 }
 
 void audio_seek(double seconds) {

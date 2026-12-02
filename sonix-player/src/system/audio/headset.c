@@ -77,8 +77,6 @@ static const char *switch_file(void) {
 	return switch_path[0] ? switch_path : NULL;
 }
 
-bool headset_supported(void) { return switch_file() != NULL; }
-
 // The module compares the written string against "on" and treats anything else
 // as off; "off" is written for clarity, not because it is recognised.
 static void apply(bool enabled) {

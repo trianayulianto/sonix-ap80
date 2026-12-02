@@ -1,5 +1,7 @@
 #include "mp4adts.h"
 
+#include "src/system/core/utils.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -393,32 +395,7 @@ struct mp4adts_stream {
 	long frames;
 };
 
-static bool stream_append(mp4adts_stream_t *s, const uint8_t *data, size_t len) {
-	if (s->len + len > s->cap) {
-		size_t cap = s->cap ? s->cap : 65536;
-		while (cap < s->len + len) {
-			cap *= 2;
-		}
-		uint8_t *bigger = realloc(s->buf, cap);
-		if (!bigger) {
-			return false;
-		}
-		s->buf = bigger;
-		s->cap = cap;
-	}
-	memcpy(s->buf + s->len, data, len);
-	s->len += len;
-	return true;
-}
 
-static void stream_consume(mp4adts_stream_t *s, size_t n) {
-	if (n >= s->len) {
-		s->len = 0;
-		return;
-	}
-	memmove(s->buf, s->buf + n, s->len - n);
-	s->len -= n;
-}
 
 mp4adts_stream_t *mp4adts_stream_begin(FILE *out) {
 	mp4adts_stream_t *s = calloc(1, sizeof(*s));
@@ -437,7 +414,7 @@ mp4adts_result_t mp4adts_stream_feed(mp4adts_stream_t *s, const uint8_t *data, s
 	if (s->result != MP4ADTS_OK) {
 		return s->result;
 	}
-	if (len && !stream_append(s, data, len)) {
+	if (len && !utils_growbuf_append(&s->buf, &s->len, &s->cap, data, len)) {
 		s->result = MP4ADTS_BROKEN;
 		return s->result;
 	}
@@ -474,7 +451,7 @@ mp4adts_result_t mp4adts_stream_feed(mp4adts_stream_t *s, const uint8_t *data, s
 				}
 				s->have_moov = true;
 			}
-			stream_consume(s, b.end);
+			utils_growbuf_consume(s->buf, &s->len, b.end);
 			continue;
 		}
 
@@ -496,7 +473,7 @@ mp4adts_result_t mp4adts_stream_feed(mp4adts_stream_t *s, const uint8_t *data, s
 				s->result = r;
 				return s->result;
 			}
-			stream_consume(s, m.end);
+			utils_growbuf_consume(s->buf, &s->len, m.end);
 			continue;
 		}
 		if (memcmp(b.type, "mdat", 4) == 0) {
@@ -505,11 +482,9 @@ mp4adts_result_t mp4adts_stream_feed(mp4adts_stream_t *s, const uint8_t *data, s
 			return s->result;
 		}
 
-		stream_consume(s, b.end);
+		utils_growbuf_consume(s->buf, &s->len, b.end);
 	}
 }
-
-long mp4adts_stream_frames(const mp4adts_stream_t *s) { return s ? s->frames : 0; }
 
 void mp4adts_stream_end(mp4adts_stream_t *s) {
 	if (!s) {

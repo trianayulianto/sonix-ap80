@@ -61,7 +61,6 @@ void gui_notify_no_card(void);
 // `color`. For the messages that are about a thing rather than about a
 // failure -- the headphones, when the volume belongs to them and not to the
 // player.
-void gui_notify_popup_icon(const char *text, const lv_image_dsc_t *icon, lv_color_t color);
 
 // ---------------------------------------------------------------------------
 // The modal notice
@@ -79,7 +78,6 @@ void gui_notify_popup_icon(const char *text, const lv_image_dsc_t *icon, lv_colo
 
 void gui_modal_show(const lv_image_dsc_t *icon, lv_color_t color, const char *title, const char *subtitle);
 void gui_modal_hide(void);
-bool gui_modal_visible(void);
 
 // A bar under the title, for the jobs whose length is known in advance.
 //

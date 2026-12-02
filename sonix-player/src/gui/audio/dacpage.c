@@ -197,10 +197,6 @@ static void charge_cb(lv_event_t *e) {
 	gui_notify_popup(now_on ? "dac_usb_charging_on" : "dac_usb_charging_off");
 }
 
-bool dacpage_is_holding(void) {
-	return usbdac_is_active() && lv_screen_active() == dacpage_screen;
-}
-
 // Same shape as the corner buttons on the music page.
 static lv_obj_t *corner_button(gui_config_t *cfg, int slot, const lv_image_dsc_t *glyph, lv_obj_t **glyph_out) {
 	lv_obj_t *button = lv_btn_create(dacpage_screen);

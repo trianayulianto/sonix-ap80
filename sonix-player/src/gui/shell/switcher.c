@@ -327,13 +327,6 @@ static void back_anim_cancel_done_cb(lv_anim_t *a) {
 
 static bool back_gesture_off;
 
-void back_gesture_blocked(bool blocked) {
-	back_gesture_off = blocked;
-	if (blocked) {
-		back_dragging = false;
-	}
-}
-
 static void back_drag_cb(lv_event_t *e) {
 	if (back_gesture_off) {
 		return;

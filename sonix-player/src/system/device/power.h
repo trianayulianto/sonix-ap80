@@ -177,7 +177,6 @@ void power_hold_screen_for_view(bool hold);
 // limit). Whether this can be enforced depends on the charger driver exposing
 // a control node -- power_charge_limit_supported() says whether it found one.
 void power_set_charge_limit(int percent);
-int power_get_charge_limit(void); // 100 when no limit is set
 bool power_charge_limit_supported(void);
 
 // True while the charger is being held off -- the battery is at the limit, or
@@ -246,6 +245,5 @@ void power_bluetooth_off(void);
 bool power_radios_parked(void);
 
 // Snapshot the live configuration (reflects any runtime changes).
-void power_get_config(power_config_t *out);
 
 #endif // POWER_H

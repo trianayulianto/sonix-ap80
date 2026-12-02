@@ -868,8 +868,6 @@ void peqautoeq_init(gui_config_t *config) {
 	build_pages(config);
 }
 
-lv_obj_t *peqautoeq_screen(void) { return search_screen; }
-
 void peqautoeq_set_reload_cb(void (*cb)(void)) { reload_cb = cb; }
 
 void peqautoeq_open(void) {

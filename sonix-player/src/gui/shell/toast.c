@@ -225,5 +225,3 @@ void toast_busy_dismissable(const char *text) {
 	toast_busy(text);
 	busy_dismissable = true;
 }
-
-bool toast_busy_showing(void) { return busy_spinner != NULL; }

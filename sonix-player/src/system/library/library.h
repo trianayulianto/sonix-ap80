@@ -206,7 +206,6 @@ int library_scan_found(void);
 // progress page. A copy and not a pointer: the scan thread rewrites that string
 // at every folder, and reading it mid-rewrite means reading half a string,
 // possibly without a terminator.
-void library_scan_current_folder(char *out, size_t size);
 
 // Asks a running scan to stop early; it winds up at the next file.
 void library_scan_stop(void);
@@ -248,7 +247,6 @@ typedef enum {
 
 // Fills `out` with up to `max` names, in the collation's order (see above).
 // Returns how many were written.
-int library_list(library_list_t kind, char out[][256], int max);
 
 // Optional filter for LIBRARY_LIST_TRACKS: only the tracks of one album,
 // artist, album artist or genre.
@@ -687,7 +685,6 @@ bool library_playlist_write_end(library_playlist_writer_t *writer, bool keep);
 
 // The same, for a caller that already holds the rows. Only for a handful of
 // them: see the note on the size of one.
-bool library_playlist_append_all(const char *name, const library_playlist_row_t *rows, int count);
 
 // Rows [offset, offset+count) in order, every entry including the hidden ones,
 // with the title and artist a row shows (see above), into a buffer the caller
@@ -701,7 +698,6 @@ int library_playlist_page(const char *name, int offset, int count, library_playl
 // kilobytes a row -- see above -- so this is for a caller that knows the
 // playlist is small. Nothing in the player uses it; the readers all go through
 // library_playlist_page().
-int library_playlist_rows(const char *name, library_playlist_row_t **rows_out);
 
 // The first row naming this path, gone.
 bool library_playlist_remove_path(const char *name, const char *path);
@@ -750,7 +746,6 @@ void library_playlist_count_save(const char *path, long mtime, long size, int tr
 // the card as it is mounted now, rather than against an earlier mount of it.
 // The caller draws the remembered number either way; this says whether the walk
 // is worth doing again in the background.
-bool library_playlist_count_is_verified(const char *path, long mtime, long size);
 
 // Playback state for the "remember track" option: one track plus position.
 void library_playback_state_save(const char *path, double position);

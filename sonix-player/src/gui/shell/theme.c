@@ -219,8 +219,6 @@ lv_color_t theme_accent_preset(int index) {
 
 int theme_get_accent(void) { return accent_index; }
 bool theme_has_custom_accent(void) { return custom_accent_override; }
-int theme_get_custom_accent_hue(void) { return custom_hue; }
-int theme_get_custom_accent_saturation(void) { return custom_saturation; }
 bool theme_has_custom_hue(void) { return custom_accent_override && custom_hue >= 0; }
 
 static void rgb_to_hs(lv_color_t c, int *out_hue, int *out_sat) {
@@ -1297,18 +1295,6 @@ void theme_register_refresh(theme_refresh_cb_t cb) {
 const theme_palette_t *theme(void) { return active; }
 
 bool theme_is_dark(void) { return active->dark; }
-
-void theme_set_dark(bool dark) {
-	if (skin_index >= 0) {
-		dark_selected = !dark; // theme_toggle drops the skin and flips to `dark`
-		theme_toggle();
-		return;
-	}
-	if (active->dark == dark) {
-		return;
-	}
-	theme_toggle();
-}
 
 // Which palette the pages on screen were last walked for.
 //
