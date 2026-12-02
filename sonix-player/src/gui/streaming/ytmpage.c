@@ -495,8 +495,9 @@ static void row_menu_cb(lv_event_t *e) {
 	// After the favourite action, which stays first on every track row.
 	if ((row_menu_kind(list_kind) == ROW_MENU_TRACK_ADD || row_menu_kind(list_kind) == ROW_MENU_TRACK_REMOVE) &&
 		result_tracks[index].streamable) {
-		items[count].label = "start_mix";
-		items[count].icon = &icon_shuffle;
+		// Older SD-card language packs predate this key. The popover translates the label.
+		const char *key = "start_mix";
+		items[count].label = strcmp(tr(key), key) == 0 ? "Start Mix" : key;
 		items[count].action = do_start_mix;
 		count++;
 	}

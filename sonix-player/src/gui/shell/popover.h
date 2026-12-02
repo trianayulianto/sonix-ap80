@@ -18,9 +18,7 @@ typedef struct {
 	// actions but a choice between alternatives (Qobuz audio quality): there
 	// the current entry has to be visible.
 	bool checked;
-	// An optional glyph at the left of the row, for an action that is worth
-	// recognising on sight (Start mix). NULL keeps the menu text-only, as every
-	// other menu is.
+	// Optional glyph on the left. Leave NULL for text-only actions.
 	const lv_image_dsc_t *icon;
 } popover_item_t;
 
