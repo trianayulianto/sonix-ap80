@@ -99,10 +99,15 @@ jobs:
           ./ap80/make_sdcard.sh
           test -s ap80/out/sonix/resource/cacert.pem
 
+      # archive: false, because the file is already the package. Zipping it
+      # again is the double zip: the user downloads sonix-ap80-sdcard.zip and
+      # finds sonix-ap80-sdcard.zip inside. Unarchived, the download is the zip
+      # from make_sdcard.sh itself, UTF-8 names and all. The input name is
+      # ignored in this mode; the file name becomes the artifact name.
       - name: Upload the SD card package
         uses: actions/upload-artifact@v7
         with:
-          name: sonix-ap80-sdcard
           path: ap80/sonix-ap80-sdcard.zip
+          archive: false
           if-no-files-found: error
           retention-days: 14
