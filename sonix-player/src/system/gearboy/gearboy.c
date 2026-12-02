@@ -97,7 +97,7 @@ static volatile bool failed_flag;
 
 #define GB_FRAME_BUFFERS 2
 
-static uint16_t *screen;					// 480x432, the upscaled image
+static uint16_t *screen;					// out_w x out_h, the upscaled image
 static uint16_t *gb_frames[GB_FRAME_BUFFERS]; // 160x144, as they leave the core
 static int16_t *audio_buf;					// one frame's samples
 
@@ -167,6 +167,47 @@ const uint16_t *gearboy_screen(void) { return screen; }
 
 static void blit3x(const uint16_t *src, uint16_t *dst);
 static void blit3x_grid(const uint16_t *src, uint16_t *dst, int shader);
+static void blit_spans(const uint16_t *src, uint16_t *dst, int shader);
+
+// The picture size and, for the non-3x sizes, how many output columns and rows
+// each Game Boy pixel takes. See gearboy_set_panel_width().
+static int out_w = 480;
+static int out_h = 432;
+static bool out_3x = true;
+static uint8_t col_span[GB_WIDTH];
+static uint8_t row_span[GB_HEIGHT];
+
+int gearboy_screen_w(void) { return out_w; }
+int gearboy_screen_h(void) { return out_h; }
+
+// 480 and wider: the exact 3x the page was drawn for. Narrower (the AP80 is
+// 360): the full width, keeping the Game Boy's 10:9. 360/160 = 2.25 is not an
+// integer, so the pixels are 2 or 3 output pixels wide in a fixed 2,2,2,3
+// pattern -- nearest neighbour, no blur. The alternative, 2x at 320x288, would
+// leave a 20-pixel black band on each side of a panel that is already narrow.
+void gearboy_set_panel_width(int width) {
+	if (screen || width <= 0) {
+		return; // the buffer is sized already; a running game keeps its size
+	}
+	if (width >= 480) {
+		out_w = 480;
+		out_h = 432;
+		out_3x = true;
+		return;
+	}
+	if (width < GB_WIDTH) {
+		width = GB_WIDTH;
+	}
+	out_w = width & ~1; // even, so every row starts word-aligned
+	out_h = out_w * GB_HEIGHT / GB_WIDTH;
+	out_3x = false;
+	for (int i = 0; i < GB_WIDTH; i++) {
+		col_span[i] = (uint8_t)((i + 1) * out_w / GB_WIDTH - i * out_w / GB_WIDTH);
+	}
+	for (int i = 0; i < GB_HEIGHT; i++) {
+		row_span[i] = (uint8_t)((i + 1) * out_h / GB_HEIGHT - i * out_h / GB_HEIGHT);
+	}
+}
 
 bool gearboy_present(void) {
 	if (!screen || gb_ready_index < 0) {
@@ -182,7 +223,9 @@ bool gearboy_present(void) {
 			return false;
 		}
 		__sync_synchronize();
-		if (g_shader != 0) {
+		if (!out_3x) {
+			blit_spans(gb_frames[index], screen, g_shader);
+		} else if (g_shader != 0) {
 			blit3x_grid(gb_frames[index], screen, g_shader);
 		} else {
 			blit3x(gb_frames[index], screen);
@@ -331,6 +374,58 @@ static void blit3x_grid(const uint16_t *src, uint16_t *dst, int shader) {
 	}
 }
 
+// Any other scale (the AP80's 2.25x): each Game Boy pixel becomes a
+// col_span x row_span block. With a shader the block's last column and last
+// row are dimmed, as in blit3x_grid, so the LCD grid survives the odd scale.
+static void blit_spans(const uint16_t *src, uint16_t *dst, int shader) {
+	const int dst_w = out_w;
+	const size_t row_bytes = (size_t)dst_w * 2;
+	const bool grid = shader != 0;
+	const bool strong = shader >= 2;
+	const bool corner = shader == 3;
+	uint16_t *row = dst;
+
+	for (int y = 0; y < GB_HEIGHT; y++) {
+		const uint16_t *s = src + (size_t)y * GB_WIDTH;
+		const int rows = row_span[y];
+
+		uint16_t *d = row;
+		for (int x = 0; x < GB_WIDTH; x++) {
+			uint16_t p = s[x];
+			int n = col_span[x];
+			if (grid) {
+				for (int k = 1; k < n; k++) {
+					*d++ = p;
+				}
+				*d++ = strong ? dim50(p) : dim75(p);
+			} else {
+				for (int k = 0; k < n; k++) {
+					*d++ = p;
+				}
+			}
+		}
+
+		int full_rows = grid ? rows - 1 : rows;
+		for (int r = 1; r < full_rows; r++) {
+			memcpy(row + (size_t)r * dst_w, row, row_bytes);
+		}
+
+		if (grid) {
+			uint16_t *e = row + (size_t)(rows - 1) * dst_w;
+			for (int x = 0; x < GB_WIDTH; x++) {
+				uint16_t p = s[x];
+				uint16_t dimmed = strong ? dim50(p) : dim75(p);
+				int n = col_span[x];
+				for (int k = 1; k < n; k++) {
+					*e++ = dimmed;
+				}
+				*e++ = corner ? dim25(p) : dimmed;
+			}
+		}
+		row += (size_t)rows * dst_w;
+	}
+}
+
 // Marks the frame just finished as the good one and moves the core to the other
 // buffer. The barrier before the counter is not a formality: MIPS does not
 // order stores, so without it the UI thread can see the new count while the
@@ -367,16 +462,12 @@ static void *emu_worker(void *unused) {
 	// whether to use them. Missing files or option off: boot straight into the
 	// game.
 	if (config_get_int("gearboy", "bootrom", 0) != 0) {
-		const char *bios = gbdb_bios_dir();
-		if (bios[0]) {
-			char dmg[560], cgb[560];
-			snprintf(dmg, sizeof(dmg), "%s/dmg_boot.bin", bios);
-			snprintf(cgb, sizeof(cgb), "%s/cgb_boot.bin", bios);
-			if (gb_core_set_bootroms(core, dmg, cgb)) {
-				printf("gearboy: boot roms loaded from %s\n", bios);
-			} else {
-				printf("gearboy: boot roms asked for but missing in %s\n", bios);
-			}
+		char dmg[GBROM_PATH_MAX], cgb[GBROM_PATH_MAX];
+		gbdb_bios_paths(dmg, cgb, sizeof(dmg));
+		if (gb_core_set_bootroms(core, dmg, cgb)) {
+			printf("gearboy: boot roms: dmg '%s', cgb '%s'\n", dmg, cgb);
+		} else {
+			printf("gearboy: boot roms asked for but none found on the card\n");
 		}
 	}
 

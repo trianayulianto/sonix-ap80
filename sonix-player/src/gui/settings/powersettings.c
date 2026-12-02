@@ -47,6 +47,7 @@ static lv_obj_t *charge_value, *charge_slider;
 static lv_obj_t *auto_off_switch, *auto_off_value, *auto_off_slider, *auto_off_card;
 static lv_obj_t *led_on_switch, *led_off_switch, *led_off_card;
 static lv_obj_t *key_lock_switch;
+static lv_obj_t *saver_switch;
 static lv_obj_t *standby_switch, *standby_value, *standby_slider, *standby_card;
 static lv_obj_t *charge_note;
 static lv_obj_t *axp_limit_switch, *axp_current_switch; // the R1's two, instead of the slider
@@ -127,6 +128,8 @@ void powersettings_apply(void) {
 	led_set_idle_off(config_get_bool("power", "led_off_standby", true));
 
 	input_set_key_lock(config_get_bool("power", "lock_keys_screen_off", false));
+
+	power_set_energy_saver(config_get_bool("power", "energy_saver", false));
 }
 
 static void refresh_labels(void) {
@@ -164,6 +167,7 @@ static void refresh_labels(void) {
 	}
 
 	set_checked(key_lock_switch, config_get_bool("power", "lock_keys_screen_off", false));
+	set_checked(saver_switch, config_get_bool("power", "energy_saver", false));
 
 	// Standby and its wait, on one card like the automatic power-off below.
 	bool standby = config_get_bool("power", "standby_mem", true);
@@ -249,6 +253,14 @@ static void key_lock_toggled_cb(lv_event_t *e) {
 	refresh_labels();
 }
 
+static void saver_toggled_cb(lv_event_t *e) {
+	(void)e;
+	config_set_bool("power", "energy_saver", lv_obj_has_state(saver_switch, LV_STATE_CHECKED));
+	config_save();
+	powersettings_apply();
+	refresh_labels();
+}
+
 static void auto_off_toggled_cb(lv_event_t *e) {
 	(void)e;
 	config_set_bool("power", "auto_off", lv_obj_has_state(auto_off_switch, LV_STATE_CHECKED));
@@ -274,8 +286,23 @@ static void standby_toggled_cb(lv_event_t *e) {
 	refresh_labels();
 }
 
+static void screen_loaded_cb(lv_event_t *e) {
+	(void)e;
+	refresh_labels();
+}
+
 void powersettings_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(powersettings_screen, cfg, "power");
+
+	// Energy Saver first: it is the one switch on this page about the battery
+	// lasting longer while playing (power.c).
+	settingsrow_toggle(container, "power_energy_saver", &saver_switch, saver_toggled_cb);
+	lv_obj_t *saver_note = lv_label_create(container);
+	lv_label_set_long_mode(saver_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(saver_note, lv_pct(100));
+	lv_obj_add_style(saver_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(saver_note, &font_ui_22, 0);
+	lv_label_set_text(saver_note, tr("power_energy_saver_note"));
 
 	// Suspend-to-RAM standby: suspends the player a while after the screen goes
 	// off to save battery, and playback resumes on wake. On by default. What it
@@ -345,6 +372,10 @@ void powersettings_init(gui_config_t *cfg) {
 	lv_obj_set_style_text_font(charge_note, &font_ui_22, 0);
 	lv_label_set_text(charge_note, pmic || power_charge_limit_supported() ? tr("power_auto_off_note")
 																	   : tr("power_charge_limit_unavailable"));
+
+	// The control centre has the same Energy Saver switch: the page shows
+	// whatever it was last set to, wherever.
+	lv_obj_add_event_cb(powersettings_screen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 
 	// Everything saved becomes effective now, at startup -- including the LED
 	// standby option, which lives in led.c rather than power.c.

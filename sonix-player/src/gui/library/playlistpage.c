@@ -523,6 +523,7 @@ static lv_obj_t *add_row(const char *name, const char *subtitle, const lv_image_
 	lv_obj_t *row = lv_btn_create(list);
 	lv_obj_add_style(row, &theme_style_card, 0);
 	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	theme_flat_row(row);
 	lv_obj_set_style_radius(row, ROW_RADIUS, 0);
 	lv_obj_set_style_border_width(row, 0, 0);
 	lv_obj_set_style_shadow_width(row, 0, 0);
@@ -1257,6 +1258,7 @@ static void import_add_candidate_row(int index) {
 	lv_obj_set_size(row, lv_pct(100), ROW_HEIGHT);
 	lv_obj_add_style(row, &theme_style_card, 0);
 	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	theme_flat_row(row);
 	lv_obj_set_style_radius(row, ROW_RADIUS, 0);
 	lv_obj_set_style_border_width(row, 0, 0);
 	lv_obj_set_style_shadow_width(row, 0, 0);
@@ -1483,6 +1485,7 @@ static void add_new_row(void) {
 	lv_obj_set_size(new_row, lv_pct(100), ROW_HEIGHT);
 	lv_obj_add_style(new_row, &theme_style_card, 0);
 	lv_obj_add_style(new_row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	theme_flat_row(new_row);
 	lv_obj_set_style_radius(new_row, ROW_RADIUS, 0);
 	lv_obj_set_style_border_width(new_row, 0, 0);
 	lv_obj_set_style_shadow_width(new_row, 0, 0);

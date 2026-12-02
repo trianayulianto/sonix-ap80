@@ -1,6 +1,7 @@
 #include "theme.h"
 
 #include "src/gui/shell/gui.h"
+#include "src/gui/shell/iconpack.h"
 #include "src/system/device/bootlogo.h"
 #include "src/system/core/config.h"
 #include "src/system/core/respath.h"
@@ -21,6 +22,8 @@ lv_style_t theme_style_screen;
 lv_style_t theme_style_panel;
 lv_style_t theme_style_card;
 lv_style_t theme_style_card_pressed;
+lv_style_t theme_style_flat;
+lv_style_t theme_style_flat_pressed;
 lv_style_t theme_style_text;
 lv_style_t theme_style_text_dim;
 lv_style_t theme_style_icon;
@@ -341,6 +344,9 @@ typedef struct {
 	char name[64];
 	theme_palette_t pal;
 	bool has_accent; // the skin's own accent (accent=0xRRGGBB), else Sonix's
+	// Shape keys a whole skin may carry (see theme_skin_dressed()):
+	bool flat_tiles; // tiles = flat: menu tiles as flat squares in their own colour
+	bool square;	 // corners = square: cards and tiles without rounded corners
 } skin_t;
 static skin_t *skins;
 static int skin_count;
@@ -366,6 +372,8 @@ static bool parse_skin(const char *path, skin_t *out) {
 	char line[256];
 	out->name[0] = 0;
 	out->has_accent = false;
+	out->flat_tiles = false;
+	out->square = false;
 	uint32_t accent = 0;
 	while (fgets(line, sizeof(line), f)) {
 		char *p = line;
@@ -400,6 +408,14 @@ static bool parse_skin(const char *path, skin_t *out) {
 		if (strcmp(key, "accent") == 0) {
 			accent = (uint32_t)strtoul(val, NULL, 0) & 0xFFFFFF;
 			out->has_accent = true;
+			continue;
+		}
+		if (strcmp(key, "tiles") == 0) {
+			out->flat_tiles = strcasecmp(val, "flat") == 0;
+			continue;
+		}
+		if (strcmp(key, "corners") == 0) {
+			out->square = strcasecmp(val, "square") == 0;
 			continue;
 		}
 		for (int i = 0; i < 5; i++) {
@@ -902,6 +918,151 @@ static void wallpaper_load(void) {
 	rebuild_wallpaper_blended();
 }
 
+// Whether the skin now on is worn whole: the icon pack of its name is on (for
+// "<name> Light" the pack "<name>" will do, one pack serving both). Only then
+// do its shape keys apply, so the same colours with another pack look as
+// every other theme does.
+bool theme_skin_dressed(void) {
+	if (skin_index < 0 || skin_index >= skin_count) {
+		return false;
+	}
+	const char *name = skins[skin_index].name;
+	const char *pack = iconpack_current();
+	if (!pack[0]) {
+		return false;
+	}
+	if (strcmp(pack, name) == 0) {
+		return true;
+	}
+	size_t n = strlen(pack);
+	return strncmp(name, pack, n) == 0 && strcmp(name + n, " Light") == 0;
+}
+
+bool theme_flat_tiles(void) { return theme_skin_dressed() && skins[skin_index].flat_tiles; }
+
+// The text menu: instead of flat tiles, the tiled pages as lists of large thin
+// words under a giant faded heading. A choice of its own ([ui] text_menu),
+// offered for the skins that have flat tiles.
+static int text_menu = -1;
+
+bool theme_text_menu_wanted(void) {
+	if (text_menu < 0) {
+		text_menu = config_get_bool("ui", "text_menu", false) ? 1 : 0;
+	}
+	return text_menu == 1;
+}
+
+bool theme_text_menu(void) { return theme_flat_tiles() && theme_text_menu_wanted(); }
+
+void theme_set_text_menu(bool on) {
+	if (theme_text_menu_wanted() == on) {
+		return;
+	}
+	text_menu = on ? 1 : 0;
+	config_set_bool("ui", "text_menu", on);
+	config_save();
+	theme_look_changed();
+}
+
+// The Nothing skin's player: one choice of three ([ui] nothing_player),
+// offered while the Nothing skin (or Nothing Light) is worn whole. 0 is the
+// usual Now Playing in the skin's colours, 1 the record under the sleeve, 2
+// the cassette.
+static int nothing_player = -1;
+
+// The name a skin, icon pack or font folder is shown under. The Nothing
+// skin is called "Not a Thing" wherever it is shown; its files, folders and the
+// saved settings keep the old name, so nothing on a card has to move.
+const char *theme_shown_name(const char *name) {
+	if (!name) {
+		return "";
+	}
+	if (strncmp(name, "Nothing", 7) == 0 && (name[7] == 0 || name[7] == ' ')) {
+		static char shown[4][64];
+		static int next;
+		char *out = shown[next];
+		next = (next + 1) % 4;
+		snprintf(out, sizeof(shown[0]), "Not a Thing%s", name + 7);
+		return out;
+	}
+	return name;
+}
+
+bool theme_nothing_dressed(void) {
+	return theme_skin_dressed() && strncmp(skins[skin_index].name, "Nothing", 7) == 0;
+}
+
+int theme_nothing_player(void) {
+	if (nothing_player < 0) {
+		// Before this was one choice it was two switches; carry them over.
+		int old = config_get_bool("ui", "nothing_turntable", false)
+					  ? (config_get_bool("ui", "nothing_cassette", false) ? THEME_NOTHING_CASSETTE : THEME_NOTHING_RECORD)
+					  : THEME_NOTHING_BASIC;
+		nothing_player = (int)config_get_int("ui", "nothing_player", old);
+		if (nothing_player < THEME_NOTHING_BASIC || nothing_player > THEME_NOTHING_CASSETTE) {
+			nothing_player = THEME_NOTHING_BASIC;
+		}
+	}
+	return nothing_player;
+}
+
+void theme_set_nothing_player(int style) {
+	if (theme_nothing_player() == style) {
+		return;
+	}
+	nothing_player = style;
+	config_set_int("ui", "nothing_player", style);
+	config_save();
+	theme_look_changed();
+}
+
+bool theme_turntable(void) {
+	return theme_nothing_dressed() && theme_nothing_player() != THEME_NOTHING_BASIC && !theme_text_menu();
+}
+
+bool theme_cassette_wanted(void) { return theme_nothing_player() == THEME_NOTHING_CASSETTE; }
+
+// The Nothing skin's control centre in dots ([ui] nothing_dot_panel): glyphs
+// as dot matrices, the title in the dot face, the brightness bar as a row of
+// dots. A switch of its own on the skin's options page.
+static int dot_panel = -1;
+
+bool theme_dot_panel_wanted(void) {
+	if (dot_panel < 0) {
+		dot_panel = config_get_bool("ui", "nothing_dot_panel", false) ? 1 : 0;
+	}
+	return dot_panel == 1;
+}
+
+bool theme_dot_panel(void) { return theme_nothing_dressed() && theme_dot_panel_wanted(); }
+
+void theme_set_dot_panel(bool on) {
+	if (theme_dot_panel_wanted() == on) {
+		return;
+	}
+	dot_panel = on ? 1 : 0;
+	config_set_bool("ui", "nothing_dot_panel", on);
+	config_save();
+	theme_look_changed();
+}
+
+void theme_flat_row(lv_obj_t *row) {
+	if (!row) {
+		return;
+	}
+	lv_obj_add_style(row, &theme_style_flat, 0);
+	lv_obj_add_style(row, &theme_style_flat_pressed, LV_STATE_PRESSED);
+}
+
+static bool square_look(void) { return theme_skin_dressed() && skins[skin_index].square; }
+
+static int effective_radius(void) { return square_look() ? 0 : card_radius; }
+
+void theme_look_changed(void) {
+	apply_palette();
+	refresh_all();
+}
+
 // Pushes the active palette into the shared styles.
 static void apply_palette(void) {
 	lv_style_set_bg_color(&theme_style_screen, active->screen_bg);
@@ -927,10 +1088,10 @@ static void apply_palette(void) {
 
 	lv_style_set_bg_color(&theme_style_card, active->surface);
 	lv_style_set_bg_opa(&theme_style_card, card_opa);
-	lv_style_set_radius(&theme_style_card, card_radius);
+	lv_style_set_radius(&theme_style_card, effective_radius());
 	lv_style_set_text_color(&theme_style_card, active->text_primary);
 
-	if (border_style == THEME_BORDER_NONE) {
+	if (border_style == THEME_BORDER_NONE || square_look()) {
 		lv_style_set_border_width(&theme_style_card, 0);
 	} else if (border_style == THEME_BORDER_ACCENT) {
 		lv_style_set_border_color(&theme_style_card, active->accent);
@@ -945,8 +1106,8 @@ static void apply_palette(void) {
 	}
 
 	lv_style_set_bg_color(&theme_style_card_pressed, active->surface_pressed);
-	lv_style_set_radius(&theme_style_card_pressed, card_radius);
-	if (border_style == THEME_BORDER_NONE) {
+	lv_style_set_radius(&theme_style_card_pressed, effective_radius());
+	if (border_style == THEME_BORDER_NONE || square_look()) {
 		lv_style_set_border_width(&theme_style_card_pressed, 0);
 	} else if (border_style == THEME_BORDER_ACCENT) {
 		lv_style_set_border_color(&theme_style_card_pressed, active->accent);
@@ -958,6 +1119,20 @@ static void apply_palette(void) {
 		lv_style_set_border_opa(&theme_style_card_pressed, LV_OPA_60);
 	} else {
 		lv_style_set_border_width(&theme_style_card_pressed, 0);
+	}
+
+	// The text look's rows: a list of lines on the page, not a stack of cards.
+	// Empty outside it, so a row that wears these keeps its card.
+	lv_style_reset(&theme_style_flat);
+	lv_style_reset(&theme_style_flat_pressed);
+	if (theme_text_menu()) {
+		lv_style_set_bg_opa(&theme_style_flat, LV_OPA_TRANSP);
+		lv_style_set_border_width(&theme_style_flat, 0);
+		lv_style_set_radius(&theme_style_flat, 0);
+		lv_style_set_bg_color(&theme_style_flat_pressed, active->text_primary);
+		lv_style_set_bg_opa(&theme_style_flat_pressed, LV_OPA_20);
+		lv_style_set_border_width(&theme_style_flat_pressed, 0);
+		lv_style_set_radius(&theme_style_flat_pressed, 0);
 	}
 
 	lv_style_set_text_color(&theme_style_text, active->text_primary);
@@ -994,6 +1169,9 @@ void theme_init(void) {
 	// cards that reads as the row jumping out of the list, so pin it flat.
 	lv_style_set_transform_width(&theme_style_card_pressed, 0);
 	lv_style_set_transform_height(&theme_style_card_pressed, 0);
+
+	lv_style_init(&theme_style_flat);
+	lv_style_init(&theme_style_flat_pressed);
 
 	lv_style_init(&theme_style_text);
 	lv_style_init(&theme_style_text_dim);
@@ -1206,7 +1384,24 @@ void theme_notify_screen_shown(lv_obj_t *screen) {
 // which catch what cannot be expressed as a shared style -- an icon recoloured
 // at runtime, the blurred artwork behind the controls. Those run for every
 // page, on screen or not, and cost about as much as one frame in total.
+static int batch_depth;
+static bool batch_dirty;
+
+bool theme_batch_open(void) { return batch_depth > 0; }
+
+void theme_batch_touch(void) {
+	if (batch_depth > 0) {
+		batch_dirty = true;
+	}
+}
+
+void theme_batch_begin(void) { batch_depth++; }
+
 static void refresh_all(void) {
+	if (batch_depth > 0) {
+		batch_dirty = true; // once, when the batch closes
+		return;
+	}
 	palette_generation++;
 
 	lv_obj_t *screen = lv_screen_active();
@@ -1218,6 +1413,13 @@ static void refresh_all(void) {
 
 	for (int i = 0; i < refresh_cb_count; i++) {
 		refresh_cbs[i]();
+	}
+}
+
+void theme_batch_end(void) {
+	if (batch_depth > 0 && --batch_depth == 0 && batch_dirty) {
+		batch_dirty = false;
+		refresh_all();
 	}
 }
 

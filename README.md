@@ -26,9 +26,9 @@ when you switch it on, a small menu lets you pick Sonix or HiBy OS (or
 |:---:|:---:|:---:|:---:|
 | ![Home screen](ap80/screenshots/home.png) | ![Rockbox DSP](ap80/screenshots/rockbox-dsp.png) | ![AutoEQ target list, 20 targets from AutoEq and PEQdB](ap80/screenshots/autoeq-targets.png) | ![YouTube Music](ap80/screenshots/ytm.png) |
 
-| Nothing skin | Nothing Light skin | Icon packs and fonts | Whole skin |
+| Not a Thing skin | Not a Thing Light skin | Icon packs and fonts | Whole skin |
 |:---:|:---:|:---:|:---:|
-| ![Nothing skin](ap80/screenshots/nothing-home.png) | ![Nothing Light skin](ap80/screenshots/nothing-light.png) | ![Phosphor icons, Comfortaa font](ap80/screenshots/phosphor.png) | ![Appearance with the Whole skin switch](ap80/screenshots/nothing-appearance.png) |
+| ![Not a Thing skin](ap80/screenshots/nothing-home.png) | ![Not a Thing Light skin](ap80/screenshots/nothing-light.png) | ![Phosphor icons, Comfortaa font](ap80/screenshots/phosphor.png) | ![Appearance with the Whole skin switch](ap80/screenshots/nothing-appearance.png) |
 
 Screenshots come from the PC simulator at the AP80's resolution (360x640).
 
@@ -152,9 +152,9 @@ original [README](README.sonix.md). On top of that:
   add it in *Settings > Control centre*.
 - **Skins.** Colour skins in the simple `.theme` format used by
   [Compas player](https://github.com/Starnished66/compas-player), with an
-  optional accent colour. 23 are included: Nothing and Nothing Light made for
-  this port, and 21 from Compas player (Arctic Glass, Game Boy, Terminal...).
-- **Fonts and icon packs.** 13 fonts and 6 icon packs to choose from, with previews.
+  optional accent colour. 25 are included: Mosaic, Mosaic Light, Not a Thing and
+  Not a Thing Light made for this port, and 21 from Compas player (Arctic Glass, Game Boy, Terminal...).
+- **Fonts and icon packs.** 14 fonts and 7 icon packs to choose from, with previews.
 - **YouTube Music.** Search, albums, artists, playlists and playback, with no
   account: Wi-Fi is all it needs. The catalogue follows the language you pick in
   Sonix (English: US). Signing in (likes, your playlists) needs your own Google
@@ -192,7 +192,7 @@ New in 1.7:
   effects on and off, hold opens their page. *Settings > Control centre* is
   where buttons are added and removed, with a double tap on a row.
 - **Icon packs filled in.** Every pack now covers every icon it should (the
-  metronome in Nothing, the Navidrome tile everywhere), and *Monochrome menu
+  metronome in Not a Thing, the Navidrome tile everywhere), and *Monochrome menu
   icons* draws properly with every pack.
 - **Fixes**: the Streaming page scrolls, so its seventh tile (Navidrome) can be
   reached, and the clock no longer shows twice after its position is changed.
@@ -248,12 +248,51 @@ Also in 1.9, more from other Sonix forks (see Credits):
 - **Auto sleep timer.** Between two times of your choice (at night, say) the
   sleep timer starts by itself. *Settings > Auto sleep timer.*
 - **Whole skin.** A switch under the theme row in *Settings > Appearance*. On, a
-  theme changes the whole look: colours, font and icons. Nothing gets its own
+  theme changes the whole look: colours, font and icons. Not a Thing gets its own
   font and icons, the Sonix themes bring back the original Sonix look. Off, a
   theme only changes the colours. On a theme that has colours only (the colour
-  themes and most skins) the switch is greyed out. It replaces the *Nothing
-  preset* switch.
+  themes and most skins) the switch is greyed out. It replaces the old
+  preset switch for that skin.
 - **Fix**: `.m4b` audiobooks from some programs showed 0:00 and did not play.
+
+New in 2.0:
+
+| Mosaic, text look | Mosaic, tiles | Not a Thing turntable | Dotted control centre |
+|:---:|:---:|:---:|:---:|
+| ![Mosaic skin, text look: the menu as large words](ap80/screenshots/mosaic-text-look.png) | ![Mosaic skin with flat square tiles](ap80/screenshots/mosaic-tiles.png) | ![Not a Thing skin, turntable player](ap80/screenshots/turntable.png) | ![Not a Thing skin, dotted control centre](ap80/screenshots/dotted-control-centre.png) |
+
+- **Mosaic, a new skin of our own.** Black (or white in Mosaic Light), flat
+  square colour tiles, its own icon pack and font. Worn as a whole skin it also
+  offers a **text look**: the menus become large thin words with the page's
+  items in a line under each, rows lose their cards, albums show as a grid with
+  a letter tile before each letter, and the player gets a layer of controls you
+  pull up from the bottom. *Settings > Appearance > Whole skin options.*
+- **Not a Thing: three players and a dotted control centre.** The skin's Now
+  Playing page can be the usual one, a **turntable** whose record turns with the
+  music, or a **cassette** with turning reels. The control centre can be drawn
+  in dots to match the skin's dot font. *Settings > Appearance > Whole skin
+  options.*
+- **Whole skin options** on a page of their own, and putting a whole skin on is
+  quicker: one repaint instead of several.
+- **Smooth animations.** Pages glide in and out, and the cover comes forward when
+  you pause. Drawing on the AP80 is faster in general: the screen is now sent to
+  the panel on its own thread, so motion and touch no longer wait for it.
+  *Settings > Appearance > Smooth animations* (on by default).
+- **Lyrics work the same on every Now Playing page**: the usual player, the text
+  look and the turntable and cassette. Every line follows the *Aa* text size,
+  tapping a synced line jumps there, other lyrics can be searched for, and a
+  track without lyrics offers to download them.
+- **Energy Saver.** Turns Wi-Fi and Bluetooth off while nothing uses them; sound
+  is unchanged. *Settings > Power*, or a button you can add to the control centre.
+- **Game Boy emulator (Gearboy)** fills the AP80's 360-pixel screen, finds games
+  and boot ROMs anywhere on the card, and plays zipped ROMs.
+- **SonixOS start screen**, a new start screen style with the Sonix logo, and the
+  start screen no longer flickers.
+- **Shorter notes** under the settings in all 14 languages, and no settings that
+  appeared on two pages.
+- **Fixes**: *Boot straight into Sonix* no longer gets stuck greyed out, and it
+  waits while the computer has the card over USB; the text look's long names
+  scroll instead of being cut off.
 
 ## How it works
 
@@ -324,7 +363,7 @@ Everything here is provided **as is, with no warranty**, as the GPL says.
 | `ap80/make_upt.sh` | Puts the boot menu into a firmware file you supply |
 | `ap80/make_sdcard.sh` | Collects everything that goes on the SD card |
 | `ap80/sdcard/` | `sonix.sh` and the extra resources: fonts, icon packs, skins |
-| `ap80/tools/` | Scripts that generated the Nothing icon tiles and the Doto font variant |
+| `ap80/tools/` | Scripts that generated the Not a Thing icon tiles and the Doto font variant |
 | `docs/`, `tools/`, `screenshots/`, `scripts/` | Notes, host tests and pictures that came with the merged Sonix forks (Audiobookshelf, auto sleep timer) and upstream's language check |
 | `ap80/BUILD.md` | Build details |
 
@@ -359,14 +398,15 @@ This fork stands on other people's work. Thank you.
 | AutoEq targets the differences are taken from | [AutoEq](https://github.com/jaakkopasanen/AutoEq) `targets/` | Jaakko Pasanen | curve values only |
 | Headphone corrections | [AutoEq](https://github.com/jaakkopasanen/AutoEq) (already used by Sonix) | Jaakko Pasanen | MIT |
 | Skin file format and 21 skins | [Compas player](https://github.com/Starnished66/compas-player) | Starnished66 and the Compas contributors | GPL v3 (format and `.theme` files, no code taken; see `themes/CREDITS.txt`) |
-| Icons | [Lucide](https://lucide.dev), [Phosphor](https://phosphoricons.com) | their contributors | ISC, MIT |
-| Fonts | Inter, Lexend, Nunito, Noto Sans, Source Sans 3, Atkinson Hyperlegible, Comfortaa, JetBrains Mono, Merriweather, Oswald, Quicksand, Space Grotesk, Doto | their designers | SIL OFL 1.1 (licence file next to each font) |
+| Icons | [Lucide](https://lucide.dev), [Phosphor](https://phosphoricons.com), [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (Mosaic pack) | their contributors | ISC, MIT, MIT |
+| SonixOS start screen (logo mark and word) | [Sonix Player](https://github.com/Tartarus6/sonix-player) boot logo | the Sonix authors | GPL v3 |
+| Fonts | Inter, Lexend, Nunito, Noto Sans, Source Sans 3, Atkinson Hyperlegible, Comfortaa, JetBrains Mono, Merriweather, Oswald, Quicksand, Space Grotesk, Doto; Open Sans (Mosaic font) | their designers | SIL OFL 1.1; Open Sans: Apache 2.0 (licence file next to each font) |
 
 The Rockbox effects were rewritten from fixed point to floating point to fit Sonix's
 audio path; the original copyright notices are kept in
 [`sonix-player/src/system/audio/pbe.c`](sonix-player/src/system/audio/pbe.c).
 
-Not affiliated with Hidizs, HiBy, Rockbox, Google, Nothing or the Sonix authors.
+Not affiliated with Hidizs, HiBy, Rockbox, Google or the Sonix authors.
 All product names belong to their owners.
 
 ## Support

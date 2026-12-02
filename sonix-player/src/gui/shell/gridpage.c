@@ -9,10 +9,12 @@
 #include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/shell/scrolltext.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/monotile.h"
+#include "src/gui/shell/motion.h"
 #include "src/gui/shell/theme.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
@@ -41,7 +43,8 @@ static void apply_tile_icon_mode(lv_obj_t *icon) {
 	}
 	const void *show = own;
 	bool tint = false;
-	if (theme_get_mono_grid_icons()) {
+	// Flat tiles are their own plates: nothing to take off or tint.
+	if (theme_get_mono_grid_icons() && !theme_flat_tiles()) {
 		switch (monotile_kind(own)) {
 		case MONOTILE_GLYPH:
 			tint = true;
@@ -69,6 +72,17 @@ static void apply_tile_icon_mode(lv_obj_t *icon) {
 }
 
 static void refresh_grid_icons(void);
+static void refresh_grid_icons_now(void);
+static void shape_tile(lv_obj_t *tile);
+static void shape_grid(lv_obj_t *grid);
+// The two children add_tile() puts on every tile, in the order it makes them.
+#define TILE_ICON_CHILD 0
+#define TILE_LABEL_CHILD 1
+// The text menu's two lines, made by add_tile() and hidden outside it.
+#define TILE_WORD_CHILD 2
+#define TILE_SUB_CHILD 3
+
+static void text_tile_words(lv_obj_t *tile);
 
 // The tiles' pixels have changed under them (another icon pack): every tile
 // goes back to its own picture before the plate-less copies are thrown away,
@@ -90,25 +104,52 @@ void gridpage_icons_changed(void) {
 	refresh_grid_icons();
 }
 
+static void text_fonts_retire(void);
+
 static void refresh_grid_icons(void) {
+	// A skin that brings colours, a font and icons asks three times in a
+	// row: the tiles of every page are shaped once, when it has all arrived.
+	if (theme_batch_open()) {
+		theme_batch_touch();
+		return;
+	}
+	refresh_grid_icons_now();
+	text_fonts_retire(); // nothing is drawn with the faces of before any more
+}
+
+static void refresh_grid_icons_now(void) {
 	for (int g = 0; g < tracked_grid_count; g++) {
 		lv_obj_t *grid = tracked_grids[g];
 		if (!grid) {
 			continue;
 		}
 		uint32_t cnt = lv_obj_get_child_count(grid);
+		shape_grid(grid);
 		for (uint32_t i = 0; i < cnt; i++) {
 			lv_obj_t *tile = lv_obj_get_child(grid, (int32_t)i);
-			if (tile && lv_obj_get_child_count(tile) > 0) {
+			if (tile && lv_obj_get_child_count(tile) > 1) {
+				shape_tile(tile);
 				apply_tile_icon_mode(lv_obj_get_child(tile, 0));
+			}
+		}
+	}
+	if (!theme_text_menu()) {
+		return;
+	}
+	// A line's small print names the tiles of the page behind it, which may
+	// have been shaped after the line was: once more, now that all are.
+	for (int g = 0; g < tracked_grid_count; g++) {
+		lv_obj_t *grid = tracked_grids[g];
+		uint32_t cnt = grid ? lv_obj_get_child_count(grid) : 0;
+		for (uint32_t i = 0; i < cnt; i++) {
+			lv_obj_t *tile = lv_obj_get_child(grid, (int32_t)i);
+			if (tile && lv_obj_get_child_count(tile) > TILE_SUB_CHILD) {
+				text_tile_words(tile);
 			}
 		}
 	}
 }
 
-// The two children add_tile() puts on every tile, in the order it makes them.
-#define TILE_ICON_CHILD 0
-#define TILE_LABEL_CHILD 1
 
 // Set from the moment a tile is picked up until the release that puts it down
 // has unwound: that release is followed by a CLICKED like any other.
@@ -302,6 +343,19 @@ static lv_obj_t *make_ghost(lv_obj_t *tile) {
 	lv_label_set_long_mode(label, lv_label_get_long_mode(src_label));
 	lv_obj_set_height(label, lv_obj_get_height(src_label));
 	lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+
+	if (theme_flat_tiles()) {
+		// The flat square as it is, with the accent round it.
+		lv_obj_set_style_bg_color(ghost, lv_obj_get_style_bg_color(tile, 0), 0);
+		lv_obj_set_style_radius(ghost, 0, 0);
+		lv_obj_set_style_pad_all(ghost, 0, 0);
+		lv_obj_remove_style(label, &theme_style_text, 0);
+		lv_obj_set_style_text_color(label, lv_color_white(), 0);
+		lv_obj_add_flag(label, LV_OBJ_FLAG_FLOATING);
+		lv_obj_set_size(label, lv_obj_get_width(src_label), lv_obj_get_height(src_label));
+		lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
+		lv_obj_align(label, LV_ALIGN_BOTTOM_LEFT, 10, -6);
+	}
 
 	return ghost;
 }
@@ -509,32 +563,871 @@ void gridpage_set_tile(lv_obj_t *grid, int index, const lv_image_dsc_t *icon, co
 	}
 	if (label) {
 		lv_label_set_text(lv_obj_get_child(tile, TILE_LABEL_CHILD), tr(label));
+		if (theme_text_menu()) {
+			text_tile_words(tile);
+		}
 	}
 }
 
-static void add_tile(lv_obj_t *grid, const grid_entry_t *entry, int width, int height) {
-	lv_obj_t *tile = lv_btn_create(grid);
-	// The tile's name, for a grid whose order is kept (see order_save()).
-	lv_obj_set_user_data(tile, (void *)entry->label);
+// The colour of a flat tile: its picture's corner, which for a pack made for
+// flat tiles is the plate (see ap80/tools/mosaic_pack.py), so the picture and
+// the rest of the cell read as one square. Artwork with a see-through corner
+// sits on the accent.
+static lv_color_t plate_colour(const lv_image_dsc_t *img) {
+	if (img && img->data && img->header.cf == LV_COLOR_FORMAT_ARGB8888 && img->header.w > 4 && img->header.h > 4) {
+		const uint8_t *p = img->data + 2 * img->header.stride + 2 * 4; // B G R A
+		if (p[3] >= 200) {
+			return lv_color_make(p[2], p[1], p[0]);
+		}
+	}
+	return theme()->accent;
+}
+
+// Pressed flat tile: a touch smaller, eased, the way a tile gives under a
+// finger. Not darker: the picture would keep its colour and show its edge.
+
+// The props shape_tile() sets in flat mode, taken off again for a card.
+static const lv_style_prop_t flat_props[] = {
+	LV_STYLE_BG_COLOR,	 LV_STYLE_BG_OPA,		   LV_STYLE_RADIUS,			LV_STYLE_BORDER_WIDTH,
+	LV_STYLE_TRANSFORM_SCALE_X, LV_STYLE_TRANSFORM_SCALE_Y, LV_STYLE_TRANSFORM_PIVOT_X, LV_STYLE_TRANSFORM_PIVOT_Y,
+	LV_STYLE_TRANSITION,
+};
+
+// ---------------------------------------------------------------------------
+// The text menu
+//
+// A flat-tile skin can show its tiled pages as text instead (Appearance >
+// "Text menu"): every tile becomes a line of large thin lower-case type with,
+// in small capitals under it, what the page behind it holds; the page's name
+// stands behind the list as a giant faded heading. Pages arrive word by word
+// and leave by letting every word but the tapped one go.
+//
+// All of it is our own drawing with what LVGL moves cheaply: positions and
+// text opacity, no layers.
+// ---------------------------------------------------------------------------
+
+#define TEXT_WORD_PX 46
+#define TEXT_HEAD_PX 132
+#define TEXT_LEFT 22
+
+// One end of a word's flight between its line and a heading (see fly_start()).
+typedef struct {
+	int32_t x, y;	// top left of the line, on the screen
+	int32_t scale; // of the heading's face, 256 at full size
+	int32_t opa;
+} fly_end_t;
+
+typedef struct {
+	lv_obj_t *grid;
+	lv_obj_t *head;	 // the giant heading, on the grid's screen
+	int pad;		 // the grid's own padding, for the way back to tiles
+	int top;		 // where the grid starts on its page as tiles
+	bool scrolls;	 // whether it scrolled as tiles
+	bool is_text;
+	// The word of this page that grew into a heading, for the way back: where
+	// that heading stood, in which face, how faint (see fly_end_t).
+	lv_obj_t *back_tile;
+	fly_end_t back_from;
+	const lv_font_t *back_font;
+} text_grid_t;
+
+static text_grid_t text_grids[MAX_GRIDS];
+static int text_grid_count;
+static lv_font_t *text_word_font, *text_head_font;
+static char text_font_name[64];
+static bool text_font_hooked;
+
+static text_grid_t *text_info(lv_obj_t *grid) {
+	for (int i = 0; i < text_grid_count; i++) {
+		if (text_grids[i].grid == grid) {
+			return &text_grids[i];
+		}
+	}
+	return NULL;
+}
+
+// Lower or upper case of UTF-8 text, for the scripts the menus are written in
+// (Latin with its accents, Cyrillic, Greek left alone).
+static void text_case(char *dst, size_t cap, const char *src, bool upper) {
+	size_t o = 0;
+	const unsigned char *p = (const unsigned char *)src;
+	while (*p && o + 4 < cap) {
+		uint32_t c;
+		int n;
+		if (*p < 0x80) {
+			c = *p;
+			n = 1;
+		} else if ((*p & 0xE0) == 0xC0 && p[1]) {
+			c = ((uint32_t)(*p & 0x1F) << 6) | (p[1] & 0x3F);
+			n = 2;
+		} else {
+			// Three bytes and more: copied as they are.
+			n = (*p & 0xF0) == 0xE0 ? 3 : (*p & 0xF8) == 0xF0 ? 4 : 1;
+			for (int i = 0; i < n && p[i]; i++) {
+				dst[o++] = (char)p[i];
+			}
+			p += n;
+			continue;
+		}
+		p += n;
+		if (upper) {
+			if (c >= 'a' && c <= 'z') c -= 32;
+			else if (c >= 0xE0 && c <= 0xFE && c != 0xF7) c -= 32;
+			else if ((c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177)) c &= ~1u;
+			else if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) c = (c & 1) ? c : c - 1;
+			else if (c >= 0x430 && c <= 0x44F) c -= 32;
+			else if (c >= 0x450 && c <= 0x45F) c -= 80;
+		} else {
+			if (c >= 'A' && c <= 'Z') c += 32;
+			else if (c >= 0xC0 && c <= 0xDE && c != 0xD7) c += 32;
+			else if ((c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177)) c |= 1;
+			else if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) c = (c & 1) ? c + 1 : c;
+			else if (c >= 0x410 && c <= 0x42F) c += 32;
+			else if (c >= 0x400 && c <= 0x40F) c += 80;
+		}
+		if (c < 0x80) {
+			dst[o++] = (char)c;
+		} else {
+			dst[o++] = (char)(0xC0 | (c >> 6));
+			dst[o++] = (char)(0x80 | (c & 0x3F));
+		}
+	}
+	dst[o] = 0;
+}
+
+void gridpage_text_case(char *dst, size_t cap, const char *src, bool upper) { text_case(dst, cap, src, upper); }
+
+static void text_fonts_drop(void) {
+	// Whoever still draws with them is restyled first (text_fonts_changed).
+	fonts_preview_close(text_word_font);
+	fonts_preview_close(text_head_font);
+	text_word_font = text_head_font = NULL;
+}
+
+static void refresh_grid_icons(void);
+static void fly_land(void);
+
+static lv_font_t *text_retired[8];
+static int text_retired_count;
+
+static void text_fonts_changed(void) {
+	if (!text_word_font && !text_head_font) {
+		return;
+	}
+	// The faces of before are closed once every text grid has taken the new
+	// ones, which may be later than here (refresh_grid_icons()).
+	if (text_retired_count + 2 <= (int)(sizeof(text_retired) / sizeof(text_retired[0]))) {
+		text_retired[text_retired_count++] = text_word_font;
+		text_retired[text_retired_count++] = text_head_font;
+	} // else left open: a few kilobytes, never a face closed under a label
+	text_word_font = text_head_font = NULL;
+	fly_land();	      // a word in flight is drawn with the old face
+	refresh_grid_icons(); // every text grid takes the new faces
+}
+
+static void text_fonts_retire(void) {
+	for (int i = 0; i < text_retired_count; i++) {
+		fonts_preview_close(text_retired[i]);
+	}
+	text_retired_count = 0;
+}
+
+// The two faces of the text menu, in the interface's own font at sizes it does
+// not otherwise keep. Opened on first use.
+static void text_fonts(void) {
+	const char *name = fonts_get_custom();
+	if (text_word_font && strcmp(name, text_font_name) != 0) {
+		text_fonts_drop();
+	}
+	if (!text_word_font) {
+		snprintf(text_font_name, sizeof(text_font_name), "%s", name);
+		text_word_font = fonts_preview_open(name, TEXT_WORD_PX);
+	}
+	if (!text_font_hooked) {
+		text_font_hooked = true;
+		fonts_register_change(text_fonts_changed);
+	}
+}
+
+// What the page behind a tile holds, as a line of capitals: the names of its
+// own tiles, when it is a tiled page.
+static void text_subtitle(lv_obj_t *tile, char *out, size_t cap) {
+	out[0] = 0;
+	lv_obj_t *word = lv_obj_get_child(tile, TILE_WORD_CHILD);
+	lv_obj_t **target = word ? lv_obj_get_user_data(word) : NULL;
+	if (!target || !*target) {
+		return;
+	}
+	for (int g = 0; g < tracked_grid_count; g++) {
+		lv_obj_t *grid = tracked_grids[g];
+		if (!grid || lv_obj_get_parent(grid) != *target) {
+			continue;
+		}
+		uint32_t n = lv_obj_get_child_count(grid);
+		size_t o = 0;
+		for (uint32_t i = 0; i < n && i < 6; i++) {
+			lv_obj_t *t = lv_obj_get_child(grid, (int32_t)i);
+			lv_obj_t *l = t ? lv_obj_get_child(t, TILE_LABEL_CHILD) : NULL;
+			if (!l) {
+				continue;
+			}
+			char up[96];
+			text_case(up, sizeof(up), lv_label_get_text(l), true);
+			int w = snprintf(out + o, cap - o, "%s%s", o ? "  " : "", up);
+			if (w < 0 || (size_t)w >= cap - o) {
+				break;
+			}
+			o += (size_t)w;
+		}
+		return;
+	}
+}
+
+static void text_tile_words(lv_obj_t *tile) {
+	lv_obj_t *label = lv_obj_get_child(tile, TILE_LABEL_CHILD);
+	lv_obj_t *word = lv_obj_get_child(tile, TILE_WORD_CHILD);
+	lv_obj_t *sub = lv_obj_get_child(tile, TILE_SUB_CHILD);
+	if (!label || !word || !sub) {
+		return;
+	}
+	char buf[160];
+	text_case(buf, sizeof(buf), lv_label_get_text(label), false);
+	if (strcmp(lv_label_get_text(word), buf) != 0) {
+		lv_label_set_text(word, buf);
+	}
+	text_subtitle(tile, buf, sizeof(buf));
+	if (strcmp(lv_label_get_text(sub), buf) != 0) {
+		lv_label_set_text(sub, buf);
+	}
+	if (buf[0]) {
+		lv_obj_remove_flag(sub, LV_OBJ_FLAG_HIDDEN);
+	} else {
+		lv_obj_add_flag(sub, LV_OBJ_FLAG_HIDDEN);
+	}
+}
+
+static void text_x_cb(void *obj, int32_t v) { lv_obj_set_style_translate_x(obj, v, 0); }
+static void text_y_cb(void *obj, int32_t v) { lv_obj_set_style_translate_y(obj, v, 0); }
+static void text_opa_cb(void *obj, int32_t v) { lv_obj_set_style_text_opa(obj, (lv_opa_t)v, 0); }
+
+// A subtitle that is fading in on its own takes the tile's opacity back when
+// it is done.
+static void text_sub_done_cb(lv_anim_t *a) { lv_obj_remove_local_style_prop(a->var, LV_STYLE_TEXT_OPA, 0); }
+
+static void text_rest(lv_obj_t *obj) {
+	lv_anim_delete(obj, text_x_cb);
+	lv_anim_delete(obj, text_y_cb);
+	lv_anim_delete(obj, text_opa_cb);
+	lv_obj_set_style_translate_x(obj, 0, 0);
+	lv_obj_set_style_translate_y(obj, 0, 0);
+	lv_obj_set_style_text_opa(obj, LV_OPA_COVER, 0);
+}
+
+static void text_anim(lv_obj_t *obj, lv_anim_exec_xcb_t cb, int32_t from, int32_t to, uint32_t delay, uint32_t ms,
+					  lv_anim_path_cb_t path) {
+	lv_anim_delete(obj, cb);
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, obj);
+	lv_anim_set_exec_cb(&a, cb);
+	lv_anim_set_values(&a, from, to);
+	lv_anim_set_delay(&a, delay);
+	lv_anim_set_duration(&a, ms ? ms : 1);
+	lv_anim_set_path_cb(&a, path);
+	lv_anim_set_early_apply(&a, false);
+	lv_anim_start(&a);
+}
+
+// --- A word on its way to being a heading, and back ---------------------------
+//
+// The word that was touched grows into the heading of the page it opens, and
+// shrinks back into its line on the way back. One label on the top layer, in
+// the heading's own face, drawn smaller until it lands; what it stands for (the
+// heading, or the word) is put away until then.
+//
+// The one place the text look scales anything: a single label for a third of a
+// second, which is as much of a layer as this processor is asked for.
+static lv_obj_t *fly;
+static lv_obj_t *fly_stands_for;
+static bool fly_for_hidden; // put away with the hidden flag (a heading) or by its opacity (a word)
+static fly_end_t fly_a, fly_b;
+
+static void fly_cb(void *var, int32_t v) {
+	lv_obj_t *obj = var;
+	int32_t s = fly_a.scale + (fly_b.scale - fly_a.scale) * v / 1024;
+	lv_obj_set_style_translate_x(obj, fly_a.x + (fly_b.x - fly_a.x) * v / 1024, 0);
+	lv_obj_set_style_translate_y(obj, fly_a.y + (fly_b.y - fly_a.y) * v / 1024, 0);
+	lv_obj_set_style_transform_scale(obj, s, 0);
+	lv_obj_set_style_text_opa(obj, (lv_opa_t)(fly_a.opa + (fly_b.opa - fly_a.opa) * v / 1024), 0);
+}
+
+static void fly_land(void) {
+	if (fly_stands_for && lv_obj_is_valid(fly_stands_for)) {
+		if (fly_for_hidden) {
+			lv_obj_remove_flag(fly_stands_for, LV_OBJ_FLAG_HIDDEN);
+		} else {
+			lv_obj_remove_local_style_prop(fly_stands_for, LV_STYLE_TEXT_OPA, 0);
+		}
+	}
+	fly_stands_for = NULL;
+	if (fly) {
+		lv_anim_delete(fly, fly_cb);
+		lv_obj_delete(fly);
+		fly = NULL;
+	}
+}
+
+static void fly_done_cb(lv_anim_t *a) {
+	(void)a;
+	fly_land();
+}
+
+static void fly_start(const char *text, const lv_font_t *font, lv_color_t color, fly_end_t from, fly_end_t to,
+					  uint32_t ms, lv_obj_t *stands_for, bool by_hiding) {
+	fly_land();
+	fly = lv_label_create(lv_layer_top());
+	lv_obj_remove_flag(fly, LV_OBJ_FLAG_CLICKABLE);
+	lv_obj_set_pos(fly, 0, 0);
+	lv_obj_set_style_text_font(fly, font, 0);
+	lv_obj_set_style_text_color(fly, color, 0);
+	lv_obj_set_style_transform_pivot_x(fly, 0, 0);
+	lv_obj_set_style_transform_pivot_y(fly, 0, 0);
+	lv_label_set_text(fly, text);
+	lv_obj_move_to_index(fly, 0); // under the status bar and the chevron
+	fly_a = from;
+	fly_b = to;
+	fly_stands_for = stands_for;
+	fly_for_hidden = by_hiding;
+	if (stands_for) {
+		if (by_hiding) {
+			lv_obj_add_flag(stands_for, LV_OBJ_FLAG_HIDDEN);
+		} else {
+			lv_obj_set_style_text_opa(stands_for, LV_OPA_TRANSP, 0);
+		}
+	}
+	fly_cb(fly, 0);
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, fly);
+	lv_anim_set_exec_cb(&a, fly_cb);
+	lv_anim_set_values(&a, 0, 1024);
+	lv_anim_set_duration(&a, ms);
+	lv_anim_set_path_cb(&a, motion_path_quad_out);
+	lv_anim_set_completed_cb(&a, fly_done_cb);
+	lv_anim_start(&a);
+}
+
+// The word that has just been touched, until the page it opens has asked for
+// it (or has turned out not to be a page at all).
+static struct {
+	bool waiting;
+	char text[160];
+	int32_t x, y;
+	text_grid_t *from;
+	lv_obj_t *tile;
+} text_touched;
+
+// The heading a word of this page grew into, for the way back: where it stood,
+// in which face and how faint.
+#define TEXT_GROW_MS 435
+#define TEXT_SHRINK_MS 300
+
+static void text_fly_to(lv_obj_t *head, int opa) {
+	if (!text_touched.waiting) {
+		return;
+	}
+	text_touched.waiting = false;
+	if (!head || lv_obj_has_flag(head, LV_OBJ_FLAG_HIDDEN) || !text_word_font) {
+		return;
+	}
+	const lv_font_t *font = lv_obj_get_style_text_font(head, 0);
+	lv_obj_update_layout(lv_obj_get_screen(head));
+	lv_area_t at;
+	lv_obj_get_coords(head, &at);
+	int32_t small = 256 * lv_font_get_line_height(text_word_font) / LV_MAX(lv_font_get_line_height(font), 1);
+	fly_end_t from = {text_touched.x, text_touched.y, LV_MIN(small, 256), 255};
+	fly_end_t to = {at.x1, at.y1, 256, opa};
+	text_grid_t *t = text_touched.from;
+	if (t) {
+		t->back_tile = text_touched.tile;
+		t->back_from = to;
+		t->back_font = font;
+	}
+	fly_start(lv_label_get_text(head), font, theme()->text_primary, from, to, TEXT_GROW_MS, head, true);
+}
+
+void gridpage_text_fly_to(lv_obj_t *head, int opa) { text_fly_to(head, opa); }
+
+// Everything of a text page back where it rests, whatever was moving.
+static void text_settle(text_grid_t *t) {
+	if (t->head) {
+		text_rest(t->head);
+	}
+	uint32_t n = lv_obj_get_child_count(t->grid);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *tile = lv_obj_get_child(t->grid, (int32_t)i);
+		text_rest(tile);
+		lv_obj_t *sub = lv_obj_get_child(tile, TILE_SUB_CHILD);
+		if (sub) {
+			lv_anim_delete(sub, text_opa_cb);
+			lv_obj_remove_local_style_prop(sub, LV_STYLE_TEXT_OPA, 0);
+		}
+	}
+}
+
+static void text_unloaded_cb(lv_event_t *e) {
+	text_grid_t *t = text_info(lv_event_get_user_data(e));
+	if (t && t->is_text) {
+		text_settle(t);
+	}
+}
+
+static text_grid_t *text_grid_on(lv_obj_t *screen) {
+	for (int i = 0; i < text_grid_count; i++) {
+		if (text_grids[i].is_text && lv_obj_get_parent(text_grids[i].grid) == screen &&
+			!lv_obj_has_flag(text_grids[i].grid, LV_OBJ_FLAG_HIDDEN)) {
+			return &text_grids[i];
+		}
+	}
+	return NULL;
+}
+
+// The words of a page arriving one after another from the right, the way the
+// first page does: a fifth of a second each, a frame apart.
+static void text_arrive_in_turn(text_grid_t *t) {
+	uint32_t n = lv_obj_get_child_count(t->grid);
+	if (t->head) {
+		lv_obj_set_style_text_opa(t->head, LV_OPA_TRANSP, 0);
+		text_anim(t->head, text_opa_cb, 0, 255, 0, 220, motion_path_decel);
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *tile = lv_obj_get_child(t->grid, (int32_t)i);
+		lv_obj_set_style_translate_x(tile, 36, 0);
+		lv_obj_set_style_text_opa(tile, LV_OPA_TRANSP, 0);
+		text_anim(tile, text_x_cb, 36, 0, i * 20, 220, motion_path_decel);
+		text_anim(tile, text_opa_cb, 0, 255, i * 20, 220, motion_path_decel);
+	}
+}
+
+bool gridpage_text_reveal(lv_obj_t *screen) {
+	text_grid_t *t = theme_text_menu() ? text_grid_on(screen) : NULL;
+	if (!t) {
+		return false;
+	}
+	text_settle(t);
+	if (motion_enabled()) {
+		text_arrive_in_turn(t);
+	}
+	return true;
+}
+
+bool gridpage_text_enter(lv_obj_t *screen, int dir) {
+	if (!theme_text_menu()) {
+		text_touched.waiting = false;
+		return false;
+	}
+	text_grid_t *t = text_grid_on(screen);
+	if (!t) {
+		return false;
+	}
+	shape_grid(t->grid); // the page's heading exists by now
+	uint32_t n = lv_obj_get_child_count(t->grid);
+	for (uint32_t i = 0; i < n; i++) {
+		text_tile_words(lv_obj_get_child(t->grid, (int32_t)i)); // and so do the pages behind
+	}
+	text_settle(t);
+	if (dir == 0 || !motion_enabled()) {
+		text_touched.waiting = false;
+		return true;
+	}
+	if (dir > 0) {
+		// A step in. The heading is the word that was touched, grown; without
+		// one it simply shows a moment after the page. The lines come in as
+		// one, a little from the right and a little closed up, already nearly
+		// there when they first show.
+		lv_obj_scroll_to_y(t->grid, 0, LV_ANIM_OFF);
+		bool grown = text_touched.waiting && t->head;
+		if (grown) {
+			text_fly_to(t->head, 56);
+		} else if (t->head) {
+			lv_obj_set_style_text_opa(t->head, LV_OPA_TRANSP, 0);
+			text_anim(t->head, text_opa_cb, 0, 255, 138, 135, motion_path_quad_out);
+		}
+		text_touched.waiting = false;
+		uint32_t ms = grown ? 385 : 418;
+		for (uint32_t i = 0; i < n; i++) {
+			lv_obj_t *tile = lv_obj_get_child(t->grid, (int32_t)i);
+			int32_t closed = -(lv_obj_get_y(tile) * 21 / 100);
+			lv_obj_set_style_translate_x(tile, 31, 0);
+			lv_obj_set_style_translate_y(tile, closed, 0);
+			lv_obj_set_style_text_opa(tile, LV_OPA_TRANSP, 0);
+			text_anim(tile, text_x_cb, 31, 0, 0, ms, motion_path_pow_out);
+			text_anim(tile, text_y_cb, closed, 0, 0, ms, motion_path_pow_out);
+			if (grown) {
+				text_anim(tile, text_opa_cb, 153, 255, 17, 132, lv_anim_path_linear);
+			} else {
+				text_anim(tile, text_opa_cb, 0, 255, 24, 284, motion_path_smooth);
+			}
+		}
+		return true;
+	}
+	// A step back. The heading that was this page's word shrinks into its line
+	// again; the other words are there the moment it lands, and what stands
+	// under each of them follows.
+	text_touched.waiting = false;
+	lv_obj_t *tile = t->back_tile;
+	bool known = false;
+	for (uint32_t i = 0; i < n && tile; i++) {
+		known = known || lv_obj_get_child(t->grid, (int32_t)i) == tile;
+	}
+	lv_obj_t *word = known ? lv_obj_get_child(tile, TILE_WORD_CHILD) : NULL;
+	bool face_ok = t->back_font == &font_ui_72 || (text_head_font && t->back_font == text_head_font);
+	t->back_tile = NULL;
+	if (!word || !face_ok || !text_word_font) {
+		text_arrive_in_turn(t);
+		return true;
+	}
+	lv_obj_update_layout(screen);
+	lv_area_t at;
+	lv_obj_get_coords(word, &at);
+	int32_t small = 256 * lv_font_get_line_height(text_word_font) / LV_MAX(lv_font_get_line_height(t->back_font), 1);
+	fly_end_t to = {at.x1, at.y1, LV_MIN(small, 256), 255};
+	fly_start(lv_label_get_text(word), t->back_font, theme()->text_primary, t->back_from, to, TEXT_SHRINK_MS, word,
+			  false);
+	if (t->head) {
+		lv_obj_set_style_text_opa(t->head, LV_OPA_TRANSP, 0);
+		text_anim(t->head, text_opa_cb, 0, 255, 138, 135, motion_path_quad_out);
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *other = lv_obj_get_child(t->grid, (int32_t)i);
+		lv_obj_set_style_text_opa(other, LV_OPA_TRANSP, 0);
+		text_anim(other, text_opa_cb, 0, 255, TEXT_SHRINK_MS - 17, 50, lv_anim_path_linear);
+		lv_obj_t *sub = lv_obj_get_child(other, TILE_SUB_CHILD);
+		if (sub && !lv_obj_has_flag(sub, LV_OBJ_FLAG_HIDDEN)) {
+			lv_obj_set_style_text_opa(sub, LV_OPA_TRANSP, 0);
+			lv_anim_t a;
+			lv_anim_init(&a);
+			lv_anim_set_var(&a, sub);
+			lv_anim_set_exec_cb(&a, text_opa_cb);
+			lv_anim_set_values(&a, 0, 255);
+			lv_anim_set_delay(&a, 326);
+			lv_anim_set_duration(&a, 220);
+			lv_anim_set_path_cb(&a, motion_path_quad_out);
+			lv_anim_set_completed_cb(&a, text_sub_done_cb);
+			lv_anim_start(&a);
+		}
+	}
+	return true;
+}
+
+// A tap in the text menu: the other words go first, then the tap is passed on
+// to what the tile does. `text_replay` marks that second, real click.
+static lv_timer_t *text_leave_timer;
+static lv_obj_t *text_leave_tile;
+static bool text_replay;
+
+static void text_leave_cb(lv_timer_t *timer) {
+	(void)timer;
+	text_leave_timer = NULL; // one shot
+	lv_obj_t *tile = text_leave_tile;
+	text_leave_tile = NULL;
+	if (!tile || !lv_obj_is_valid(tile)) {
+		text_touched.waiting = false;
+		return;
+	}
+	lv_obj_t *grid = lv_obj_get_parent(tile);
+	lv_obj_t *screen = lv_obj_get_parent(grid);
+	text_replay = true;
+	lv_obj_send_event(tile, LV_EVENT_CLICKED, NULL);
+	text_replay = false;
+	text_touched.waiting = false; // a page that wanted the word has taken it
+	// A tile that did not leave the page (a toast, a dialog): the words return.
+	text_grid_t *t = text_info(grid);
+	if (t && lv_obj_is_valid(grid) && lv_screen_active() == screen) {
+		text_settle(t);
+	}
+}
+
+static bool not_a_tap(void);
+
+static void text_click_cb(lv_event_t *e) {
+	if (text_replay || !theme_text_menu() || !motion_enabled()) {
+		return; // straight on to the tile's own callback
+	}
+	lv_obj_t *tile = lv_event_get_current_target(e);
+	lv_event_stop_processing(e);
+	if (not_a_tap() || text_leave_timer) {
+		return;
+	}
+	lv_obj_t *grid = lv_obj_get_parent(tile);
+	text_grid_t *t = text_info(grid);
+	// On the first page the other words are simply gone; on a page with a
+	// heading they and the heading thin out first.
+	uint32_t leave = t && t->head ? 133 : 0;
+	uint32_t n = lv_obj_get_child_count(grid);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *other = lv_obj_get_child(grid, (int32_t)i);
+		if (other == tile) {
+			continue;
+		}
+		if (leave) {
+			text_anim(other, text_opa_cb, 255, 0, 0, leave, lv_anim_path_linear);
+		} else {
+			lv_obj_set_style_text_opa(other, LV_OPA_TRANSP, 0);
+		}
+	}
+	if (t && t->head) {
+		text_anim(t->head, text_opa_cb, 255, 0, 0, 83, lv_anim_path_linear);
+	}
+	lv_obj_t *sub = lv_obj_get_child(tile, TILE_SUB_CHILD);
+	if (sub) {
+		lv_obj_set_style_text_opa(sub, LV_OPA_TRANSP, 0);
+	}
+	lv_obj_t *word = lv_obj_get_child(tile, TILE_WORD_CHILD);
+	text_touched.waiting = false;
+	if (word) {
+		lv_area_t at;
+		lv_obj_get_coords(word, &at);
+		snprintf(text_touched.text, sizeof(text_touched.text), "%s", lv_label_get_text(word));
+		text_touched.x = at.x1;
+		text_touched.y = at.y1;
+		text_touched.from = t;
+		text_touched.tile = tile;
+		text_touched.waiting = true;
+	}
+	text_leave_tile = tile;
+	text_leave_timer = lv_timer_create(text_leave_cb, leave ? leave : 34, NULL);
+	lv_timer_set_repeat_count(text_leave_timer, 1);
+}
+
+// The corner buttons of a tiled page -- whatever its page stood at the right of
+// the heading's line -- a line lower in the text look, where the heading has
+// that line to itself and is whole; `low` false puts them back. Returns how
+// many the page has.
+#define TEXT_TOOLS_LINE 44
+static int text_tools(lv_obj_t *screen, lv_obj_t *grid, int top, bool low) {
+	int n = 0;
+	uint32_t count = lv_obj_get_child_count(screen);
+	for (uint32_t i = 0; i < count; i++) {
+		lv_obj_t *child = lv_obj_get_child(screen, (int32_t)i);
+		if (child == grid || !lv_obj_check_type(child, &lv_button_class) ||
+			lv_obj_get_style_align(child, 0) != LV_ALIGN_TOP_RIGHT || lv_obj_is_hidden(child)) {
+			continue;
+		}
+		lv_obj_set_style_translate_y(child, low ? top - 11 - lv_obj_get_style_y(child, 0) : 0, 0);
+		lv_obj_set_style_translate_x(child, low ? 8 : 0, 0);
+		n++;
+	}
+	return n;
+}
+
+static void text_grid_place(lv_obj_t *grid, int top) {
+	lv_obj_set_y(grid, top);
+	lv_obj_set_height(grid, lv_display_get_vertical_resolution(lv_obj_get_display(grid)) - top);
+}
+
+// The grid as a whole, as text or as tiles: its padding, its scrolling, and
+// the giant heading on its page with the page's usual heading put away.
+static void shape_grid(lv_obj_t *grid) {
+	text_grid_t *t = text_info(grid);
+	if (!t) {
+		return;
+	}
+	bool text = theme_text_menu();
+	lv_obj_t *screen = lv_obj_get_parent(grid);
+	lv_obj_t *title = settingsrow_title_of(screen);
+	if (!text) {
+		if (!t->is_text) {
+			return;
+		}
+		t->is_text = false;
+		text_settle(t);
+		lv_obj_set_style_pad_all(grid, t->pad, 0);
+		lv_obj_set_style_pad_gap(grid, GRID_GAP, 0);
+		lv_obj_set_scrollable(grid, t->scrolls);
+		if (t->head) {
+			lv_obj_delete(t->head);
+			t->head = NULL;
+		}
+		if (title) {
+			lv_obj_remove_flag(title, LV_OBJ_FLAG_HIDDEN);
+			text_tools(screen, grid, t->top, false);
+			text_grid_place(grid, t->top);
+			settingsrow_title_corner_below(title, false);
+		}
+		return;
+	}
+	text_fonts();
+	if (!t->is_text) {
+		t->is_text = true;
+		t->scrolls = lv_obj_is_scrollable(grid);
+	}
+	lv_obj_set_style_pad_all(grid, t->pad, 0);
+	lv_obj_set_style_pad_left(grid, TEXT_LEFT, 0);
+	lv_obj_set_style_pad_top(grid, title ? 6 : 14, 0);
+	lv_obj_set_style_pad_gap(grid, 0, 0);
+	lv_obj_set_scrollable(grid, true);
+	lv_obj_set_scroll_dir(grid, LV_DIR_VER);
+	lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_OFF);
+	// Words on their way in stand off the page for a moment: no scrollbar
+	// of the page itself for that.
+	lv_obj_set_scrollbar_mode(screen, LV_SCROLLBAR_MODE_OFF);
+	if (title) {
+		lv_obj_add_flag(title, LV_OBJ_FLAG_HIDDEN);
+		if (!t->head) {
+			t->head = lv_label_create(screen);
+			lv_obj_add_flag(t->head, LV_OBJ_FLAG_IGNORE_LAYOUT);
+			lv_obj_remove_flag(t->head, LV_OBJ_FLAG_CLICKABLE);
+			scrolltext_auto(t->head); // longer than the screen is wide: it travels
+			lv_obj_move_to_index(t->head, 0); // behind the list
+		}
+		char buf[160];
+		text_case(buf, sizeof(buf), lv_label_get_text(title), false);
+		if (strcmp(lv_label_get_text(t->head), buf) != 0) {
+			lv_label_set_text(t->head, buf); // only when new: a text set starts its travel over
+		}
+		// The heading every other page of the look has: the same face, in the
+		// same place and whole, over the words' window so that none of them
+		// scrolls across it. The page's corner buttons give it the line and
+		// take one of their own under it, which the words then start below.
+		bool tools = text_tools(screen, grid, t->top, true) > 0;
+		text_grid_place(grid, t->top + (tools ? TEXT_TOOLS_LINE : 0));
+		settingsrow_title_corner_below(title, true);
+		settingsrow_big_heading_for(t->head, title, screen);
+	}
+}
+
+// Lays a tile out as a card (picture over a centred caption, in the theme's
+// card style) or, while a skin with "tiles = flat" is worn whole, as a flat
+// square in the picture's own colour with the caption in its lower left
+// corner. Called on every theme or pack change, so it undoes either way.
+static void shape_tile(lv_obj_t *tile) {
+	lv_obj_t *icon = lv_obj_get_child(tile, TILE_ICON_CHILD);
+	lv_obj_t *label = lv_obj_get_child(tile, TILE_LABEL_CHILD);
+	if (!icon || !label) {
+		return;
+	}
+	// The cell the tile has as a tile, kept on its caption (see add_tile()):
+	// as a line of the text menu it is as wide as the page.
+	intptr_t cell = (intptr_t)lv_obj_get_user_data(label);
+	int width = (int)(cell >> 16), height = (int)(cell & 0xFFFF);
+	bool flat = theme_flat_tiles();
+	bool text = theme_text_menu();
+	lv_obj_t *word = lv_obj_get_child(tile, TILE_WORD_CHILD);
+	lv_obj_t *sub = lv_obj_get_child(tile, TILE_SUB_CHILD);
+	lv_style_selector_t pressed = LV_STATE_PRESSED;
+	if (word && sub) {
+		if (!text) {
+			// Hidden, the word is still measured at every restyle: it must
+			// not keep a face of the text menu, which is closed when the
+			// interface's font changes.
+			lv_obj_remove_local_style_prop(word, LV_STYLE_TEXT_FONT, 0);
+		}
+		lv_obj_set_flag(word, LV_OBJ_FLAG_HIDDEN, !text);
+		lv_obj_set_flag(sub, LV_OBJ_FLAG_HIDDEN, !text);
+		lv_obj_set_flag(icon, LV_OBJ_FLAG_HIDDEN, text);
+		lv_obj_set_flag(label, LV_OBJ_FLAG_HIDDEN, text);
+	}
+	lv_obj_remove_local_style_prop(tile, LV_STYLE_TEXT_COLOR, pressed);
+	lv_obj_remove_local_style_prop(tile, LV_STYLE_TRANSLATE_X, pressed);
+	if (text && word && sub) {
+		for (size_t i = 0; i < sizeof(flat_props) / sizeof(flat_props[0]); i++) {
+			lv_obj_remove_local_style_prop(tile, flat_props[i], 0);
+			lv_obj_remove_local_style_prop(tile, flat_props[i], pressed);
+		}
+		lv_obj_remove_style(tile, &theme_style_card, 0);
+		lv_obj_remove_style(tile, &theme_style_card_pressed, LV_STATE_PRESSED);
+		const theme_palette_t *p = theme();
+		lv_obj_set_size(tile, lv_pct(100), LV_SIZE_CONTENT);
+		lv_obj_set_style_bg_opa(tile, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_bg_opa(tile, LV_OPA_TRANSP, pressed);
+		lv_obj_set_style_border_width(tile, 0, 0);
+		lv_obj_set_style_border_width(tile, 0, pressed);
+		lv_obj_set_style_radius(tile, 0, 0);
+		lv_obj_set_style_pad_all(tile, 0, 0);
+		lv_obj_set_style_pad_bottom(tile, 0, 0);
+		lv_obj_set_style_pad_gap(tile, 0, 0);
+		lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+		// The word under the finger takes the accent.
+		lv_obj_set_style_text_color(tile, p->text_primary, 0);
+		lv_obj_set_style_text_color(tile, p->accent, pressed);
+
+		text_fonts();
+		const lv_font_t *font = text_word_font ? text_word_font : &font_ui_32;
+		lv_obj_set_style_text_font(word, font, 0);
+		// A word or a line under it that is longer than the page is wide
+		// travels, as every other long text of the look does.
+		scrolltext_auto(word);
+		lv_obj_set_size(word, lv_pct(100), lv_font_get_line_height(font));
+		// The small line sits close under the word, in the room the face
+		// leaves under its baseline.
+		lv_obj_set_style_translate_y(sub, -lv_font_get_line_height(font) / 7, 0);
+		lv_obj_set_style_text_font(sub, &font_ui_14, 0);
+		lv_obj_set_style_text_color(sub, p->text_secondary, 0);
+		lv_obj_set_style_text_letter_space(sub, 1, 0);
+		scrolltext_auto(sub);
+		lv_obj_set_size(sub, lv_pct(100), lv_font_get_line_height(&font_ui_14));
+		lv_obj_set_style_pad_left(sub, 4, 0);
+		// The caption is where the word comes from: hidden, it must not go
+		// on being cut to a tile's width, dots and all.
+		lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+		text_tile_words(tile);
+		return;
+	}
 	lv_obj_set_size(tile, width, height);
+	lv_obj_set_style_pad_gap(tile, 8, 0);
+	lv_obj_remove_local_style_prop(tile, LV_STYLE_PAD_BOTTOM, 0);
+	lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	text_rest(tile);
+	for (size_t i = 0; i < sizeof(flat_props) / sizeof(flat_props[0]); i++) {
+		lv_obj_remove_local_style_prop(tile, flat_props[i], 0);
+		lv_obj_remove_local_style_prop(tile, flat_props[i], pressed);
+	}
+	lv_obj_remove_style(tile, &theme_style_card, 0);
+	lv_obj_remove_style(tile, &theme_style_card_pressed, LV_STATE_PRESSED);
+
+	if (flat) {
+		const lv_image_dsc_t *own = lv_obj_get_user_data(icon);
+		lv_color_t plate = plate_colour(own ? own : lv_image_get_src(icon));
+		lv_obj_set_style_bg_color(tile, plate, 0);
+		lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+		lv_obj_set_style_radius(tile, 0, 0);
+		lv_obj_set_style_border_width(tile, 0, 0);
+		lv_obj_set_style_pad_all(tile, 0, 0);
+		lv_obj_set_style_text_color(tile, lv_color_white(), 0);
+		lv_obj_set_style_transform_pivot_x(tile, width / 2, 0);
+		lv_obj_set_style_transform_pivot_y(tile, height / 2, 0);
+		// No eased transition on the press: every frame of an eased scale
+		// draws the whole tile into a layer of its own and scales it, which
+		// on the AP80 is a run of slow frames at the very moment the finger
+		// lands. Instant, the tile is drawn scaled twice: down and up.
+		lv_obj_set_style_bg_color(tile, plate, pressed);
+		lv_obj_set_style_transform_scale_x(tile, 236, pressed);
+		lv_obj_set_style_transform_scale_y(tile, 236, pressed);
+
+		// The picture as large as the cell lets it be: its plate meets the
+		// tile's own colour, so the square has no visible edge.
+		int side = width < height ? width : height;
+		lv_obj_set_size(icon, side, side);
+		lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CONTAIN);
+
+		const lv_font_t *font = &font_ui_20;
+		lv_obj_add_flag(label, LV_OBJ_FLAG_FLOATING);
+		lv_obj_remove_style(label, &theme_style_text, 0);
+		lv_obj_set_style_text_color(label, lv_color_white(), 0);
+		lv_obj_set_style_text_font(label, font, 0);
+		lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
+		lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+		lv_obj_set_size(label, width - 2 * 10, lv_font_get_line_height(font));
+		lv_obj_align(label, LV_ALIGN_BOTTOM_LEFT, 10, -6);
+		return;
+	}
+
 	lv_obj_add_style(tile, &theme_style_card, 0);
 	lv_obj_add_style(tile, &theme_style_card_pressed, LV_STATE_PRESSED);
-	lv_obj_set_style_shadow_width(tile, 0, 0);
 	lv_obj_set_style_pad_all(tile, 8, 0);
+	lv_obj_remove_local_style_prop(tile, LV_STYLE_TEXT_COLOR, 0);
 
-	// Presses bubble up to the grid so a swipe can start on a tile: the whole
-	// page has to be draggable, not just the gaps between the tiles.
-	lv_obj_set_event_bubble(tile, true);
-
-	lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
-	lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-	lv_obj_set_style_pad_gap(tile, 8, 0);
-	lv_obj_set_scrollable(tile, false);
-
-	// The tile artwork keeps its own colours unless Monochrome Grid Icons is on.
-	lv_obj_t *icon = lv_image_create(tile);
-	lv_obj_set_user_data(icon, (void *)entry->icon);
-	lv_image_set_src(icon, entry->icon);
 	// A narrow panel (AP80 Pro Max, 360 px) leaves tiles too small for the
 	// artwork plus a wrapped caption: shrink the artwork into what is left
 	// under a one-line caption.
@@ -551,22 +1444,68 @@ static void add_tile(lv_obj_t *grid, const grid_entry_t *entry, int width, int h
 		}
 		lv_obj_set_size(icon, avail, avail);
 		lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CONTAIN);
+	} else {
+		lv_obj_set_size(icon, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
 	}
-	apply_tile_icon_mode(icon);
 
 	// The caption wraps rather than running out of the tile: a translated label
 	// such as "Album-Interpreten" does not fit on one line. Centred, because a
 	// tile is read as a block under its picture.
-	lv_obj_t *label = lv_label_create(tile);
-	lv_label_set_text(label, tr(entry->label));
+	lv_obj_remove_flag(label, LV_OBJ_FLAG_FLOATING);
+	lv_obj_remove_local_style_prop(label, LV_STYLE_TEXT_COLOR, 0);
+	lv_obj_remove_local_style_prop(label, LV_STYLE_ALIGN, 0);
+	lv_obj_remove_local_style_prop(label, LV_STYLE_X, 0);
+	lv_obj_remove_local_style_prop(label, LV_STYLE_Y, 0);
+	lv_obj_remove_style(label, &theme_style_text, 0);
 	lv_obj_add_style(label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(label, font, 0);
 	lv_obj_set_width(label, lv_pct(100));
 	if (narrow) {
 		lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
 		lv_obj_set_height(label, lv_font_get_line_height(font));
+	} else {
+		lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+		lv_obj_set_height(label, LV_SIZE_CONTENT);
 	}
 	lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+}
+
+static void add_tile(lv_obj_t *grid, const grid_entry_t *entry, int width, int height) {
+	lv_obj_t *tile = lv_btn_create(grid);
+	// The tile's name, for a grid whose order is kept (see order_save()).
+	lv_obj_set_user_data(tile, (void *)entry->label);
+	lv_obj_set_size(tile, width, height);
+	lv_obj_set_style_shadow_width(tile, 0, 0);
+
+	// Presses bubble up to the grid so a swipe can start on a tile: the whole
+	// page has to be draggable, not just the gaps between the tiles.
+	lv_obj_set_event_bubble(tile, true);
+
+	lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_gap(tile, 8, 0);
+	lv_obj_set_scrollable(tile, false);
+
+	// The tile artwork keeps its own colours unless Monochrome Grid Icons is on.
+	lv_obj_t *icon = lv_image_create(tile);
+	lv_obj_set_user_data(icon, (void *)entry->icon);
+	lv_image_set_src(icon, entry->icon);
+	lv_obj_t *label = lv_label_create(tile);
+	lv_label_set_text(label, tr(entry->label));
+	lv_obj_add_style(label, &theme_style_text, 0);
+	// The cell, for shape_tile(): a line of the text menu has another size.
+	lv_obj_set_user_data(label, (void *)(((intptr_t)width << 16) | (intptr_t)(height & 0xFFFF)));
+	// The two lines of the text menu (hidden while the page shows tiles). The
+	// word remembers where the tile leads, for the line under it.
+	lv_obj_t *word = lv_label_create(tile);
+	lv_label_set_text(word, "");
+	lv_obj_set_user_data(word, (void *)entry->target);
+	lv_obj_t *sub = lv_label_create(tile);
+	lv_label_set_text(sub, "");
+	shape_tile(tile);
+	apply_tile_icon_mode(icon);
+	// Ahead of what the tile does: in the text menu the page leaves first.
+	lv_obj_add_event_cb(tile, text_click_cb, LV_EVENT_CLICKED, NULL);
 
 	if (arrange_for(grid)) {
 		attach_carry(tile);
@@ -609,9 +1548,15 @@ void gridpage_set_entries(lv_obj_t *grid, gui_config_t *cfg, const grid_entry_t 
 	int tile_w = (usable_w - (columns - 1) * GRID_GAP) / columns;
 	int tile_h = (usable_h - (rows - 1) * GRID_GAP) / rows;
 
+	text_grid_t *t = text_info(grid);
+	if (t) {
+		t->pad = cfg->padding;
+		t->top = top;
+	}
 	for (int i = 0; i < count; i++) {
 		add_tile(grid, &entries[i], tile_w, tile_h);
 	}
+	shape_grid(grid);
 }
 
 lv_obj_t *gridpage_build(lv_obj_t *screen, gui_config_t *cfg, const grid_entry_t *entries, int count, int columns,
@@ -642,6 +1587,11 @@ lv_obj_t *gridpage_build(lv_obj_t *screen, gui_config_t *cfg, const grid_entry_t
 	}
 	if (tracked_grid_count < MAX_GRIDS) {
 		tracked_grids[tracked_grid_count++] = grid;
+	}
+	if (text_grid_count < MAX_GRIDS) {
+		text_grids[text_grid_count] = (text_grid_t){.grid = grid, .pad = cfg->padding, .top = top};
+		text_grid_count++;
+		lv_obj_add_event_cb(screen, text_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, grid);
 	}
 
 	gridpage_set_entries(grid, cfg, entries, count, columns, rows, clear_corner_buttons);

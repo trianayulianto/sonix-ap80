@@ -142,7 +142,7 @@ void gb_core_set_color_correction(gb_core_t *core, bool enabled);
 
 // The real boot ROMs (the scrolling Nintendo logo): loaded and enabled before
 // gb_core_load_file, which is where the reset decides whether to use them.
-// False if either file cannot be read.
+// Either path may be NULL or empty; false when neither file can be read.
 bool gb_core_set_bootroms(gb_core_t *core, const char *dmg_path, const char *cgb_path);
 
 #ifdef __cplusplus

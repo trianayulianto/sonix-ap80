@@ -50,6 +50,7 @@ bool read_battery_charging(void);
 // The cell's voltage in millivolts, from the supply the level is read from, or
 // -1 when that supply does not say.
 int read_battery_millivolts(void);
+int read_battery_milliamps(void); // INT32_MIN when the gauge says nothing
 
 // Hides the charging indication (battery icon, status LED) while something has
 // deliberately turned the charger off -- DAC mode with charging disabled.

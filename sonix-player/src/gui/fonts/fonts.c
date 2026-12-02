@@ -490,6 +490,26 @@ lv_font_t *fonts_preview_open(const char *name, int size) {
 	return f;
 }
 
+lv_font_t *fonts_preview_open_bold(const char *name, int size) {
+	char regular[600], bold[600];
+	const char *file = NULL;
+	if (name && name[0]) {
+		if (resolve_custom_into(name, regular, bold, sizeof(regular))) {
+			file = bold[0] ? bold : regular;
+		}
+	} else {
+		file = first_present(FONT_BOLD_FILES);
+		if (!file) {
+			file = first_present(FONT_DEFAULT_FILES);
+		}
+	}
+	lv_font_t *f = file ? open_face(file, size) : NULL;
+	if (f) {
+		f->fallback = &font_ui_24_bold;
+	}
+	return f;
+}
+
 void fonts_preview_close(lv_font_t *font) {
 	if (font) {
 		lv_freetype_font_delete(font);
@@ -573,7 +593,7 @@ bool fonts_init(void) {
 // from a font is theirs to redo, from a callback registered below.
 // ---------------------------------------------------------------------------
 
-#define FONTS_CHANGE_CALLBACKS 8
+#define FONTS_CHANGE_CALLBACKS 16
 static void (*change_callbacks[FONTS_CHANGE_CALLBACKS])(void);
 static int change_callback_count;
 
@@ -690,6 +710,71 @@ bool fonts_set_custom(const char *name) {
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Pages that are not on screen when the faces change
+//
+// Measuring every label of every page again is most of what a change of font
+// costs, and the player holds well over a hundred pages of which one is on
+// screen. That one, the one it may be gliding away from and the layers over
+// them are measured at once; each of the others when it is next shown
+// (fonts_notify_screen_shown(), called where a page is loaded). The heights
+// pinned to a number of lines are put right on every page straight away:
+// that needs the line heights of before, and is cheap.
+// ---------------------------------------------------------------------------
+static lv_obj_t **stale_screens;
+static int stale_count, stale_capacity;
+
+static int stale_find(const lv_obj_t *screen) {
+	for (int i = 0; i < stale_count; i++) {
+		if (stale_screens[i] == screen) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void stale_deleted_cb(lv_event_t *e) {
+	int at = stale_find(lv_event_get_target(e));
+	if (at >= 0) {
+		stale_screens[at] = stale_screens[--stale_count];
+	}
+}
+
+// False when the page could not be noted: it is then measured at once.
+static bool stale_note(lv_obj_t *screen) {
+	if (stale_find(screen) >= 0) {
+		return true;
+	}
+	if (stale_count == stale_capacity) {
+		int wanted = stale_capacity ? stale_capacity * 2 : 64;
+		lv_obj_t **grown = realloc(stale_screens, (size_t)wanted * sizeof(*grown));
+		if (!grown) {
+			return false;
+		}
+		stale_screens = grown;
+		stale_capacity = wanted;
+	}
+	stale_screens[stale_count++] = screen;
+	// One copy of the callback per page, however often it has waited.
+	lv_obj_remove_event_cb(screen, stale_deleted_cb);
+	lv_obj_add_event_cb(screen, stale_deleted_cb, LV_EVENT_DELETE, NULL);
+	return true;
+}
+
+void fonts_notify_screen_shown(lv_obj_t *screen) {
+	int at = screen ? stale_find(screen) : -1;
+	if (at < 0) {
+		return;
+	}
+	stale_screens[at] = stale_screens[--stale_count];
+	lv_obj_refresh_style(screen, LV_PART_ANY, LV_STYLE_PROP_ANY);
+}
+
+static bool screen_in_sight(const lv_display_t *disp, const lv_obj_t *screen) {
+	return screen == disp->act_scr || screen == disp->prev_scr || screen == disp->scr_to_load ||
+		   screen == disp->top_layer || screen == disp->sys_layer || screen == disp->bottom_layer;
+}
+
 static void apply_set(bool large) {
 	int32_t old_line[UI_FONT_COUNT];
 	for (size_t i = 0; i < UI_FONT_COUNT; i++) {
@@ -702,8 +787,15 @@ static void apply_set(bool large) {
 	// LVGL keeps those in the same list.
 	for (lv_display_t *disp = lv_display_get_next(NULL); disp; disp = lv_display_get_next(disp)) {
 		for (uint32_t i = 0; i < disp->screen_cnt; i++) {
-			rescale_labels(disp->screens[i], old_line);
-			lv_obj_refresh_style(disp->screens[i], LV_PART_ANY, LV_STYLE_PROP_ANY);
+			lv_obj_t *screen = disp->screens[i];
+			rescale_labels(screen, old_line);
+			if (screen_in_sight(disp, screen) || !stale_note(screen)) {
+				int at = stale_find(screen);
+				if (at >= 0) {
+					stale_screens[at] = stale_screens[--stale_count];
+				}
+				lv_obj_refresh_style(screen, LV_PART_ANY, LV_STYLE_PROP_ANY);
+			}
 		}
 	}
 	for (int i = 0; i < change_callback_count; i++) {

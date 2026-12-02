@@ -1,0 +1,10 @@
+# Mosaic Light: the Mosaic skin on white.
+name = Mosaic Light
+screen = 0xFFFFFF
+card = 0xF2F2F2
+list_row = 0xEDEDED
+text_primary = 0x141414
+text_muted = 0x6E6E6E
+accent = 0xD42A6E
+tiles = flat
+corners = square

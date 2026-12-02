@@ -1,0 +1,13 @@
+# Mosaic: our own tiled skin in the spirit of the early-2010s tiled players.
+# Black, white type, flat square colour tiles, a warm pink accent. With the
+# "Whole skin" switch on it also brings the Mosaic icon pack (flat tiles) and
+# the Mosaic font (Open Sans Light / Semibold).
+name = Mosaic
+screen = 0x000000
+card = 0x141414
+list_row = 0x1B1B1B
+text_primary = 0xFFFFFF
+text_muted = 0x9A9A9A
+accent = 0xE5337A
+tiles = flat
+corners = square

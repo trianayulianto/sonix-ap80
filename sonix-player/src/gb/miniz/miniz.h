@@ -5,7 +5,8 @@
 //
 // Gearboy calls miniz for two things: the CRC32 it identifies the M161 and
 // MultiMBC1 cartridges with, and reading a ROM out of a .zip. Only the CRC32
-// is real here; the zip reader always answers "not a zip".
+// is real here, and a small zip reader (stored and deflate entries, the
+// inflate borrowed from the PNG decoder's copy in png_scaled.c).
 //
 // Real miniz cannot be linked beside src/system/image/miniz, the inflate
 // subset that decodes cover-art PNGs: the two export the same symbols, and the
@@ -27,10 +28,13 @@ typedef unsigned long mz_ulong;
 // sums, so an approximation picks the wrong mapper on those two.
 mz_ulong mz_crc32(mz_ulong crc, const unsigned char *ptr, size_t buf_len);
 
-// --- the zip reader, which reads nothing ----------------------------------
+// --- the zip reader: one archive already in memory -------------------------
 
 typedef struct {
-	void *unused;
+	const unsigned char *mem;
+	size_t size;
+	size_t cd_offset; // the central directory
+	mz_uint count;
 } mz_zip_archive;
 
 typedef struct {

@@ -2,6 +2,8 @@
 
 #include <stdlib.h>
 
+#include "lvgl/src/core/lv_obj_private.h"
+#include "lvgl/src/display/lv_display_private.h"
 #include "src/system/device/power.h"
 
 // How often the watched objects are looked at for parking. Parking late costs
@@ -57,24 +59,56 @@ static void sweep_cb(lv_timer_t *t) {
 	}
 }
 
-// Whether `obj` sits on one of the screens and layers the display draws.
-static bool on_shown_root(lv_obj_t *obj, lv_display_t *disp) {
-	lv_obj_t *scr = lv_obj_get_screen(obj);
-	return scr == lv_display_get_screen_active(disp) || scr == lv_display_get_screen_prev(disp) || scr == lv_display_get_layer_top(disp) || scr == lv_display_get_layer_sys(disp) || scr == lv_display_get_layer_bottom(disp);
+// The screens and layers the display draws, in the order LVGL lays them out.
+#define SHOWN_ROOTS 5
+static void shown_roots(lv_display_t *disp, lv_obj_t *roots[SHOWN_ROOTS]) {
+	roots[0] = lv_display_get_screen_active(disp);
+	roots[1] = lv_display_get_screen_prev(disp);
+	roots[2] = lv_display_get_layer_bottom(disp);
+	roots[3] = lv_display_get_layer_top(disp);
+	roots[4] = lv_display_get_layer_sys(disp);
+}
+
+static bool is_shown_root(const lv_obj_t *scr, lv_obj_t *const roots[SHOWN_ROOTS]) {
+	for (int i = 0; i < SHOWN_ROOTS; i++) {
+		if (roots[i] && roots[i] == scr) {
+			return true;
+		}
+	}
+	return false;
 }
 
 // A parked object that comes into sight is given back here, at the start of
 // the refresh that is about to draw it: given back once drawn, the frame would
 // already show it parked -- a scrolling title back at its start, a centred one
 // cut at both ends -- for one frame.
+//
+// This runs on every pass of the refresh timer, sixty times a second, whether
+// anything moves or not, so it has to cost next to nothing when there is
+// nothing to do. Something can only come into sight in a frame that redraws
+// something or lays something out again; in any other pass it returns at once.
+// And each watched object is looked up once, by its screen: asking for its
+// display and then for its screen walked its parents twice for every scrolling
+// title of every page, every frame, which was most of what an animation frame
+// cost before anything was drawn.
 static void refr_start_cb(lv_event_t *ev) {
 	lv_display_t *disp = lv_event_get_target(ev);
-	if (!power_screen_is_on()) {
+	if (!entries || !power_screen_is_on()) {
 		return;
 	}
+	lv_obj_t *roots[SHOWN_ROOTS];
+	shown_roots(disp, roots);
+	bool dirty = disp->inv_p > 0;
+	for (int i = 0; i < SHOWN_ROOTS && !dirty; i++) {
+		dirty = roots[i] && roots[i]->scr_layout_inv;
+	}
+	if (!dirty) {
+		return;
+	}
+
 	bool any = false;
 	for (entry_t *e = entries; e && !any; e = e->next) {
-		any = e->parked && lv_obj_get_display(e->obj) == disp && on_shown_root(e->obj, disp);
+		any = e->parked && is_shown_root(lv_obj_get_screen(e->obj), roots);
 	}
 	if (!any) {
 		return;
@@ -83,15 +117,14 @@ static void refr_start_cb(lv_event_t *ev) {
 	// LVGL lays these out right after this event, before it draws. Done here
 	// first, so that what is checked is where things will be drawn: a page
 	// just loaded, or a panel just dragged, has not been laid out yet.
-	lv_obj_t *roots[] = {lv_display_get_screen_active(disp), lv_display_get_screen_prev(disp), lv_display_get_layer_bottom(disp), lv_display_get_layer_top(disp), lv_display_get_layer_sys(disp)};
-	for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+	for (int i = 0; i < SHOWN_ROOTS; i++) {
 		if (roots[i]) {
 			lv_obj_update_layout(roots[i]);
 		}
 	}
 
 	for (entry_t *e = entries; e; e = e->next) {
-		if (e->parked && lv_obj_get_display(e->obj) == disp && lv_obj_is_visible(e->obj)) {
+		if (e->parked && is_shown_root(lv_obj_get_screen(e->obj), roots) && lv_obj_is_visible(e->obj)) {
 			unpark(e);
 		}
 	}

@@ -11,6 +11,7 @@
 
 #include "lvgl/lvgl.h"
 
+#include "src/gui/shell/scrolltext.h"
 #include "src/gui/shell/confirm.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/gui.h"
@@ -748,6 +749,8 @@ static void pick_rebuild(void) {
 		lv_obj_set_size(row, lv_pct(100), ROW_HEIGHT);
 		lv_obj_add_style(row, &theme_style_card, 0);
 		lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	theme_flat_row(row);
+		theme_flat_row(row);
 		lv_obj_set_style_radius(row, 12, 0);
 		lv_obj_set_style_border_width(row, 0, 0);
 		lv_obj_set_style_shadow_width(row, 0, 0);
@@ -774,6 +777,9 @@ static void pick_rebuild(void) {
 		lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
 		lv_obj_set_flex_grow(label, 1);
 		lv_obj_set_height(label, 32);
+		if (theme_text_menu()) {
+			scrolltext_auto(label); // the text look cuts no name short
+		}
 		lv_obj_add_style(label, &theme_style_text, 0);
 		lv_obj_set_style_text_font(label, &font_ui_22, 0);
 	}
@@ -998,6 +1004,7 @@ static void build_row(int index) {
 	lv_obj_set_size(row, lv_pct(100), ROW_HEIGHT);
 	lv_obj_add_style(row, &theme_style_card, 0);
 	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	theme_flat_row(row);
 	lv_obj_set_style_radius(row, 12, 0);
 	lv_obj_set_style_border_width(row, 0, 0);
 	lv_obj_set_style_shadow_width(row, 0, 0);
@@ -1025,6 +1032,9 @@ static void build_row(int index) {
 	lv_obj_set_height(label, 32);
 	lv_obj_add_style(label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(label, &font_ui_22, 0);
+	if (theme_text_menu()) {
+		scrolltext_auto(label); // the text look cuts no name short
+	}
 
 	// The size, asked of the card only for the rows that are really built.
 	if (!entry->dir) {

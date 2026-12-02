@@ -88,6 +88,10 @@ bool fonts_set_large_text(bool large);
 // font when it was built and has to work it out again.
 void fonts_register_change(void (*cb)(void));
 
+// A page is about to be shown: if the faces changed while it was out of
+// sight, its labels are measured again now (see fonts.c).
+void fonts_notify_screen_shown(lv_obj_t *screen);
+
 // The language file whose interface draws CJK letters from japanese.otf.
 #define FONTS_JAPANESE_LANGUAGE "Japanese"
 
@@ -113,6 +117,8 @@ bool fonts_set_custom(const char *name);
 // For the font picker: `name`'s regular face ("" = built-in) at `size`, apart
 // from the interface's fonts. Close it once nothing draws with it any more.
 lv_font_t *fonts_preview_open(const char *name, int size);
+// The same for its bold face (the regular one where it has none).
+lv_font_t *fonts_preview_open_bold(const char *name, int size);
 void fonts_preview_close(lv_font_t *font);
 
 // For the developer options page: which font files are in use, e.g.

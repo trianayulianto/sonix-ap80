@@ -20,6 +20,7 @@
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/quickpanel.h"
+#include "src/gui/shell/animpark.h"
 #include "src/gui/shell/scrolltext.h"
 #include "src/gui/nowplaying/trackmenu.h"
 #include "src/gui/shell/switcher.h"
@@ -61,6 +62,10 @@
 #include "src/system/core/utils.h"
 #include "src/system/audio/waveform.h"
 #include "src/system/net/wifi.h"
+#include "src/gui/shell/motion.h"
+#include "src/gui/shell/clocklabel.h"
+#include "src/gui/shell/gridpage.h"
+#include "src/gui/shell/iconpack.h"
 
 #include "lvgl/src/core/lv_obj_event_private.h"
 #include "lvgl/lvgl.h"
@@ -117,6 +122,40 @@ static bool sheet_open; // the player panel is the page on show
 // picture already, moves down under it instead, the chevron and the heading
 // with it (back_btn_player_below_bar).
 static bool bar_always;
+
+// The player in the text look (textplayer.inc, included further down): the
+// places below that tell the usual player something tell it too.
+static bool tnp_on(void);
+static bool tnp_words_showing(void);
+static void tnp_ensure(void);
+static void tnp_enter(void);
+static void tnp_closed(void);
+static void tnp_sync_texts(void);
+static void tnp_sync_buttons(void);
+static void tnp_time(double shown, double length);
+static void tnp_smooth(double seconds);
+static void tnp_status(audio_status_t status);
+static void tnp_cover_sync(void);
+static void tnp_cover_drop(void);
+static void tnp_lyrics_changed(void);
+static void tnp_lyrics_follow(double seconds);
+static void tnp_words_wanted(void);
+static lv_obj_t *tnp_lyrics_anchor(void);
+// The Nothing skin's turntable player (turntable.inc, included beside it).
+static void ntp_ensure(void);
+static void ntp_closed(void);
+static void ntp_sync_texts(void);
+static void ntp_sync_buttons(void);
+static void ntp_time(double shown, double length);
+static void ntp_smooth(double seconds);
+static void ntp_status(audio_status_t status);
+static void ntp_cover_sync(void);
+static void ntp_cover_drop(void);
+static bool ntp_words_showing(void);
+static lv_obj_t *ntp_lyrics_anchor(void);
+static void ntp_lyrics_changed(void);
+static void ntp_words_wanted(void);
+static bool ntp_page_on(void);
 static int bar_height; // the status bar's, from the config
 static void bar_over_player_update(void);
 static double progress_anchor_secs;
@@ -360,9 +399,62 @@ static void cover_opa_anim_cb(void *var, int32_t v) {
 	lv_obj_set_style_image_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
 }
 
+// --- Smooth animations (motion.h): the artwork drifts with a skip ----------
+//
+// Which way the queue last moved: +1 for next (and for a track that simply
+// ends), -1 for previous. The old sleeve drifts out against it while it fades
+// and the new one drifts in from the other side.
+static int cover_skip_dir = 1;
+static bool cover_drift_out_done; // the old one has drifted out; the new one owes the drift in
+
+static void cover_drift_cb(void *var, int32_t v) {
+	lv_obj_set_style_translate_x((lv_obj_t *)var, v, 0);
+}
+
+static void cover_drift_out(lv_obj_t *obj) {
+	if (!obj || !motion_enabled()) {
+		return;
+	}
+	lv_anim_delete(obj, cover_drift_cb);
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, obj);
+	lv_anim_set_exec_cb(&a, cover_drift_cb);
+	lv_anim_set_values(&a, lv_obj_get_style_translate_x(obj, 0), -cover_skip_dir * MOTION_SKIP_SHIFT);
+	lv_anim_set_duration(&a, COVER_FADE_OUT_MS);
+	lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
+	lv_anim_start(&a);
+	cover_drift_out_done = true;
+}
+
+static void cover_drift_in(lv_obj_t *obj) {
+	if (!obj) {
+		return;
+	}
+	lv_anim_delete(obj, cover_drift_cb);
+	if (!cover_drift_out_done || !motion_enabled()) {
+		lv_obj_set_style_translate_x(obj, 0, 0);
+		cover_drift_out_done = false;
+		return;
+	}
+	cover_drift_out_done = false;
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, obj);
+	lv_anim_set_exec_cb(&a, cover_drift_cb);
+	lv_anim_set_values(&a, cover_skip_dir * MOTION_SKIP_SHIFT, 0);
+	lv_anim_set_duration(&a, COVER_FADE_IN_MS);
+	lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+	lv_anim_start(&a);
+	cover_skip_dir = 1;
+}
+
 static void cover_fade_in(lv_obj_t *obj) {
 	if (!obj) {
 		return;
+	}
+	if (obj == cover_img) {
+		cover_drift_in(obj);
 	}
 	lv_anim_delete(obj, cover_opa_anim_cb);
 	lv_obj_set_style_image_opa(obj, LV_OPA_TRANSP, 0);
@@ -809,8 +901,180 @@ void player_sleep_timer_sync(void) {
 	sync_sleep_timer(audio_get_status() == AUDIO_STATUS_PLAYING);
 }
 
+// --- Smooth animations (motion.h): the artwork and the pause ----------------
+//
+// Paused, the sleeve comes forward a little -- the framed arrangements grow
+// their frame, the full-width one zooms into its picture -- dims, and wears a
+// pause sign in its middle. Playing again it settles back with a small bump,
+// the way something pushed back into place would.
+//
+// One number drives all of it, 0 (playing) to 1000 (paused); the ease may
+// take it a little past either end, which the scale follows and the
+// opacities do not.
+#define PAUSE_ZOOM_EXTRA 18	 // in 1/256ths at 1000: about seven per cent
+#define PAUSE_VEIL_OPA 96
+#define PAUSE_DISC_OPA 150
+#define PAUSE_DISC_MIN 60
+#define PAUSE_DISC_MAX 104
+#define PAUSE_BAR_W 12
+#define PAUSE_BAR_H_MIN 18
+#define PAUSE_BAR_H_MAX 38
+#define PAUSE_BAR_GAP 12
+
+static lv_obj_t *pause_veil;
+static lv_obj_t *pause_disc;
+static lv_obj_t *pause_bars[2];
+static bool pause_shown;
+static int32_t pause_progress;		   // the number above, where it was last put
+static uint32_t cover_base_scale = LV_SCALE_NONE; // the picture's scale with nothing added
+static int art_base_box, art_base_top; // the frame of the framed arrangements
+
+static void pause_visuals_build(void) {
+	if (pause_veil || !cover_panel) {
+		return;
+	}
+	pause_veil = lv_obj_create(cover_panel);
+	lv_obj_remove_style_all(pause_veil);
+	lv_obj_set_style_bg_color(pause_veil, lv_color_black(), 0);
+	lv_obj_set_style_bg_opa(pause_veil, LV_OPA_TRANSP, 0);
+	lv_obj_set_clickable(pause_veil, false);
+	lv_obj_set_scrollable(pause_veil, false);
+	lv_obj_set_ignore_layout(pause_veil, true);
+	lv_obj_set_event_bubble(pause_veil, true);
+	lv_obj_set_hidden(pause_veil, true);
+
+	pause_disc = lv_obj_create(cover_panel);
+	lv_obj_remove_style_all(pause_disc);
+	lv_obj_set_style_radius(pause_disc, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_bg_color(pause_disc, lv_color_black(), 0);
+	lv_obj_set_style_bg_opa(pause_disc, LV_OPA_TRANSP, 0);
+	lv_obj_set_clickable(pause_disc, false);
+	lv_obj_set_scrollable(pause_disc, false);
+	lv_obj_set_ignore_layout(pause_disc, true);
+	lv_obj_set_event_bubble(pause_disc, true);
+	lv_obj_set_hidden(pause_disc, true);
+	for (int i = 0; i < 2; i++) {
+		lv_obj_t *bar = lv_obj_create(pause_disc);
+		lv_obj_remove_style_all(bar);
+		lv_obj_set_style_radius(bar, PAUSE_BAR_W / 2, 0);
+		lv_obj_set_style_bg_color(bar, lv_color_white(), 0);
+		lv_obj_set_style_bg_opa(bar, LV_OPA_TRANSP, 0);
+		lv_obj_set_clickable(bar, false);
+		pause_bars[i] = bar;
+	}
+}
+
+static void pause_visuals_apply(int32_t p) {
+	pause_progress = p;
+	if (!cover_img || !pause_veil) {
+		return;
+	}
+	int32_t pc = LV_CLAMP(0, p, 1000);
+	bool visible = p > 0;
+	bool framed = (layout_compact_now || layout_carousel_now) && art_base_box > 0;
+	lv_obj_t *host = framed ? art_frame : cover_panel;
+
+	// The picture.
+	uint32_t zoom = (uint32_t)(256 + PAUSE_ZOOM_EXTRA * p / 1000);
+	lv_image_set_scale(cover_img, cover_base_scale * zoom / 256);
+	if (framed) {
+		int box = art_base_box * (int)zoom / 256;
+		lv_obj_set_size(art_frame, box, box);
+		lv_obj_align(art_frame, LV_ALIGN_TOP_MID, 0, art_base_top - (box - art_base_box) / 2);
+		lv_obj_center(cover_img);
+	}
+
+	// The veil, over the picture and under the sign.
+	if (lv_obj_get_parent(pause_veil) != host) {
+		lv_obj_set_parent(pause_veil, host);
+		lv_obj_set_parent(pause_disc, host);
+	}
+	lv_obj_set_size(pause_veil, lv_pct(100), lv_pct(100));
+	lv_obj_set_pos(pause_veil, 0, 0);
+	lv_obj_set_style_bg_opa(pause_veil, (lv_opa_t)(PAUSE_VEIL_OPA * pc / 1000), 0);
+	lv_obj_set_hidden(pause_veil, !visible);
+
+	// The sign: a dark disc that grows, two white bars that grow taller in it.
+	int disc = PAUSE_DISC_MIN + (PAUSE_DISC_MAX - PAUSE_DISC_MIN) * pc / 1000;
+	int bar_h = PAUSE_BAR_H_MIN + (PAUSE_BAR_H_MAX - PAUSE_BAR_H_MIN) * pc / 1000;
+	lv_obj_set_size(pause_disc, disc, disc);
+	lv_obj_center(pause_disc);
+	lv_obj_set_style_bg_opa(pause_disc, (lv_opa_t)(PAUSE_DISC_OPA * pc / 1000), 0);
+	for (int i = 0; i < 2; i++) {
+		lv_obj_set_size(pause_bars[i], PAUSE_BAR_W, bar_h);
+		lv_obj_align(pause_bars[i], LV_ALIGN_CENTER, (i == 0 ? -1 : 1) * (PAUSE_BAR_W + PAUSE_BAR_GAP) / 2, 0);
+		lv_obj_set_style_bg_opa(pause_bars[i], (lv_opa_t)(255 * pc / 1000), 0);
+	}
+	lv_obj_set_hidden(pause_disc, !visible);
+	if (visible) {
+		lv_obj_move_foreground(pause_veil);
+		lv_obj_move_foreground(pause_disc);
+	}
+}
+
+static void pause_anim_cb(void *var, int32_t v) {
+	(void)var;
+	pause_visuals_apply(v);
+}
+
+// `paused` is the state to show; `animate` false puts it there at once (the
+// player is not on screen, or the switch was just turned off).
+static void pause_anim_done_cb(lv_anim_t *a) {
+	(void)a;
+	if (cover_img) {
+		lv_image_set_antialias(cover_img, true);
+	}
+}
+
+static void pause_visuals_set(bool paused, bool animate) {
+	if (!motion_enabled()) {
+		paused = false;
+		animate = false;
+	}
+	if (paused == pause_shown) {
+		return; // there already, or on its way
+	}
+	pause_shown = paused;
+	pause_visuals_build();
+	lv_anim_delete(&pause_progress, pause_anim_cb);
+	int32_t target = paused ? 1000 : 0;
+	if (!animate) {
+		if (cover_img) {
+			lv_image_set_antialias(cover_img, true);
+		}
+		pause_visuals_apply(target);
+		return;
+	}
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, &pause_progress);
+	lv_anim_set_exec_cb(&a, pause_anim_cb);
+	lv_anim_set_values(&a, pause_progress, target);
+	lv_anim_set_duration(&a, MOTION_PAUSE_MS);
+	lv_anim_set_path_cb(&a, motion_path_settle);
+	lv_anim_set_completed_cb(&a, pause_anim_done_cb);
+	// While it grows, the picture is scaled by taking the nearest pixel rather
+	// than blending four: several times less work a frame on this processor,
+	// and nobody reads a cover's edges while it moves. Once it rests it is
+	// drawn smooth again.
+	if (cover_img) {
+		lv_image_set_antialias(cover_img, false);
+	}
+	lv_anim_start(&a);
+}
+
+void player_motion_refresh(void) {
+	pause_visuals_set(audio_get_status() == AUDIO_STATUS_PAUSED && !live_mode, false);
+	if (!motion_enabled() && cover_img) {
+		lv_anim_delete(cover_img, cover_drift_cb);
+		lv_obj_set_style_translate_x(cover_img, 0, 0);
+	}
+}
+
 static void apply_playback_status(audio_status_t status) {
 	bool playing = (status == AUDIO_STATUS_PLAYING);
+	tnp_status(status);
+	ntp_status(status);
 
 	// The glyph is the accent colour, always: play and pause are the same
 	// control in two states. Only the disc under it changes (see
@@ -825,6 +1089,10 @@ static void apply_playback_status(audio_status_t status) {
 					 live_mode ? (playing ? &icon_stop : &icon_play) : (playing ? &icon_pause : &icon_play));
 	lv_obj_set_style_image_recolor(play_btn_icon, chrome_accent(), 0);
 	lv_obj_set_style_image_recolor_opa(play_btn_icon, LV_OPA_COVER, 0);
+
+	// Only a real pause: a track change passes through STOPPED, and a stream
+	// has no pause at all.
+	pause_visuals_set(status == AUDIO_STATUS_PAUSED && !live_mode, sheet_open);
 
 	// Keep polling either way, just less often when nothing is playing. The
 	// timer must never be paused here: a track change is briefly reported as
@@ -988,6 +1256,8 @@ static void set_progress_label(double current_secs, double total_secs) {
 
 	formatDoubleSeconds(view_length, progress_label_text, sizeof(progress_label_text));
 	lv_label_set_text(remaining_label, progress_label_text);
+	tnp_time(shown, view_length);
+	ntp_time(shown, view_length);
 
 	// Written from here because this is the one place that runs on every poll
 	// and on every track change, which is exactly when the answer can move.
@@ -1056,8 +1326,15 @@ static void cover_show(bool have_cover) {
 	}
 }
 
+static bool player_light_sleeve(void);
+
 static void set_over_cover(bool on) {
 	chrome_over_cover = on;
+	// Over a sleeve washed towards white (player_light_sleeve()) the writing
+	// keeps the skin's own dark ink, as with no cover at all.
+	bool light = player_light_sleeve();
+	lv_color_t ink = light ? theme()->text_primary : lv_color_white();
+	lv_color_t dim = light ? theme()->text_secondary : lv_color_make(200, 200, 200);
 
 	lv_obj_t *const text_objs[] = {song_title_label, elapsed_label, remaining_label};
 	lv_obj_t *const dim_objs[] = {song_artist_label, format_label, queue_position_label};
@@ -1068,7 +1345,7 @@ static void set_over_cover(bool on) {
 			continue;
 		}
 		if (on) {
-			lv_obj_set_style_text_color(text_objs[i], lv_color_white(), 0);
+			lv_obj_set_style_text_color(text_objs[i], ink, 0);
 		} else {
 			lv_obj_remove_local_style_prop(text_objs[i], LV_STYLE_TEXT_COLOR, 0);
 		}
@@ -1078,7 +1355,7 @@ static void set_over_cover(bool on) {
 			continue;
 		}
 		if (on) {
-			lv_obj_set_style_text_color(dim_objs[i], lv_color_make(200, 200, 200), 0);
+			lv_obj_set_style_text_color(dim_objs[i], dim, 0);
 		} else {
 			lv_obj_remove_local_style_prop(dim_objs[i], LV_STYLE_TEXT_COLOR, 0);
 		}
@@ -1088,7 +1365,7 @@ static void set_over_cover(bool on) {
 			continue;
 		}
 		if (on) {
-			lv_obj_set_style_image_recolor(icon_objs[i], lv_color_white(), 0);
+			lv_obj_set_style_image_recolor(icon_objs[i], ink, 0);
 			lv_obj_set_style_image_recolor_opa(icon_objs[i], LV_OPA_COVER, 0);
 		} else {
 			lv_obj_remove_local_style_prop(icon_objs[i], LV_STYLE_IMAGE_RECOLOR, 0);
@@ -1101,7 +1378,7 @@ static void set_over_cover(bool on) {
 	// light theme with no cover -- a white disc on a near-white panel is
 	// invisible.
 	if (play_btn) {
-		bool white_disc = on || theme()->dark;
+		bool white_disc = (on && !light) || theme()->dark;
 		lv_obj_set_style_bg_color(play_btn, white_disc ? lv_color_white() : theme()->surface_pressed, 0);
 		lv_obj_set_style_bg_opa(play_btn, LV_OPA_COVER, 0);
 	}
@@ -1111,7 +1388,7 @@ static void set_over_cover(bool on) {
 	}
 
 	// The floating chevron parks over the artwork's top-left corner.
-	back_btn_over_cover(on);
+	back_btn_over_cover(on && !light);
 }
 
 // Told before the loaded track's artwork is freed. The screensaver borrows
@@ -1151,6 +1428,12 @@ bool player_cover_copy(int size, cover_image_t *out, uint64_t *id) {
 static char cover_shown_path[512];
 
 static void reload_cover(const char *filepath);
+
+// The text look's page in a light skin, and every player page of Not a Thing
+// Light, is a light page with dark writing: the blurred sleeve behind it is
+// washed towards white instead of dimmed. Every other player keeps the dark
+// sleeve in both themes.
+static bool player_light_sleeve(void) { return (theme_text_menu() || theme_nothing_dressed()) && !theme()->dark; }
 
 // Shows the placeholder and asks the worker for the album art of `filepath`.
 // Nothing is read or decoded here: on the X1600E that work is seconds long,
@@ -1478,7 +1761,8 @@ static int lyrics_offset_ms;
 static int lyrics_text_size = -1; // index into lyrics_fonts(); read on first use
 #define LYRICS_SIZES 4
 static const lv_font_t *lyrics_font(void) {
-	static const lv_font_t *const fonts[LYRICS_SIZES] = {&font_ui_22, &font_ui_26, &font_ui_28, &font_ui_32};
+	// Even steps, each one plain to see: 26 to 28 read as "nothing happened".
+	static const lv_font_t *const fonts[LYRICS_SIZES] = {&font_ui_20, &font_ui_24, &font_ui_28, &font_ui_32};
 	if (lyrics_text_size < 0) {
 		lyrics_text_size = (int)config_get_int("lyrics", "text_size", 1);
 	}
@@ -1562,6 +1846,7 @@ static void lyrics_scroll_exec(void *obj, int32_t y) { lv_obj_scroll_to_y(obj, y
 
 // The column's lines, one label each, from lyrics_cur.
 static void lyrics_fill(void) {
+	ntp_lyrics_changed(); // the turntable's words, from the same lyrics
 	if (!lyrics_view) {
 		return;
 	}
@@ -1616,6 +1901,7 @@ static void lyrics_arrived(void *user) {
 		lyrics_offset_ms = job->offset_ms;
 		lyrics_fill();
 		lyrics_settle();
+		tnp_lyrics_changed();
 	} else {
 		lyrics_free(&job->lyrics);
 	}
@@ -1649,7 +1935,9 @@ static bool lyrics_on_screen(void) { return lyrics_pane && !lv_obj_is_hidden(lyr
 // player, the idle timer does not blank the panel under them. Asked again
 // wherever either half changes; the hold itself ignores a call that changes
 // nothing.
-static void lyrics_screen_hold_update(void) { power_hold_screen_for_view(sheet_open && lyrics_on_screen()); }
+static void lyrics_screen_hold_update(void) {
+	power_hold_screen_for_view(sheet_open && (lyrics_on_screen() || tnp_words_showing() || ntp_words_showing()));
+}
 
 // The words of the file playing are known before any swipe: on a track with
 // none the swipe asks to download them, and the page goes away by itself on
@@ -1672,6 +1960,7 @@ static void lyrics_request(const device_state_t *state) {
 	lyrics_offset_ms = 0;
 	lyrics_generation++;
 	lyrics_fill();
+	tnp_lyrics_changed();
 
 	lyrics_job_t *job = calloc(1, sizeof(*job));
 	if (!job) {
@@ -1736,20 +2025,31 @@ static void lyrics_repaint_lit(void) { lyrics_paint_line(lyrics_lit, true); }
 // finger has scrolled the words, the column comes back to it a few seconds
 // after the finger stops -- or, with the music paused, once it plays again:
 // until then the words stay where the finger left them.
+// A line was tapped and the jump to it is still on its way: until the player
+// reports a position near that line, the one it reports is from before the
+// jump, and following it would send the words back there and then forward
+// again. Every page that shows the words asks this before it follows.
+static bool lyrics_jump_pending(double seconds) {
+	if (lyrics_tap_ms < 0) {
+		return false;
+	}
+	int32_t ms = (int32_t)(seconds * 1000.0);
+	if ((int32_t)(lv_tick_get() - lyrics_tap_until) < 0 && LV_ABS(ms - lyrics_tap_ms) > 1500) {
+		return true;
+	}
+	lyrics_tap_ms = -1;
+	return false;
+}
+
 static void lyrics_follow(double seconds) {
+	if (lyrics_jump_pending(seconds)) {
+		return;
+	}
+	tnp_lyrics_follow(seconds);
 	if (!lyrics_on_screen() || !lyrics_view || !lyrics_cur.synced || lyrics_cur.count == 0) {
 		return;
 	}
 	int32_t ms = (int32_t)(seconds * 1000.0);
-	if (lyrics_tap_ms >= 0) {
-		// Until the player reports a position near the tapped line, the one
-		// it reports is from before the jump: following it would send the
-		// column back there and then forward again.
-		if ((int32_t)(lv_tick_get() - lyrics_tap_until) < 0 && LV_ABS(ms - lyrics_tap_ms) > 1500) {
-			return;
-		}
-		lyrics_tap_ms = -1;
-	}
 	int line = lyrics_line_at(&lyrics_cur, ms + lyrics_offset_ms);
 	if (line != lyrics_lit) {
 		lyrics_paint_line(lyrics_lit, false);
@@ -1795,6 +2095,8 @@ static const lv_image_dsc_t *lyrics_backdrop(void) {
 
 // Keeps the title and artist at the top saying what the row below says.
 static void lyrics_head_sync(void) {
+	tnp_sync_texts();
+	ntp_sync_texts();
 	if (!lyrics_head || !song_title_label || !song_artist_label) {
 		return;
 	}
@@ -1836,11 +2138,12 @@ static void lyrics_look(bool on) {
 	lyrics_look_on = on;
 	// The words are white over a blurred sleeve, and in the theme's own
 	// colour over the page's own background where there is no picture.
-	lv_color_t ink = lyrics_backdrop() ? lv_color_white() : theme()->text_primary;
+	bool dark_words = lyrics_backdrop() && !player_light_sleeve();
+	lv_color_t ink = dark_words ? lv_color_white() : theme()->text_primary;
 	lv_obj_set_style_text_color(lyrics_view, ink, 0);
 	lv_obj_set_style_text_color(lyrics_note, ink, 0);
 	lv_obj_set_style_text_color(lyrics_head_title, ink, 0);
-	lv_obj_set_style_text_color(lyrics_head_artist, lyrics_backdrop() ? lv_color_make(200, 200, 200) : theme()->text_secondary, 0);
+	lv_obj_set_style_text_color(lyrics_head_artist, dark_words ? lv_color_make(200, 200, 200) : theme()->text_secondary, 0);
 }
 
 // What travels with the sleeve: it goes out to the left as the words come in.
@@ -1906,7 +2209,11 @@ static void lyrics_find_sync(bool full) {
 	if (!lyrics_find_btn) {
 		return;
 	}
-	bool show = full && lyrics_now;
+	// The text look and the turntable have a page of their own over this one,
+	// with their own words and their own Aa: these two buttons belong to the
+	// words under that page and must not come up through it, where they would
+	// change words nobody sees.
+	bool show = full && lyrics_now && !tnp_on() && !ntp_page_on();
 	if (!show) {
 		lv_obj_set_hidden(lyrics_find_btn, true);
 		if (lyrics_opts_btn) {
@@ -1929,11 +2236,11 @@ static void lyrics_find_sync(bool full) {
 	lyrics_find_make_room(layout_studio_now ? studio_text_col : layout_alt_now ? lyrics_head_col : NULL);
 	// The ink of the names beside it: white over the blurred sleeve, the
 	// theme's own over the page's background.
-	lv_obj_set_style_image_recolor(lyrics_find_icon, lyrics_backdrop() ? lv_color_white() : theme()->text_primary, 0);
+	lv_obj_set_style_image_recolor(lyrics_find_icon, lyrics_backdrop() && !player_light_sleeve() ? lv_color_white() : theme()->text_primary, 0);
 	lv_obj_set_hidden(lyrics_find_btn, false);
 	lv_obj_move_foreground(lyrics_find_btn);
 	if (lyrics_opts_btn) {
-		lv_obj_set_style_image_recolor(lyrics_opts_icon, lyrics_backdrop() ? lv_color_white() : theme()->text_primary, 0);
+		lv_obj_set_style_image_recolor(lyrics_opts_icon, lyrics_backdrop() && !player_light_sleeve() ? lv_color_white() : theme()->text_primary, 0);
 		lv_obj_set_hidden(lyrics_opts_btn, false);
 		lv_obj_move_foreground(lyrics_opts_btn);
 	}
@@ -1979,6 +2286,12 @@ static void lyrics_progress_apply(int32_t progress) {
 	}
 	lyrics_shift(cover_img, away);
 	lyrics_shift(cover_placeholder_icon, away);
+	if (layout_carousel_now) {
+		// The neighbours' sleeves leave with this one, twice as far: the one
+		// on the right has the whole panel to cross before it is out of the words.
+		lyrics_shift(carousel_prev_frame, away * 2);
+		lyrics_shift(carousel_next_frame, away * 2);
+	}
 	if (!layout_alt_now) {
 		return; // the names stay in their row below the sleeve
 	}
@@ -2162,7 +2475,11 @@ void player_lyrics_reload(const char *path) {
 	bool up = lyrics_now;
 	lyrics_path[0] = '\0';
 	lyrics_request(&state);
-	if (!up) {
+	if (tnp_on()) {
+		tnp_words_wanted(); // the text look shows them on its own page
+	} else if (ntp_page_on()) {
+		ntp_words_wanted(); // and the turntable on its own
+	} else if (!up) {
 		lyrics_commit(true);
 	}
 }
@@ -2471,6 +2788,30 @@ static void lyrics_drag_cb(lv_event_t *e) {
 }
 
 // A tap on a timed line plays from where it is sung.
+// A tap on line `index` of timed words, on whichever page shows them: the
+// music goes to where that line is sung, and the words follow from there.
+// False when there is nowhere to go (untimed words, a line without a time).
+static bool lyrics_seek_to_line(int index) {
+	if (!lyrics_cur.synced || index < 0 || index >= lyrics_cur.count) {
+		return false;
+	}
+	int32_t ms = lyrics_cur.lines[index].ms;
+	if (ms < 0) {
+		return false;
+	}
+	// Where the line is heard, with the track's correction taken off.
+	ms = ms - lyrics_offset_ms < 0 ? 0 : ms - lyrics_offset_ms;
+	device_state_seek((double)ms / 1000.0);
+	// Back to following at once: the finger chose this line.
+	lyrics_user_until = 0;
+	lyrics_centred = false;
+	lyrics_tap_ms = -1;
+	lyrics_follow((double)ms / 1000.0);
+	lyrics_tap_ms = ms;
+	lyrics_tap_until = lv_tick_get() + LYRICS_TAP_WAIT_MS;
+	return true;
+}
+
 static void lyrics_tap_cb(lv_event_t *e) {
 	(void)e;
 	if (lyrics_swiped || !lyrics_cur.synced || !lyrics_view) {
@@ -2488,27 +2829,15 @@ static void lyrics_tap_cb(lv_event_t *e) {
 		lv_obj_get_coords(lv_obj_get_child(lyrics_view, i), &area);
 		// The gap between two lines belongs to the one above it.
 		if (p.y >= area.y1 && p.y <= area.y2 + LYRICS_LINE_GAP) {
-			int32_t ms = lyrics_cur.lines[i].ms;
-			if (ms < 0) {
-				return;
-			}
-			// Where the line is heard, with the track's correction taken off.
-			ms = ms - lyrics_offset_ms < 0 ? 0 : ms - lyrics_offset_ms;
-			device_state_seek((double)ms / 1000.0);
-			// Back to following at once: the finger chose this line.
-			lyrics_user_until = 0;
-			lyrics_centred = false;
-			lyrics_follow((double)ms / 1000.0);
-			lyrics_tap_ms = ms;
-			lyrics_tap_until = lv_tick_get() + LYRICS_TAP_WAIT_MS;
+			lyrics_seek_to_line((int)i);
 			return;
 		}
 	}
 }
 
 // The "Aa" menu: text size for all lyrics, and for synced ones the timing of
-// this track. A pick reopens the menu, so the words can be nudged a few times
-// in a row while they play.
+// this track. A timing pick reopens the menu, so the words can be nudged a few
+// times in a row while they play; a size pick closes it, so the words show.
 static void lyrics_opts_menu(void);
 
 static void lyrics_opts_pick(void *user) {
@@ -2517,7 +2846,6 @@ static void lyrics_opts_pick(void *user) {
 		lyrics_font();
 		int size = lyrics_text_size + what;
 		if (size < 0 || size >= LYRICS_SIZES) {
-			lyrics_opts_menu();
 			return;
 		}
 		lyrics_text_size = size;
@@ -2525,7 +2853,9 @@ static void lyrics_opts_pick(void *user) {
 		config_save();
 		lyrics_fill();
 		lyrics_settle();
-		lyrics_opts_menu();
+		tnp_lyrics_changed(); // the text look's words are drawn in it as well
+		// Not reopened: the menu lies over the words, and the new size is
+		// what there is to see.
 		return;
 	}
 	device_state_t state;
@@ -2549,16 +2879,30 @@ static void lyrics_opts_pick(void *user) {
 }
 
 static void lyrics_opts_menu(void) {
-	if (!lyrics_opts_btn || lv_obj_is_hidden(lyrics_opts_btn)) {
+	lv_obj_t *anchor = ntp_lyrics_anchor(); // the turntable's Aa while its words are up
+	if (!anchor) {
+		anchor = tnp_lyrics_anchor(); // or the text look's
+	}
+	if (!anchor && (!lyrics_opts_btn || lv_obj_is_hidden(lyrics_opts_btn))) {
 		return;
+	}
+	if (!anchor) {
+		anchor = lyrics_opts_btn;
 	}
 	static char timing[96];
 	snprintf(timing, sizeof(timing), "%s (%+.1f s)", tr("lyrics_timing_reset"), lyrics_offset_ms / 1000.0);
 	popover_item_t items[7];
 	memset(items, 0, sizeof(items));
 	int n = 0;
-	items[n++] = (popover_item_t){.label = "lyrics_text_larger", .action = lyrics_opts_pick, .user = (void *)(intptr_t)1};
-	items[n++] = (popover_item_t){.label = "lyrics_text_smaller", .action = lyrics_opts_pick, .user = (void *)(intptr_t)-1};
+	// Only the steps there are: at the largest size there is no "larger" to
+	// tap and find that nothing happens.
+	lyrics_font(); // reads the stored size
+	if (lyrics_text_size < LYRICS_SIZES - 1) {
+		items[n++] = (popover_item_t){.label = "lyrics_text_larger", .action = lyrics_opts_pick, .user = (void *)(intptr_t)1};
+	}
+	if (lyrics_text_size > 0) {
+		items[n++] = (popover_item_t){.label = "lyrics_text_smaller", .action = lyrics_opts_pick, .user = (void *)(intptr_t)-1};
+	}
 	if (lyrics_cur.synced) {
 		// Tags, not raw strings, so the language files can say them.
 		items[n++] = (popover_item_t){.label = "lyrics_sooner_05", .action = lyrics_opts_pick, .user = (void *)(intptr_t)50};
@@ -2567,7 +2911,7 @@ static void lyrics_opts_menu(void) {
 		items[n++] = (popover_item_t){.label = "lyrics_later_05", .action = lyrics_opts_pick, .user = (void *)(intptr_t)-50};
 		items[n++] = (popover_item_t){.label = timing, .action = lyrics_opts_pick, .user = (void *)(intptr_t)0};
 	}
-	popover_show(lyrics_opts_btn, items, n);
+	popover_show(anchor, items, n);
 }
 
 static void lyrics_opts_cb(lv_event_t *e) {
@@ -2699,6 +3043,8 @@ static void lyrics_bg_arrived(void *user) {
 		cover_free(&lyrics_screen_pic);
 		lyrics_screen_pic = job->out;
 		lyrics_screen_pic.dsc.data = lyrics_screen_pic.pixels; // struct moved, buffer didn't
+		tnp_cover_sync();
+	ntp_cover_sync();
 		if (lyrics_progress > 0) {
 			lyrics_look(true);
 		}
@@ -2722,6 +3068,8 @@ static void *lyrics_bg_worker(void *arg) {
 // Drops the blur that belongs to the sleeve going away, and Studio's look
 // with it while the words are up.
 static void lyrics_bg_forget(void) {
+	tnp_cover_drop();
+	ntp_cover_drop();
 	lyrics_bg_generation++;
 	if (lyrics_look_on && !layout_studio_now) {
 		lyrics_look(false);
@@ -3226,6 +3574,9 @@ static void apply_custom_art_layout(void) {
 			lv_obj_set_parent(cover_placeholder_icon, cover_panel);
 			lv_obj_center(cover_placeholder_icon);
 		}
+		cover_base_scale = LV_SCALE_NONE;
+		art_base_box = 0;
+		pause_visuals_apply(pause_progress);
 		return;
 	}
 
@@ -3245,6 +3596,9 @@ static void apply_custom_art_layout(void) {
 	int inner_box = box - 2 * border_px;
 	uint32_t scale = cover_box_w > 0 ? (uint32_t)((inner_box * 256 + cover_box_w / 2) / cover_box_w) : LV_SCALE_NONE;
 	lv_image_set_scale(cover_img, scale);
+	cover_base_scale = scale;
+	art_base_box = box;
+	art_base_top = top_y;
 	lv_image_set_rotation(cover_img, 0);
 	lv_obj_center(cover_img);
 	if (cover_placeholder_icon) {
@@ -3257,9 +3611,14 @@ static void apply_custom_art_layout(void) {
 		lv_obj_set_style_bg_color(carousel_next_frame, theme()->surface, 0);
 		lv_obj_set_hidden(carousel_prev_frame, false);
 		lv_obj_set_hidden(carousel_next_frame, false);
+		// Where the words have them now (see lyrics_progress_apply).
+		int32_t aside = -(int32_t)cover_box_w * lyrics_progress / LYRICS_FULL * 2;
+		lyrics_shift(carousel_prev_frame, aside);
+		lyrics_shift(carousel_next_frame, aside);
 		lv_obj_move_foreground(art_frame);
 		carousel_refresh_sides();
 	}
+	pause_visuals_apply(pause_progress);
 }
 
 // Moves the pieces between the two arrangements.
@@ -3730,6 +4089,7 @@ static void reload_cover_with_fade(const char *filepath) {
 	}
 	snprintf(cover_fade_path, sizeof(cover_fade_path), "%s", filepath ? filepath : "");
 	cover_fade_pending = true;
+	cover_drift_out(cover_img);
 	lv_anim_delete(cover_img, cover_opa_anim_cb);
 	lv_anim_t a;
 	lv_anim_init(&a);
@@ -3752,6 +4112,7 @@ static void cover_pulse_same_art(void) {
 		lv_obj_is_hidden(cover_img)) {
 		return;
 	}
+	cover_drift_out(cover_img);
 	lv_anim_delete(cover_img, cover_opa_anim_cb);
 	lv_anim_t a;
 	lv_anim_init(&a);
@@ -3914,6 +4275,8 @@ static void apply_cover_result(void) {
 		studio_refresh_cover();
 	}
 	// No artwork: the placeholder is already showing.
+	tnp_cover_sync();
+	ntp_cover_sync();
 
 	prefetch_next_cover();
 }
@@ -3955,11 +4318,14 @@ static void player_refresh_theme(void) {
 		return;
 
 	static bool prev_dark = true;
+	static bool prev_light_sleeve = false;
 	static uint32_t prev_bg = 0;
 	lv_color_t bg = theme()->screen_bg;
 	uint32_t cur_bg = ((uint32_t)bg.red << 16) | ((uint32_t)bg.green << 8) | bg.blue;
-	bool palette_changed = (prev_dark != theme()->dark) || (prev_bg != cur_bg);
+	bool palette_changed = (prev_dark != theme()->dark) || (prev_bg != cur_bg) ||
+						   (prev_light_sleeve != player_light_sleeve());
 	prev_dark = theme()->dark;
+	prev_light_sleeve = player_light_sleeve();
 	prev_bg = cur_bg;
 
 	if (studio_box) {
@@ -3969,9 +4335,10 @@ static void player_refresh_theme(void) {
 	lv_obj_set_style_bg_color(cover_panel, theme()->cover_bg, 0);
 	lv_obj_set_style_image_recolor(cover_placeholder_icon, theme()->text_secondary, 0);
 	apply_custom_art_layout();
-	// The backdrop over a loaded cover is always the dark treatment -- same
-	// look in both themes; only the no-cover panel follows the theme.
-	cover_set_backdrop_light(false);
+	// The backdrop over a loaded cover is the dark treatment in both themes;
+	// only the no-cover panel follows the theme. The one exception is the
+	// text look's page in a light skin (player_light_sleeve()).
+	cover_set_backdrop_light(player_light_sleeve());
 	lv_obj_set_style_bg_color(progress_slider, chrome_accent(), LV_PART_INDICATOR);
 	lv_obj_set_style_bg_color(progress_slider, chrome_accent(), LV_PART_KNOB);
 	set_over_cover(chrome_over_cover); // repaints the play disc for the new palette
@@ -3987,6 +4354,8 @@ static void player_refresh_theme(void) {
 	if (lyrics_pane) {
 		lyrics_look(lyrics_look_on); // the words in the new theme's colours
 	}
+	tnp_ensure(); // the text look's own page, put up or taken down with the look
+	ntp_ensure(); // likewise the Nothing skin's turntable
 }
 
 static void update_qobuz_badge(void);
@@ -4278,6 +4647,8 @@ static void update_fav_button(void) {
 		lv_obj_set_style_image_recolor(fav_btn_icon, layout_alt_now ? alt_ink() : lv_color_make(150, 150, 150), 0);
 	}
 	lv_obj_set_style_image_recolor_opa(fav_btn_icon, LV_OPA_COVER, 0);
+	tnp_sync_buttons();
+	ntp_sync_buttons();
 }
 
 // The outcome of a Qobuz star, from the qobuzsync worker. Success says
@@ -4599,6 +4970,8 @@ static void update_repeat_button(void) {
 	lv_image_set_src(repeat_btn_icon, icon);
 	lv_obj_set_style_image_recolor(repeat_btn_icon, color, 0);
 	lv_obj_set_style_image_recolor_opa(repeat_btn_icon, LV_OPA_COVER, 0);
+	tnp_sync_buttons();
+	ntp_sync_buttons();
 }
 
 // Called when the current track finished on its own: advances the folder queue
@@ -4835,6 +5208,7 @@ static bool live_step(int step) {
 }
 
 void player_screen_prev(void) {
+	cover_skip_dir = -1;
 	if (live_step(-1)) {
 		return;
 	}
@@ -4867,6 +5241,7 @@ void player_screen_prev(void) {
 }
 
 void player_screen_next(void) {
+	cover_skip_dir = 1;
 	if (live_step(1)) {
 		return;
 	}
@@ -4950,6 +5325,7 @@ void player_key_play_pause(void) {
 }
 
 void player_key_next(void) {
+	cover_skip_dir = 1;
 	if (live_step(1)) {
 		return;
 	}
@@ -4982,6 +5358,7 @@ void player_key_next(void) {
 }
 
 void player_key_prev(void) {
+	cover_skip_dir = -1;
 	if (live_step(-1)) {
 		return;
 	}
@@ -5279,12 +5656,22 @@ static void smooth_timer_cb(lv_timer_t *timer) {
 		seconds = view_start + view_length; // the poll will say what happens next
 	}
 
+	// Told only when the knob would land on another pixel. The scale has a
+	// thousand steps on a bar about a third as many pixels wide, and every
+	// value given redraws the whole strip of the bar over the blurred picture:
+	// three redraws in four changed nothing on the panel.
 	int value = view_value(seconds);
-	if (value != lv_slider_get_value(progress_slider)) {
-		lv_slider_set_value(progress_slider, value, LV_ANIM_OFF);
+	int shown = lv_slider_get_value(progress_slider);
+	if (value != shown) {
+		int32_t w = lv_obj_get_content_width(progress_slider);
+		if (w <= 0 || (int64_t)value * w / 1000 != (int64_t)shown * w / 1000) {
+			lv_slider_set_value(progress_slider, value, LV_ANIM_OFF);
+		}
 	}
 	wave_preview(seconds);
 	lyrics_follow(seconds);
+	tnp_smooth(seconds);
+	ntp_smooth(seconds);
 }
 
 static void progress_slider_timer_cb(lv_timer_t *timer) {
@@ -5614,6 +6001,121 @@ static void sheet_anim_x_cb(void *obj, int32_t value) {
 	back_btn_translate(value >= sheet_width ? 0 : value);
 }
 
+// --- The sheet's slide, as pictures (Smooth animations on) ------------------
+//
+// Sliding the real sheet over the real page makes LVGL draw both of them in
+// full for every frame of the slide: the artwork, the blurred backdrop, every
+// label of the player and of the page under it. On the AP80 that is a handful
+// of frames for the whole slide. So, with the switch on, both are drawn once
+// into a picture each, the pictures slide (a plain copy per frame), and the
+// sheet and the page wait off screen until the slide lands, where they are put
+// back exactly as the pictures showed them.
+static lv_obj_t *proxy_page_img, *proxy_sheet_img;
+static lv_draw_buf_t *proxy_page_buf, *proxy_sheet_buf;
+static lv_obj_t *proxy_page;
+static int32_t proxy_target;
+static bool proxy_then_hidden_cb; // run sheet_hidden_anim_ready_cb when it lands
+
+static void sheet_hidden_anim_ready_cb(lv_anim_t *a);
+
+static void proxy_x_cb(void *obj, int32_t value) {
+	lv_obj_set_x((lv_obj_t *)obj, (int)value);
+	back_btn_translate(value >= sheet_width ? 0 : value);
+}
+
+static void sheet_proxy_finish(void) {
+	if (!proxy_sheet_img) {
+		return;
+	}
+	lv_anim_delete(proxy_sheet_img, proxy_x_cb);
+	lv_obj_delete(proxy_sheet_img);
+	proxy_sheet_img = NULL;
+	if (proxy_page_img) {
+		lv_obj_delete(proxy_page_img);
+		proxy_page_img = NULL;
+	}
+	if (proxy_sheet_buf) {
+		lv_draw_buf_destroy(proxy_sheet_buf);
+		proxy_sheet_buf = NULL;
+	}
+	if (proxy_page_buf) {
+		lv_draw_buf_destroy(proxy_page_buf);
+		proxy_page_buf = NULL;
+	}
+	if (proxy_page && gui_obj_alive(proxy_page)) {
+		lv_obj_set_x(proxy_page, 0);
+	}
+	proxy_page = NULL;
+	lv_obj_set_x(player_screen, proxy_target);
+	back_btn_translate(proxy_target >= sheet_width ? 0 : proxy_target);
+	if (proxy_then_hidden_cb) {
+		proxy_then_hidden_cb = false;
+		sheet_hidden_anim_ready_cb(NULL);
+	}
+}
+
+static void proxy_done_cb(lv_anim_t *a) {
+	(void)a;
+	sheet_proxy_finish();
+}
+
+// Starts the pictured slide from where the sheet is to `to`. False when it
+// cannot (switch off, no memory): the caller slides the real sheet.
+static bool sheet_proxy_start(int32_t to, bool then_hidden_cb) {
+	sheet_proxy_finish();
+	if (!motion_enabled()) {
+		return false;
+	}
+	lv_obj_t *page = lv_screen_active();
+	motion_page_settle(page);
+	int32_t from = lv_obj_get_x(player_screen);
+	if (from == to) {
+		return false;
+	}
+
+	lv_obj_update_layout(player_screen);
+	lv_obj_update_layout(page);
+	proxy_sheet_buf = lv_snapshot_take(player_screen, LV_COLOR_FORMAT_RGB565);
+	proxy_page_buf = proxy_sheet_buf ? lv_snapshot_take(page, LV_COLOR_FORMAT_RGB565) : NULL;
+	if (!proxy_sheet_buf || !proxy_page_buf) {
+		if (proxy_sheet_buf) {
+			lv_draw_buf_destroy(proxy_sheet_buf);
+			proxy_sheet_buf = NULL;
+		}
+		return false;
+	}
+
+	// Both under the status bar and the chevron, like the sheet itself.
+	proxy_page_img = lv_image_create(lv_layer_top());
+	lv_image_set_src(proxy_page_img, proxy_page_buf);
+	lv_obj_set_clickable(proxy_page_img, false);
+	lv_obj_set_pos(proxy_page_img, 0, 0);
+	lv_obj_move_to_index(proxy_page_img, 0);
+
+	proxy_sheet_img = lv_image_create(lv_layer_top());
+	lv_image_set_src(proxy_sheet_img, proxy_sheet_buf);
+	lv_obj_set_clickable(proxy_sheet_img, false);
+	lv_obj_set_pos(proxy_sheet_img, from, 0);
+	lv_obj_move_to_index(proxy_sheet_img, 1);
+
+	proxy_page = page;
+	proxy_target = to;
+	proxy_then_hidden_cb = then_hidden_cb;
+	lv_obj_set_x(page, 2 * sheet_width);
+	lv_obj_set_x(player_screen, 2 * sheet_width);
+
+	lv_anim_t a;
+	lv_anim_init(&a);
+	lv_anim_set_var(&a, proxy_sheet_img);
+	lv_anim_set_exec_cb(&a, proxy_x_cb);
+	lv_anim_set_values(&a, from, to);
+	lv_anim_set_duration(&a, SHEET_ANIM_MS);
+	lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+	lv_anim_set_completed_cb(&a, proxy_done_cb);
+	lv_anim_start(&a);
+	return true;
+}
+
 // Moves the sheet to `x` (0 = fully open, sheet_width = fully out of the way).
 static void sheet_move_to(int x, bool animate) {
 	if (x < 0) {
@@ -5628,10 +6130,15 @@ static void sheet_move_to(int x, bool animate) {
 	// believes it is open -- the page underneath showing, no status bar, and no
 	// way back to the player.
 	lv_anim_delete(player_screen, sheet_anim_x_cb);
+	sheet_proxy_finish();
 
 	if (!animate) {
 		lv_obj_set_x(player_screen, x);
 		back_btn_translate(x >= sheet_width ? 0 : x);
+		return;
+	}
+
+	if (sheet_proxy_start(x, false)) {
 		return;
 	}
 
@@ -5709,6 +6216,10 @@ void player_sheet_open(bool animate) {
 		return;
 	}
 
+	// Opened from nothing (a tap, a key) and not let go half way across by a
+	// finger: the text look's page arrives in its own way then.
+	bool from_rest = animate && (lv_obj_is_hidden(player_screen) || lv_obj_get_x(player_screen) >= sheet_width);
+
 	if (!sheet_open) {
 		// Remember the opener: leaving the player must always land back here,
 		// whatever the pages under the sheet did in the meantime.
@@ -5735,6 +6246,13 @@ void player_sheet_open(bool animate) {
 		topbar_set_hidden(true);
 	}
 
+	ntp_ensure();
+	tnp_ensure();
+	if (tnp_on() && from_rest && motion_enabled()) {
+		sheet_move_to(0, false);
+		tnp_enter();
+		return;
+	}
 	sheet_move_to(0, animate);
 }
 
@@ -5752,6 +6270,8 @@ static void sheet_hidden_anim_ready_cb(lv_anim_t *a) {
 void player_sheet_close(bool animate) {
 	bool was_open = sheet_open;
 	sheet_open = false;
+	tnp_closed();
+	ntp_closed();
 	smooth_timer_sync();
 	back_btn_player_mode(false);
 	lyrics_screen_hold_update();
@@ -5769,11 +6289,18 @@ void player_sheet_close(bool animate) {
 	// tells it to look at its list again.
 	medialist_refresh_visible();
 
+	sheet_proxy_finish();
 	if (!animate) {
+		lv_anim_delete(player_screen, sheet_anim_x_cb);
 		lv_obj_set_x(player_screen, sheet_width);
 		back_btn_translate(0);
 		lv_obj_set_hidden(player_screen, true);
 		back_btn_sync_visibility();
+		return;
+	}
+
+	lv_anim_delete(player_screen, sheet_anim_x_cb);
+	if (sheet_proxy_start(sheet_width, true)) {
 		return;
 	}
 
@@ -5952,6 +6479,10 @@ void player_sheet_attach_drag(lv_obj_t *obj, bool opening) {
 	lv_obj_add_event_cb(obj, sheet_drag_cb, LV_EVENT_RELEASED, (void *)(uintptr_t)opening);
 	lv_obj_add_event_cb(obj, sheet_drag_cb, LV_EVENT_PRESS_LOST, (void *)(uintptr_t)opening);
 }
+
+#include "src/gui/nowplaying/textplayer.inc"
+#include "src/gui/nowplaying/turntable.inc"
+static bool ntp_page_on(void) { return ntp_root != NULL; }
 
 // Builds the player sheet: artwork, controls and the poll that drives them.
 void player_init(gui_config_t *cfg) {
@@ -6646,9 +7177,10 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_add_event_cb(panel_edge, panel_edge_drag_cb, LV_EVENT_PRESS_LOST, NULL);
 	lv_obj_move_foreground(panel_edge);
 
-	// The backdrop over a loaded cover is always the dark treatment -- same
-	// look in both themes; only the no-cover panel follows the theme.
-	cover_set_backdrop_light(false);
+	// The backdrop over a loaded cover is the dark treatment in both themes;
+	// only the no-cover panel follows the theme. The one exception is the
+	// text look's page in a light skin (player_light_sleeve()).
+	cover_set_backdrop_light(player_light_sleeve());
 
 	// The status bar over the player, as it was left.
 	bar_height = (int)cfg->top_bar_height;
@@ -6684,6 +7216,8 @@ void player_init(gui_config_t *cfg) {
 	apply_player_visual_style();
 
 	theme_register_refresh(player_refresh_theme);
+	tnp_ensure();
+	ntp_ensure();
 }
 
 

@@ -1,3 +1,4 @@
+#include "src/system/device/power.h"
 #include "audiobookshelfpage.h"
 #include "audiobookshelfdetail.h"
 #include "audiobookshelfprofiles.h"
@@ -1669,6 +1670,7 @@ void audiobookshelfpage_init(gui_config_t *cfg) {
 	queue_watch_busy = abs_download_busy();
 	downloads_badge_dirty = true; // count whatever the last session left behind
 	queue_watch_timer = lv_timer_create(queue_watch_cb, 500, NULL);
+	power_slow_in_standby(queue_watch_timer, 2000); // a badge nobody can see
 }
 
 // ---------------------------------------------------------------------------

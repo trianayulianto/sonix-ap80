@@ -30,14 +30,24 @@ lv_obj_t *gearboyplay_screen;
 // The panel is 480 wide and 720 (R3 Pro II) or 800 (R1) tall. The game screen
 // takes the first 432 rows at 3x; the controls take the rest.
 //
+// The AP80 is 360x640. There the picture takes the full width (360x324, see
+// gearboy_set_panel_width) and everything below is the 480 layout scaled by
+// 360/480 = 3/4: L() turns a 480-panel pixel into this panel's. The vertical
+// positions of the controls are measured from the bottom of the picture, so
+// they follow it down or up.
+//
 // D-pad on the left, A/B on the right and diagonal with A higher. The sizes are
 // in pixels because the same rectangles go to gbinput, which works in screen
 // coordinates. The D-pad and A/B sit at the same place on both panels; the rows
 // below them, where there are any, hold Select and Start (see PILL_).
 
 #define SCREEN_TOP 0
-#define GAME_W GEARBOY_SCREEN_W // 480
-#define GAME_H GEARBOY_SCREEN_H // 432
+#define GAME_W GEARBOY_SCREEN_W // 480, or the panel width
+#define GAME_H GEARBOY_SCREEN_H // 432, or 324 on the AP80
+
+// Layout scale: lay_num/480. 480 on the 480 panels, so L(v) == v there.
+static int lay_num = 480;
+#define L(v) ((v) * lay_num / 480)
 
 // The panel the layout below is drawn for; a taller one has spare rows at the bottom.
 #define PANEL_H_REF 720
@@ -49,9 +59,9 @@ lv_obj_t *gearboyplay_screen;
 //
 // 220 pixels a side, so the left thumb of a hand holding the device can find it
 // without looking.
-#define DPAD_X0 20
-#define DPAD_Y0 466
-#define DPAD_SIZE 220
+#define DPAD_X0 L(20)
+#define DPAD_Y0 (GAME_H + L(34))
+#define DPAD_SIZE L(220)
 #define DPAD_CELL (DPAD_SIZE / 3)
 #define DPAD_CX (DPAD_X0 + DPAD_SIZE / 2)
 #define DPAD_CY (DPAD_Y0 + DPAD_SIZE / 2)
@@ -59,24 +69,24 @@ lv_obj_t *gearboyplay_screen;
 // A and B, diagonal as on the real machine. The rectangle is both the drawing
 // and the touch area: 110 pixels, already wider than a fingertip, and growing
 // the area past the drawing would make the two buttons touch.
-#define BTN_SIZE 110
-#define A_X 352
-#define A_Y 450
-#define B_X 300
-#define B_Y 592
+#define BTN_SIZE L(110)
+#define A_X L(352)
+#define A_Y (GAME_H + L(18))
+#define B_X L(300)
+#define B_Y (GAME_H + L(160))
 
 // Select and Start: two drawn pills in a row under the D-pad and A/B when the
 // panel has PILL_ROW_NEEDS rows (the R1), otherwise two invisible rectangles in
 // the bottom corners of the picture (the R3 Pro II).
-#define CORNER_W 110
-#define CORNER_H 60
+#define CORNER_W L(110)
+#define CORNER_H L(60)
 #define CORNER_Y (GAME_H - CORNER_H)
 
-#define PILL_W 150
-#define PILL_H 52
-#define PILL_GAP 40 // between the two
-#define PILL_TOP_GAP 16 // clear of B, the lowest of the round buttons
-#define PILL_BOTTOM_GAP 24 // clear of the bottom edge
+#define PILL_W L(150)
+#define PILL_H L(52)
+#define PILL_GAP L(40) // between the two
+#define PILL_TOP_GAP L(16) // clear of B, the lowest of the round buttons
+#define PILL_BOTTOM_GAP L(24) // clear of the bottom edge
 #define PILL_X0 ((GAME_W - 2 * PILL_W - PILL_GAP) / 2)
 
 // The lowest pixel the D-pad and A/B reach.
@@ -94,8 +104,8 @@ lv_obj_t *gearboyplay_screen;
 //
 // The middle because it is the only part of the picture a playing hand never
 // rests on.
-#define MENU_W 240
-#define MENU_H 200
+#define MENU_W L(240)
+#define MENU_H L(200)
 #define MENU_X ((GAME_W - MENU_W) / 2)
 #define MENU_Y (SCREEN_TOP + (GAME_H - MENU_H) / 2)
 
@@ -328,7 +338,7 @@ static void build_dpad(lv_obj_t *parent) {
 	lv_obj_set_pos(v, DPAD_CX - DPAD_CELL / 2, DPAD_Y0);
 	lv_obj_set_style_bg_color(v, body, 0);
 	lv_obj_set_style_bg_opa(v, LV_OPA_COVER, 0);
-	lv_obj_set_style_radius(v, 16, 0);
+	lv_obj_set_style_radius(v, L(16), 0);
 
 	lv_obj_t *h = lv_obj_create(parent);
 	lv_obj_remove_style_all(h);
@@ -336,10 +346,10 @@ static void build_dpad(lv_obj_t *parent) {
 	lv_obj_set_pos(h, DPAD_X0, DPAD_CY - DPAD_CELL / 2);
 	lv_obj_set_style_bg_color(h, body, 0);
 	lv_obj_set_style_bg_opa(h, LV_OPA_COVER, 0);
-	lv_obj_set_style_radius(h, 16, 0);
+	lv_obj_set_style_radius(h, L(16), 0);
 
 	// The hub in the middle, as on the real D-pad.
-	const int hub = 38;
+	const int hub = L(38);
 	lv_obj_t *dot = lv_obj_create(parent);
 	lv_obj_remove_style_all(dot);
 	lv_obj_set_size(dot, hub, hub);
@@ -362,7 +372,7 @@ static void build_button(lv_obj_t *parent, int x, int y, const char *label, uint
 	// only two letters looked at while playing.
 	lv_obj_t *text = lv_label_create(o);
 	lv_label_set_text(text, label);
-	lv_obj_set_style_text_font(text, &font_ui_36_bold, 0);
+	lv_obj_set_style_text_font(text, lay_num < 480 ? &font_ui_24_bold : &font_ui_36_bold, 0);
 	lv_obj_set_style_text_color(text, lv_color_white(), 0);
 	lv_obj_center(text);
 
@@ -382,7 +392,7 @@ static void build_pill(lv_obj_t *parent, int x, const char *label, uint16_t key)
 
 	lv_obj_t *text = lv_label_create(o);
 	lv_label_set_text(text, label);
-	lv_obj_set_style_text_font(text, &font_ui_18, 0);
+	lv_obj_set_style_text_font(text, lay_num < 480 ? &font_ui_16 : &font_ui_18, 0);
 	lv_obj_set_style_text_color(text, lv_color_make(190, 190, 195), 0);
 	lv_obj_center(text);
 
@@ -553,7 +563,7 @@ static void build_menu(void) {
 	lv_obj_add_event_cb(menu_layer, menu_dismiss_cb, LV_EVENT_CLICKED, NULL);
 
 	lv_obj_t *card = lv_obj_create(menu_layer);
-	lv_obj_set_size(card, 360, LV_SIZE_CONTENT);
+	lv_obj_set_size(card, GAME_W >= 400 ? 360 : GAME_W - 40, LV_SIZE_CONTENT);
 	lv_obj_center(card);
 	lv_obj_add_style(card, &theme_style_screen, 0);
 	lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
@@ -823,6 +833,9 @@ static void refresh_theme(void) {
 }
 
 void gearboyplay_init(gui_config_t *cfg) {
+	// The picture size first: every position below hangs off it.
+	gearboy_set_panel_width((int)cfg->screen_width);
+	lay_num = cfg->screen_width < 480 ? (int)cfg->screen_width : 480;
 	panel_h = (int)cfg->screen_height;
 	pill_row = panel_h >= PILL_ROW_NEEDS;
 	pill_y = panel_h - PILL_BOTTOM_GAP - PILL_H;

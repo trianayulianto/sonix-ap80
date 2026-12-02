@@ -14,6 +14,7 @@
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
+#include "src/gui/shell/toast.h"
 #include "src/system/core/config.h"
 #include "src/system/device/factoryreset.h"
 #include "src/system/audio/headset.h"
@@ -22,6 +23,7 @@
 #include "src/system/device/power.h"
 #include "src/system/device/sonixpkg.h"
 #include "src/system/device/sysinfo.h"
+#include "src/system/device/usb.h"
 #include "src/system/device/system.h"
 
 lv_obj_t *systempage_screen;
@@ -250,6 +252,7 @@ static void build_sysinfo_page(gui_config_t *cfg) {
 	lv_obj_set_width(sd_card, lv_pct(100));
 	lv_obj_set_height(sd_card, 116);
 	lv_obj_add_style(sd_card, &theme_style_card, 0);
+	theme_flat_row(sd_card);
 	lv_obj_set_style_radius(sd_card, 12, 0);
 	lv_obj_set_style_border_width(sd_card, 0, 0);
 	lv_obj_set_style_shadow_width(sd_card, 0, 0);
@@ -310,12 +313,53 @@ static void build_sysinfo_page(gui_config_t *cfg) {
 
 static lv_obj_t *boot_direct_switch;
 
+static lv_timer_t *boot_direct_wait;
+static bool boot_direct_wanted;
+
+// The card is with the computer (USB disk mode): Sonix has unmounted it, so
+// the file cannot be written yet. Done here as soon as the card is back.
+static void boot_direct_wait_cb(lv_timer_t *t) {
+	if (usb_storage_active()) {
+		return;
+	}
+	lv_timer_delete(t);
+	boot_direct_wait = NULL;
+	bool ok = bootdirect_set(boot_direct_wanted);
+	printf("bootdirect: card is back from the computer, switched %s %s\n", boot_direct_wanted ? "on" : "off",
+		   ok ? "now" : "FAILED");
+	if (boot_direct_switch) {
+		if (bootdirect_enabled()) {
+			lv_obj_add_state(boot_direct_switch, LV_STATE_CHECKED);
+		} else {
+			lv_obj_remove_state(boot_direct_switch, LV_STATE_CHECKED);
+		}
+	}
+}
+
 static void boot_direct_cb(lv_event_t *e) {
 	(void)e;
 	bool on = lv_obj_has_state(boot_direct_switch, LV_STATE_CHECKED);
 	printf("bootdirect: switch tapped, now %s\n", on ? "on" : "off");
+	if (usb_storage_active()) {
+		// Keep the switch where it was put and write the file later.
+		printf("bootdirect: card is shared with the computer over USB, waiting for it\n");
+		boot_direct_wanted = on;
+		if (!boot_direct_wait) {
+			boot_direct_wait = lv_timer_create(boot_direct_wait_cb, 1000, NULL);
+		}
+		toast_plain(tr("system_boot_direct_later"));
+		return;
+	}
+	if (boot_direct_wait) {
+		lv_timer_delete(boot_direct_wait);
+		boot_direct_wait = NULL;
+	}
 	if (!bootdirect_set(on)) {
-		// The card refused (read-only, full): show what is really there.
+		// The card refused (read-only, full): say why, and show what is
+		// really there instead of a switch that silently jumps back.
+		char text[256];
+		snprintf(text, sizeof(text), tr("system_boot_direct_failed"), bootdirect_last_error());
+		toast_error(text);
 		if (bootdirect_enabled()) {
 			lv_obj_add_state(boot_direct_switch, LV_STATE_CHECKED);
 		} else {
@@ -342,16 +386,16 @@ void systempage_init(gui_config_t *cfg) {
 			lv_obj_add_state(auto_switch, LV_STATE_CHECKED);
 		}
 		// Skipping the boot menu: a file on the card that the boot menu reads
-		// (bootdirect.h). With a boot menu too old to read it the switch is
-		// shown switched off and greyed, and the note says what is missing.
+		// (bootdirect.h). With a boot menu too old to read it the note says
+		// what is missing.
 		if (bootdirect_applies()) {
 			bool supported = bootdirect_supported();
 			settingsrow_toggle(container, "system_boot_direct", &boot_direct_switch, boot_direct_cb);
-			if (supported && bootdirect_enabled()) {
+			// Never greyed out: a check that guessed wrong left the switch
+			// stuck off with no way to turn it on. The note says when the
+			// boot menu looks too old, and the file does no harm then.
+			if (bootdirect_enabled()) {
 				lv_obj_add_state(boot_direct_switch, LV_STATE_CHECKED);
-			}
-			if (!supported) {
-				lv_obj_add_state(boot_direct_switch, LV_STATE_DISABLED);
 			}
 			lv_obj_t *note = lv_label_create(container);
 			lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);

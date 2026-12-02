@@ -13,4 +13,7 @@ extern lv_obj_t *appearance_screen;
 
 void appearance_init(gui_config_t *cfg);
 
+// flags[i]: whether skin i brings a whole look (icons or font of its name).
+void appearance_skins_whole_look(bool *flags, int n);
+
 #endif /* APPEARANCE_H */

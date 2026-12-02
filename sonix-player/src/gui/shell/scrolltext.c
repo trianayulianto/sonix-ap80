@@ -545,9 +545,21 @@ void scrolltext_set(lv_obj_t *label, const char *text) {
 // the player's title would -- a price worth paying for rows.
 // ---------------------------------------------------------------------------
 
-static void auto_park(lv_obj_t *label) { lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP); }
+// A label of scrolltext_auto_lines() that is standing in lines just now: the
+// parking leaves it alone.
+#define AUTO_STILL LV_OBJ_FLAG_USER_2
 
-static void auto_unpark(lv_obj_t *label) { lv_label_set_long_mode(label, LV_LABEL_LONG_SCROLL_CIRCULAR); }
+static void auto_park(lv_obj_t *label) {
+	if (!lv_obj_has_flag(label, AUTO_STILL)) {
+		lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+	}
+}
+
+static void auto_unpark(lv_obj_t *label) {
+	if (!lv_obj_has_flag(label, AUTO_STILL)) {
+		lv_label_set_long_mode(label, LV_LABEL_LONG_SCROLL_CIRCULAR);
+	}
+}
 
 void scrolltext_auto(lv_obj_t *label) {
 	if (!label) {
@@ -558,4 +570,23 @@ void scrolltext_auto(lv_obj_t *label) {
 	lv_obj_set_style_anim(label, &scroll_template, LV_PART_MAIN);
 	lv_obj_set_style_anim_duration(label, lv_anim_speed_clamped(SCROLL_SPEED_PX_S, SCROLL_MIN_MS, 10000), 0);
 	animpark_watch(label, auto_park, auto_unpark);
+}
+
+void scrolltext_auto_lines(lv_obj_t *label, bool travel) {
+	if (!label) {
+		return;
+	}
+	bool travels = lv_obj_get_style_anim(label, LV_PART_MAIN) == &scroll_template && !lv_obj_has_flag(label, AUTO_STILL);
+	if (travel == travels) {
+		return;
+	}
+	if (travel) {
+		lv_obj_remove_flag(label, AUTO_STILL);
+		lv_obj_set_height(label, lv_font_get_line_height(lv_obj_get_style_text_font(label, LV_PART_MAIN)));
+		scrolltext_auto(label);
+	} else {
+		lv_obj_add_flag(label, AUTO_STILL);
+		lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+		lv_obj_set_height(label, LV_SIZE_CONTENT);
+	}
 }

@@ -1,3 +1,4 @@
+#include "src/system/device/power.h"
 #include "audiobookshelfdetail.h"
 
 #include <inttypes.h>
@@ -521,6 +522,9 @@ void audiobookshelfdetail_init(gui_config_t *cfg, const audiobookshelfdetail_del
 	int cover_max_h = cfg->screen_height - settingsrow_content_top(cfg) - 2 * cfg->padding;
 	if (cover_box_h > cover_max_h) cover_box_h = cover_max_h;
 	cover_timer = lv_timer_create(cover_poll_cb, 100, NULL);
+	// Only collects a picture for a page on screen: nothing to do in the dark,
+	// where it would otherwise wake the core ten times a second.
+	power_pause_in_standby(cover_timer);
 	detail_screen = lv_obj_create(NULL);
 	lv_obj_add_style(detail_screen, &theme_style_screen, 0);
 	content = settingsrow_page(detail_screen, cfg, "audiobookshelf_detail");

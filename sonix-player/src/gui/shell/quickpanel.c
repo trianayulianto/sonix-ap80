@@ -10,6 +10,7 @@
 #include "src/gui/shell/gui.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/settings/musicsettings.h"
+#include "src/gui/settings/powersettings.h"
 #include "src/gui/audio/peqpage.h"
 #include "src/gui/library/audiobooks.h"
 #include "src/gui/nowplaying/player.h"
@@ -51,6 +52,8 @@
 #include "src/system/remote/dlna.h"
 #include "src/system/remote/sonixlink.h"
 #include "src/system/net/wifi.h"
+#include "src/gui/shell/dotglyph.h"
+#include "src/gui/fonts/fonts.h"
 
 #define PANEL_ANIM_MS 180
 #define PANEL_POLL_MS 700
@@ -87,6 +90,35 @@ static int CIRCLE_BUTTON_GAP = 14;
 
 static lv_obj_t *veil;	// dims the page still showing while the sheet is part-way in
 static lv_obj_t *panel; // the full-screen sheet, parked above the top edge
+
+// Every glyph on the sheet goes through here: under the Not a Thing skin's
+// dotted control centre it is swapped for its dot-matrix copy (dotglyph.c),
+// otherwise for the glyph itself. Setting the same picture again is skipped,
+// so the poll does not repaint unchanged icons.
+static void qp_img_src(lv_obj_t *img, const void *src) {
+	const void *plain = dotglyph_original(src);
+	const void *want = theme_dot_panel() ? dotglyph_get(plain) : plain;
+	if (lv_image_get_src(img) != want) {
+		lv_image_set_src(img, want);
+	}
+}
+
+// Brings every picture on the sheet into the current look.
+static void qp_dot_sweep(lv_obj_t *obj) {
+	if (!obj) {
+		return;
+	}
+	if (lv_obj_check_type(obj, &lv_image_class)) {
+		const void *src = lv_image_get_src(obj);
+		if (src) {
+			qp_img_src(obj, src);
+		}
+	}
+	uint32_t n = lv_obj_get_child_count(obj);
+	for (uint32_t i = 0; i < n; i++) {
+		qp_dot_sweep(lv_obj_get_child(obj, (int32_t)i));
+	}
+}
 static lv_obj_t *brightness_slider;
 static lv_obj_t *mseb_btn, *eq_btn;
 static lv_obj_t *wifi_btn, *bt_btn;
@@ -103,6 +135,7 @@ static lv_obj_t *wifi_transfer_btn;
 static lv_obj_t *gapless_btn;
 static lv_obj_t *rockbox_btn;
 static lv_obj_t *bit_perfect_btn;
+static lv_obj_t *energy_saver_btn;
 
 // ---------------------------------------------------------------------------
 // Which buttons the panel carries, and where
@@ -139,6 +172,7 @@ static const char *const button_key[QP_BTN_COUNT] = {
 	[QP_BTN_GAPLESS] = "gapless",
 	[QP_BTN_ROCKBOX] = "rockbox",
 	[QP_BTN_BIT_PERFECT] = "bit_perfect",
+	[QP_BTN_ENERGY_SAVER] = "energy_saver",
 };
 
 static const char *const button_tag[QP_BTN_COUNT] = {
@@ -161,6 +195,7 @@ static const char *const button_tag[QP_BTN_COUNT] = {
 	// The page's own name, which no language translates.
 	[QP_BTN_ROCKBOX] = "Rockbox DSP",
 	[QP_BTN_BIT_PERFECT] = "musicsettings_bit_perfect",
+	[QP_BTN_ENERGY_SAVER] = "power_energy_saver",
 };
 
 static uint8_t slots[QP_SLOT_COUNT];  // the grid, QP_BTN_NONE where it is empty
@@ -288,7 +323,7 @@ static void refresh_repeat_icon(void) {
 		color = inactive;
 		break;
 	}
-	lv_image_set_src(np_repeat_icon, glyph);
+	qp_img_src(np_repeat_icon, glyph);
 	lv_obj_set_style_image_recolor(np_repeat_icon, color, 0);
 	lv_obj_set_style_image_recolor_opa(np_repeat_icon, LV_OPA_COVER, 0);
 }
@@ -321,7 +356,7 @@ static void refresh_now_playing_card(void) {
 	if (state.live && state.status == AUDIO_STATUS_PLAYING) {
 		glyph = &icon_stop;
 	}
-	lv_image_set_src(np_play_icon, glyph);
+	qp_img_src(np_play_icon, glyph);
 
 	bool station_steps = state.live && radio_can_step();
 
@@ -371,13 +406,13 @@ static void refresh_now_playing_card(void) {
 	int back = book ? audiobook_skip_back() : podcast ? podcast_skip_back() : 0;
 	int forward = book ? audiobook_skip_forward() : podcast ? podcast_skip_forward() : 0;
 	if (np_prev_icon) {
-		lv_image_set_src(np_prev_icon, !skips                       ? &icon_skip_back_large
+		qp_img_src(np_prev_icon, !skips                       ? &icon_skip_back_large
 									   : back == AUDIOBOOK_SKIP_HUGE ? &icon_prev_60
 									   : back == AUDIOBOOK_SKIP_LONG ? &icon_prev_30
 																	 : &icon_prev_10);
 	}
 	if (np_next_icon) {
-		lv_image_set_src(np_next_icon, !skips                          ? &icon_skip_forward_large
+		qp_img_src(np_next_icon, !skips                          ? &icon_skip_forward_large
 									   : forward == AUDIOBOOK_SKIP_HUGE ? &icon_next_60
 									   : forward == AUDIOBOOK_SKIP_LONG ? &icon_next_30
 																		: &icon_next_10);
@@ -440,7 +475,7 @@ static void refresh_now_playing_card(void) {
 	} else {
 		fav = state.current_file[0] && library_fav_contains(state.current_file);
 	}
-	lv_image_set_src(np_star_icon, fav ? &icon_star_filled : &icon_star);
+	qp_img_src(np_star_icon, fav ? &icon_star_filled : &icon_star);
 	lv_obj_set_style_image_recolor(np_star_icon, fav ? lv_color_make(246, 211, 45) : lv_color_make(150, 150, 150), 0);
 	lv_obj_set_style_image_recolor_opa(np_star_icon, LV_OPA_COVER, 0);
 
@@ -1193,6 +1228,8 @@ static lv_obj_t *button_widget(quickpanel_button_t which) {
 		return rockbox_btn;
 	case QP_BTN_BIT_PERFECT:
 		return bit_perfect_btn;
+	case QP_BTN_ENERGY_SAVER:
+		return energy_saver_btn;
 	default:
 		return NULL;
 	}
@@ -1411,6 +1448,8 @@ const lv_image_dsc_t *quickpanel_button_icon(quickpanel_button_t button) {
 		return &icon_rockbox_dsp_quick;
 	case QP_BTN_BIT_PERFECT:
 		return &icon_bit_perfect_quick;
+	case QP_BTN_ENERGY_SAVER:
+		return &icon_energy_saver_quick;
 	default:
 		return &icon_wifi;
 	}
@@ -1447,7 +1486,7 @@ static lv_obj_t *make_circle_button(lv_obj_t *parent, const lv_image_dsc_t *glyp
 	lv_obj_set_style_border_width(btn, 0, 0);
 
 	lv_obj_t *icon = lv_image_create(btn);
-	lv_image_set_src(icon, glyph);
+	qp_img_src(icon, glyph);
 	lv_obj_add_style(icon, &theme_style_icon, 0);
 	lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
 	lv_obj_center(icon);
@@ -1463,6 +1502,9 @@ static void circle_button_set_on(lv_obj_t *btn, bool on) {
 	}
 	lv_obj_t *icon = lv_obj_get_child(btn, 0);
 
+	// In the text look a control is a ring, filled only while it is on.
+	bool ring = theme_text_menu();
+	lv_obj_set_style_border_color(btn, on ? theme()->accent : theme()->text_primary, 0);
 	if (on) {
 		lv_obj_set_style_bg_color(btn, theme()->accent, 0);
 		lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
@@ -1471,7 +1513,11 @@ static void circle_button_set_on(lv_obj_t *btn, bool on) {
 		}
 	} else {
 		lv_obj_remove_local_style_prop(btn, LV_STYLE_BG_COLOR, 0);
-		lv_obj_remove_local_style_prop(btn, LV_STYLE_BG_OPA, 0);
+		if (ring) {
+			lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
+		} else {
+			lv_obj_remove_local_style_prop(btn, LV_STYLE_BG_OPA, 0);
+		}
 		if (icon) {
 			lv_obj_remove_local_style_prop(icon, LV_STYLE_IMAGE_RECOLOR, 0);
 		}
@@ -1500,6 +1546,7 @@ static void refresh_audio_buttons(void) {
 	circle_button_set_on(wifi_transfer_btn, wifitransfer_get_enabled());
 	circle_button_set_on(rockbox_btn, rbdsp_enabled());
 	circle_button_set_on(bit_perfect_btn, audio_get_bit_perfect());
+	circle_button_set_on(energy_saver_btn, power_energy_saver());
 
 	// Bit-perfect holds the effects off (musicsettings.c): their buttons are
 	// greyed out and take no touch, the press that opens their page included.
@@ -1516,7 +1563,7 @@ static void refresh_audio_buttons(void) {
 	if (gain_btn) {
 		lv_obj_t *icon = lv_obj_get_child(gain_btn, 0);
 		if (icon) {
-			lv_image_set_src(icon, high ? &icon_high_gain : &icon_low_gain);
+			qp_img_src(icon, high ? &icon_high_gain : &icon_low_gain);
 		}
 	}
 	circle_button_set_on(gain_btn, high);
@@ -1528,7 +1575,7 @@ static void refresh_audio_buttons(void) {
 	if (gapless_btn) {
 		lv_obj_t *icon = lv_obj_get_child(gapless_btn, 0);
 		if (icon) {
-			lv_image_set_src(icon, gapless ? &icon_gapless_on_quick : &icon_gapless_off_quick);
+			qp_img_src(icon, gapless ? &icon_gapless_on_quick : &icon_gapless_off_quick);
 		}
 	}
 	circle_button_set_on(gapless_btn, gapless);
@@ -1700,6 +1747,19 @@ static void bit_perfect_clicked_cb(lv_event_t *e) {
 		return;
 	}
 	musicsettings_set_bit_perfect(!audio_get_bit_perfect());
+	toggled();
+}
+
+// Energy Saver: the same switch as the one at the top of Settings > Power.
+static void energy_saver_clicked_cb(lv_event_t *e) {
+	(void)e;
+	if (long_press_consumed) {
+		long_press_consumed = false;
+		return;
+	}
+	config_set_bool("power", "energy_saver", !power_energy_saver());
+	config_save();
+	powersettings_apply();
 	toggled();
 }
 
@@ -2027,6 +2087,104 @@ static lv_obj_t *make_card(lv_obj_t *parent, int width, int height, int top_y) {
 	return card;
 }
 
+// The text look's control centre: no cards under the two halves, and rings
+// where the other looks have discs.
+// The dotted control centre's brightness bar: the track and its fill as a row
+// of dots, red up to the value. Drawn over the slider, whose own track and
+// fill are made see-through while the look is on; the knob stays.
+static void dot_slider_draw_cb(lv_event_t *e) {
+	if (!theme_dot_panel()) {
+		return;
+	}
+	lv_obj_t *slider = lv_event_get_target(e);
+	lv_layer_t *layer = lv_event_get_layer(e);
+	lv_area_t a;
+	lv_obj_get_coords(slider, &a);
+	int32_t w = lv_area_get_width(&a), h = lv_area_get_height(&a);
+	int32_t dot = h < 8 ? h : 8, pitch = 12;
+	int32_t count = (w - dot) / pitch + 1;
+	if (count < 2) {
+		return;
+	}
+	int32_t step = (w - dot) / (count - 1);
+	int32_t min = lv_slider_get_min_value(slider), max = lv_slider_get_max_value(slider);
+	int32_t val = lv_slider_get_value(slider);
+	int32_t lit_x = max > min ? (int32_t)((int64_t)(val - min) * (w - dot) / (max - min)) : w;
+	lv_draw_rect_dsc_t d;
+	lv_draw_rect_dsc_init(&d);
+	d.radius = LV_RADIUS_CIRCLE;
+	int32_t y = a.y1 + (h - dot) / 2;
+	for (int32_t i = 0; i < count; i++) {
+		int32_t x = a.x1 + i * step;
+		bool lit = i * step <= lit_x;
+		d.bg_color = lit ? theme()->accent : theme()->text_secondary;
+		d.bg_opa = lit ? LV_OPA_COVER : LV_OPA_50;
+		lv_area_t r = {x, y, x + dot - 1, y + dot - 1};
+		lv_draw_rect(layer, &d, &r);
+	}
+}
+
+// The title in the skin's dot face while the dotted look is on.
+static lv_font_t *dot_title_font(void) {
+	static lv_font_t *f;
+	if (!f) {
+		f = fonts_preview_open_bold("Nothing", 26);
+	}
+	return f;
+}
+
+static void dot_look_refresh(void) {
+	bool dots = theme_dot_panel();
+	qp_dot_sweep(panel);
+	if (np_title) {
+		const lv_font_t *f = dots && dot_title_font() ? dot_title_font() : &font_ui_26;
+		lv_obj_set_style_text_font(np_title, f, 0);
+		lv_obj_set_height(np_title, lv_font_get_line_height(f));
+	}
+	if (np_artist) {
+		if (dots) {
+			lv_obj_set_style_text_color(np_artist, theme()->accent, 0);
+		} else {
+			lv_obj_remove_local_style_prop(np_artist, LV_STYLE_TEXT_COLOR, 0);
+		}
+	}
+	if (brightness_slider) {
+		lv_obj_set_style_bg_opa(brightness_slider, dots ? LV_OPA_TRANSP : LV_OPA_40, LV_PART_MAIN);
+		lv_obj_set_style_bg_opa(brightness_slider, dots ? LV_OPA_TRANSP : LV_OPA_COVER, LV_PART_INDICATOR);
+		lv_obj_invalidate(brightness_slider);
+	}
+}
+
+static void look_refresh(void) {
+	bool text = theme_text_menu();
+	lv_obj_t *const cards[] = {controls_card, np_card};
+	for (size_t i = 0; i < sizeof(cards) / sizeof(cards[0]); i++) {
+		if (!cards[i]) {
+			continue;
+		}
+		if (text) {
+			lv_obj_set_style_bg_opa(cards[i], LV_OPA_TRANSP, 0);
+		} else {
+			lv_obj_remove_local_style_prop(cards[i], LV_STYLE_BG_OPA, 0);
+		}
+	}
+	for (int b = 0; b < QP_BTN_COUNT; b++) {
+		lv_obj_t *btn = button_widget((quickpanel_button_t)b);
+		if (!btn) {
+			continue;
+		}
+		lv_obj_set_style_border_width(btn, text ? 2 : 0, 0);
+		circle_button_set_on(btn, false); // those that are on are lit again below
+	}
+	if (np_play_btn) {
+		lv_obj_set_style_border_width(np_play_btn, text ? 2 : 0, 0);
+		lv_obj_set_style_border_color(np_play_btn, theme()->text_primary, 0);
+		lv_obj_set_style_bg_opa(np_play_btn, text ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+	}
+	refresh_audio_buttons();
+	dot_look_refresh();
+}
+
 void quickpanel_init(gui_config_t *cfg) {
 	panel_h = cfg->screen_height;
 
@@ -2207,6 +2365,12 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_add_event_cb(bit_perfect_btn, bit_perfect_clicked_cb, LV_EVENT_CLICKED, NULL);
 	lv_obj_add_event_cb(bit_perfect_btn, open_page_cb, LV_EVENT_LONG_PRESSED, musicsettings_screen);
 
+	// Energy Saver: tap for the switch, hold for the Power settings where it
+	// lives with its explanation.
+	energy_saver_btn = make_circle_button(row, &icon_energy_saver_quick);
+	lv_obj_add_event_cb(energy_saver_btn, energy_saver_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(energy_saver_btn, open_page_cb, LV_EVENT_LONG_PRESSED, powersettings_screen);
+
 	gapless_btn = make_circle_button(row, &icon_gapless_off_quick);
 	lv_obj_add_event_cb(gapless_btn, gapless_clicked_cb, LV_EVENT_CLICKED, NULL);
 	lv_obj_add_event_cb(gapless_btn, gapless_page_cb, LV_EVENT_LONG_PRESSED, NULL);
@@ -2228,7 +2392,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_flex_align(bright_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
 	lv_obj_t *sun = lv_image_create(bright_row);
-	lv_image_set_src(sun, &icon_sun);
+	qp_img_src(sun, &icon_sun);
 	lv_obj_add_style(sun, &theme_style_icon, 0);
 	lv_obj_set_style_image_recolor_opa(sun, LV_OPA_COVER, 0);
 
@@ -2250,6 +2414,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_style_shadow_color(brightness_slider, lv_color_black(), LV_PART_KNOB);
 	lv_obj_set_ext_click_area(brightness_slider, 28);
 	lv_obj_add_event_cb(brightness_slider, brightness_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+	lv_obj_add_event_cb(brightness_slider, dot_slider_draw_cb, LV_EVENT_DRAW_MAIN_BEGIN, NULL);
 	lv_obj_add_event_cb(brightness_slider, brightness_released_cb, LV_EVENT_RELEASED, NULL);
 
 	// The buttons past the eighth. A window outside the flex, starting where the
@@ -2370,7 +2535,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	np_star_icon = NULL; // really created further down, once the star button exists
 	lv_obj_t *prev_icon = lv_image_create(prev_btn);
 	np_prev_icon = prev_icon;
-	lv_image_set_src(prev_icon, &icon_skip_back_large);
+	qp_img_src(prev_icon, &icon_skip_back_large);
 	lv_obj_add_style(prev_icon, &theme_style_icon, 0);
 	lv_obj_set_style_image_recolor_opa(prev_icon, LV_OPA_COVER, 0);
 	lv_obj_center(prev_icon);
@@ -2394,7 +2559,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_style_opa(play_btn, LV_OPA_40, LV_STATE_DISABLED);
 	lv_obj_set_style_opa(next_btn, LV_OPA_40, LV_STATE_DISABLED);
 	np_next_icon = next_icon;
-	lv_image_set_src(next_icon, &icon_skip_forward_large);
+	qp_img_src(next_icon, &icon_skip_forward_large);
 	lv_obj_add_style(next_icon, &theme_style_icon, 0);
 	lv_obj_set_style_image_recolor_opa(next_icon, LV_OPA_COVER, 0);
 	lv_obj_center(next_icon);
@@ -2427,7 +2592,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_scrollable(close_btn, false);
 
 	lv_obj_t *hint = lv_image_create(close_btn);
-	lv_image_set_src(hint, &icon_control_center_line);
+	qp_img_src(hint, &icon_control_center_line);
 	lv_obj_add_style(hint, &theme_style_icon, 0);
 	lv_obj_set_style_image_opa(hint, LV_OPA_60, 0);
 	lv_obj_center(hint);
@@ -2444,4 +2609,7 @@ void quickpanel_init(gui_config_t *cfg) {
 
 	poll_timer = lv_timer_create(poll_cb, PANEL_POLL_MS, NULL);
 	lv_timer_pause(poll_timer);
+
+	theme_register_refresh(look_refresh);
+	look_refresh();
 }

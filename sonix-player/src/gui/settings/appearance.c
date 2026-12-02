@@ -14,6 +14,8 @@
 #include "src/gui/settings/wallpaperpage.h"
 #include "src/gui/shell/corners.h"
 #include "src/gui/shell/iconpack.h"
+#include "src/gui/shell/motion.h"
+#include "src/gui/shell/fpsmeter.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/settings/lookpicker.h"
 #include "src/gui/shell/settingsrow.h"
@@ -51,6 +53,7 @@ static void sync_tint_toggle(void) {
 }
 
 static void refresh_nothing_toggle(void); // the Nothing preset's switch, below
+static void refresh_text_toggle(void);
 
 // Settings -> Appearance -> Theme: one row for the whole palette. A tap opens
 // the list of Sonix's own dark and light, the colour themes and the skins on
@@ -80,7 +83,7 @@ static lv_obj_t *font_value;
 static void refresh_font_row(void) {
 	if (!font_value) return;
 	const char *cur = fonts_get_custom();
-	lv_label_set_text(font_value, cur[0] ? cur : "MiSans");
+	lv_label_set_text(font_value, cur[0] ? theme_shown_name(cur) : "MiSans");
 }
 
 static void font_picked(void) {
@@ -104,7 +107,7 @@ static lv_obj_t *iconpack_value;
 static void refresh_iconpack_row(void) {
 	if (!iconpack_value) return;
 	const char *cur = iconpack_current();
-	lv_label_set_text(iconpack_value, cur[0] ? cur : "Sonix");
+	lv_label_set_text(iconpack_value, cur[0] ? theme_shown_name(cur) : "Sonix");
 }
 
 static void iconpack_picked(void) {
@@ -188,10 +191,57 @@ static bool have_skin(const char *name) {
 	return false;
 }
 
+// The pack or font a skin brings: one of its own name or, for "<name> Light",
+// the one named "<name>" (one pack and font serve both, as for Mosaic).
+// Empty when there is none.
+static void skin_asset(const char *skin, bool (*have)(const char *), char *out, size_t cap) {
+	out[0] = '\0';
+	if (have(skin)) {
+		snprintf(out, cap, "%s", skin);
+		return;
+	}
+	size_t n = strlen(skin);
+	const char *suffix = " Light";
+	size_t k = strlen(suffix);
+	if (n > k && strcmp(skin + n - k, suffix) == 0) {
+		char base[64];
+		snprintf(base, sizeof(base), "%.*s", (int)(n - k), skin);
+		if (have(base)) {
+			snprintf(out, cap, "%s", base);
+		}
+	}
+}
+
 // Whether the theme now on has a whole look to give, more than its colours:
 // Sonix's own dark and light (the built-in font and icons), the Nothing skins,
 // and any skin the card holds an icon pack or a font of the same name for. The
 // colour themes and the other skins are colours only.
+// For the theme list (lookpicker.c): which of the skins on the card have a
+// whole look, flags[i] for skin i. The pack and font folders are read once
+// here, not once per skin.
+void appearance_skins_whole_look(bool *flags, int n) {
+	static char packs[ICONPACK_MAX][64];
+	static char fonts[FONTS_CUSTOM_MAX][64];
+	int np = iconpack_count(), nf = fonts_custom_count();
+	if (np > ICONPACK_MAX) np = ICONPACK_MAX;
+	if (nf > FONTS_CUSTOM_MAX) nf = FONTS_CUSTOM_MAX;
+	for (int i = 0; i < np; i++) snprintf(packs[i], sizeof(packs[i]), "%s", iconpack_name(i));
+	for (int i = 0; i < nf; i++) snprintf(fonts[i], sizeof(fonts[i]), "%s", fonts_custom_name(i));
+	bool nothing_font = false;
+	for (int i = 0; i < nf; i++) nothing_font |= strcmp(fonts[i], NOTHING_FONT) == 0;
+	for (int s = 0; s < n && s < theme_skin_count(); s++) {
+		const char *skin = theme_skin_name(s);
+		char base[64];
+		snprintf(base, sizeof(base), "%s", skin);
+		size_t len = strlen(base), k = strlen(" Light");
+		if (len > k && strcmp(base + len - k, " Light") == 0) base[len - k] = '\0';
+		bool on = (strcmp(skin, NOTHING_SKIN) == 0 || strcmp(skin, NOTHING_SKIN_LIGHT) == 0) && nothing_font;
+		for (int i = 0; i < np && !on; i++) on = strcmp(packs[i], skin) == 0 || strcmp(packs[i], base) == 0;
+		for (int i = 0; i < nf && !on; i++) on = strcmp(fonts[i], skin) == 0 || strcmp(fonts[i], base) == 0;
+		flags[s] = on;
+	}
+}
+
 static bool theme_has_whole_look(void) {
 	int idx = theme_get_skin();
 	if (idx < 0) {
@@ -201,7 +251,10 @@ static bool theme_has_whole_look(void) {
 	char skin[64];
 	snprintf(skin, sizeof(skin), "%s", theme_skin_name(idx));
 	bool nothing = strcmp(skin, NOTHING_SKIN) == 0 || strcmp(skin, NOTHING_SKIN_LIGHT) == 0;
-	return have_iconpack(skin) || have_font(skin) || (nothing && have_font(NOTHING_FONT));
+	char pack[64], font[64];
+	skin_asset(skin, have_iconpack, pack, sizeof(pack));
+	skin_asset(skin, have_font, font, sizeof(font));
+	return pack[0] || font[0] || (nothing && have_font(NOTHING_FONT));
 }
 
 // The font and the icons that belong to the theme now on. Copies of the names:
@@ -220,11 +273,11 @@ static void apply_whole_skin(void) {
 	} else if (idx >= 0) {
 		snprintf(skin, sizeof(skin), "%s", theme_skin_name(idx));
 		bool nothing = strcmp(skin, NOTHING_SKIN) == 0 || strcmp(skin, NOTHING_SKIN_LIGHT) == 0;
-		if (have_iconpack(skin)) snprintf(pack, sizeof(pack), "%s", skin);
+		skin_asset(skin, have_iconpack, pack, sizeof(pack));
 		if (nothing && have_font(NOTHING_FONT)) {
 			snprintf(font, sizeof(font), "%s", NOTHING_FONT);
-		} else if (have_font(skin)) {
-			snprintf(font, sizeof(font), "%s", skin);
+		} else {
+			skin_asset(skin, have_font, font, sizeof(font));
 		}
 	}
 	if (strcmp(fonts_get_custom(), font) != 0) {
@@ -252,6 +305,92 @@ static void refresh_nothing_toggle(void) {
 		lv_obj_remove_state(whole_toggle, LV_STATE_CHECKED);
 	}
 	lv_obj_set_style_opa(whole_toggle, has ? LV_OPA_COVER : LV_OPA_40, 0);
+	refresh_text_toggle();
+}
+
+// What a whole skin can do beyond colours, font and icons: one switch each,
+// right under "Whole skin", and only there while the skin now on has it. A skin
+// with a feature of its own adds a line to SKIN_EXTRAS; nothing else changes.
+typedef struct {
+	const char *name_cz, *name_en;
+	const char *note_cz, *note_en;
+	bool (*offered)(void);	// the skin now on has it (and Whole skin is on)
+	bool (*get)(void);		// the stored choice
+	void (*set)(bool on);
+} skin_extra_t;
+
+static const skin_extra_t SKIN_EXTRAS[] = {
+	// Mosaic: its pages as large words and plain lines instead of tiles and cards.
+	{"Textov\xC3\xBD vzhled", "Text look", "Slova m\xC3\xADsto dla\xC5\xBE" "dic, \xC5\x99\xC3\xA1" "dky bez karet.",
+	 "Words instead of tiles, lines without cards.", theme_flat_tiles, theme_text_menu_wanted, theme_set_text_menu},
+	// Not a Thing: the control centre (swipe down from the top) in dots.
+	{"Te\xC4\x8Dkov\xC3\xA9 ovl\xC3\xA1" "dac\xC3\xAD centrum", "Dotted control centre",
+	 "Ikony, n\xC3\xA1zev a jas z te\xC4\x8D" "ek.", "Icons, title and brightness made of dots.",
+	 theme_nothing_dressed, theme_dot_panel_wanted, theme_set_dot_panel},
+};
+#define SKIN_EXTRA_COUNT ((int)(sizeof(SKIN_EXTRAS) / sizeof(SKIN_EXTRAS[0])))
+
+static lv_obj_t *extra_card[SKIN_EXTRA_COUNT];
+static lv_obj_t *extra_toggle[SKIN_EXTRA_COUNT];
+static lv_obj_t *extra_note[SKIN_EXTRA_COUNT];
+
+static lv_obj_t *skinopts_screen;
+static lv_obj_t *skinopts_row; // on the Appearance page; only while the skin has any
+
+// Nothing's player: one of three, so pills and not switches.
+static lv_obj_t *nplayer_card, *nplayer_pill[3];
+
+static void nplayer_refresh(void) {
+	if (!nplayer_card) {
+		return;
+	}
+	lv_obj_set_hidden(nplayer_card, !(theme_nothing_dressed() && whole_skin_on()));
+	for (int i = 0; i < 3; i++) {
+		settingsrow_pill_active(nplayer_pill[i], theme_nothing_player() == i);
+	}
+}
+
+static void nplayer_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	theme_set_nothing_player((int)(intptr_t)lv_event_get_user_data(e));
+	nplayer_refresh();
+}
+
+static void refresh_text_toggle(void) {
+	nplayer_refresh();
+	bool any = theme_nothing_dressed() && whole_skin_on();
+	for (int i = 0; i < SKIN_EXTRA_COUNT; i++) {
+		any = any || (SKIN_EXTRAS[i].offered() && whole_skin_on());
+	}
+	if (skinopts_row) {
+		lv_obj_set_hidden(skinopts_row, !any);
+	}
+	for (int i = 0; i < SKIN_EXTRA_COUNT; i++) {
+		if (!extra_toggle[i]) continue;
+		bool has = SKIN_EXTRAS[i].offered() && whole_skin_on();
+		if (has && SKIN_EXTRAS[i].get()) {
+			lv_obj_add_state(extra_toggle[i], LV_STATE_CHECKED);
+		} else {
+			lv_obj_remove_state(extra_toggle[i], LV_STATE_CHECKED);
+		}
+		lv_obj_set_hidden(extra_card[i], !has);
+		if (extra_note[i]) lv_obj_set_hidden(extra_note[i], !has);
+	}
+}
+
+static void skin_extra_cb(lv_event_t *e) {
+	lv_obj_t *toggle = lv_event_get_target(e);
+	for (int i = 0; i < SKIN_EXTRA_COUNT; i++) {
+		if (extra_toggle[i] != toggle) continue;
+		if (!SKIN_EXTRAS[i].offered()) {
+			lv_obj_remove_state(toggle, LV_STATE_CHECKED);
+			return;
+		}
+		SKIN_EXTRAS[i].set(lv_obj_has_state(toggle, LV_STATE_CHECKED));
+		return;
+	}
 }
 
 static void whole_toggle_cb(lv_event_t *e) {
@@ -267,21 +406,38 @@ static void whole_toggle_cb(lv_event_t *e) {
 	config_set_int("ui", "whole_skin", on ? 1 : 0);
 	config_save();
 	if (on) {
+		theme_batch_begin();
 		apply_whole_skin();
+		theme_batch_end();
 		toast_success(appearance_czech() ? "Cel\xC3\xBD skin: barvy, p\xC3\xADsmo a ikony" : "Whole skin: colours, font and icons");
 	}
 	refresh_font_row();
 	refresh_iconpack_row();
+	refresh_text_toggle();
 }
 
+
+static lv_obj_t *motion_toggle;
+static lv_obj_t *fps_toggle;
+
+static void fps_toggle_cb(lv_event_t *e) {
+	(void)e;
+	fpsmeter_set_enabled(lv_obj_has_state(fps_toggle, LV_STATE_CHECKED));
+}
+
+static void motion_toggle_cb(lv_event_t *e) {
+	(void)e;
+	motion_set_enabled(lv_obj_has_state(motion_toggle, LV_STATE_CHECKED));
+	player_motion_refresh();
+}
 
 static lv_obj_t *splash_value;
 static lv_obj_t *splash_toggle;
 
 // The one shown when they do not take turns, in splash.c's order.
 static void refresh_splash_row(void) {
-	static const char *const cs[] = {"Dlaždice", "Deska", "Minimal"};
-	static const char *const en[] = {"Tile", "Record", "Minimal"};
+	static const char *const cs[] = {"Dlaždice", "Deska", "Minimal", "SonixOS"};
+	static const char *const en[] = {"Tile", "Record", "Minimal", "SonixOS"};
 	int s = (int)config_get_int("ui", "splash_style", 0);
 	if (s < 0 || s >= SPLASH_STYLES) {
 		s = 0;
@@ -484,8 +640,10 @@ static void theme_step_cb(lv_event_t *e) {
 		return;
 	}
 	bool had_tint = theme_dynamic_tint();
+	theme_batch_begin(); // colours, font and icons: one repaint for the three
 	lookpicker_theme_step((int)(intptr_t)lv_event_get_user_data(e));
 	theme_picked();
+	theme_batch_end();
 	if (had_tint && !theme_dynamic_tint()) {
 		toast_success(appearance_czech() ? "Dynamický odstín vypnut" : "Dynamic tint turned off");
 	}
@@ -521,6 +679,7 @@ static lv_obj_t *make_choice_card(lv_obj_t *container, const char *title, int ga
 	lv_obj_set_width(card, lv_pct(100));
 	lv_obj_set_height(card, LV_SIZE_CONTENT);
 	lv_obj_add_style(card, &theme_style_card, 0);
+	theme_flat_row(card);
 	lv_obj_set_style_radius(card, 12, 0);
 	lv_obj_set_style_border_width(card, 0, 0);
 	lv_obj_set_style_shadow_width(card, 0, 0);
@@ -592,9 +751,27 @@ void appearance_init(gui_config_t *cfg) {
 	// One switch for the whole look: with it on, a theme brings its font and
 	// icons along (Nothing its own, Sonix the built-in ones).
 	settingsrow_toggle(container, cz ? "Cel\xC3\xBD skin" : "Whole skin", &whole_toggle, whole_toggle_cb);
+	// ...and under it one row to a page of its own with what the skin now on
+	// can do beyond that (the switches out of the way, on their page).
+	skinopts_screen = lv_obj_create(NULL);
+	lv_obj_t *opts = settingsrow_page(skinopts_screen, cfg, cz ? "Mo\xC5\xBEnosti skinu" : "Skin options");
+	for (int i = 0; i < SKIN_EXTRA_COUNT; i++) {
+		extra_card[i] = settingsrow_toggle(opts, cz ? SKIN_EXTRAS[i].name_cz : SKIN_EXTRAS[i].name_en, &extra_toggle[i], skin_extra_cb);
+		const char *note = cz ? SKIN_EXTRAS[i].note_cz : SKIN_EXTRAS[i].note_en;
+		extra_note[i] = note && note[0] ? add_note(opts, note) : NULL;
+	}
+	lv_obj_t *np_pills;
+	nplayer_card = settingsrow_pills(opts, cz ? "P\xC5\x99" "ehr\xC3\xA1va\xC4\x8D" : "Player", &np_pills);
+	nplayer_pill[0] = settingsrow_pill_text(np_pills, cz ? "Z\xC3\xA1kladn\xC3\xAD" : "Basic", THEME_NOTHING_BASIC, nplayer_cb);
+	nplayer_pill[1] = settingsrow_pill_text(np_pills, cz ? "Gramofon" : "Turntable", THEME_NOTHING_RECORD, nplayer_cb);
+	nplayer_pill[2] = settingsrow_pill_text(np_pills, cz ? "Kazeta" : "Cassette", THEME_NOTHING_CASSETTE, nplayer_cb);
+	theme_register_refresh(nplayer_refresh);
+	switcher_attach_back_gesture(skinopts_screen);
+	skinopts_row = settingsrow_add(container, cz ? "Mo\xC5\xBEnosti cel\xC3\xA9ho skinu" : "Whole skin options", NULL,
+								   switch_screen_cb, skinopts_screen);
 	refresh_nothing_toggle();
-	add_note(container, cz ? "Zapnuto: motiv změní celý vzhled, tedy barvy, písmo i ikony. Nothing dostane své písmo a ikony, motivy Sonix původní vzhled Sonixu. Vypnuto: motiv mění jen barvy. U motivů, které mají jen barvy, je přepínač šedý."
-						  : "On: a theme changes the whole look, that is colours, font and icons. Nothing gets its own font and icons, the Sonix themes the original Sonix look. Off: a theme only changes the colours. On a theme that has colours only the switch is greyed out.");
+	add_note(container, cz ? "Motiv zm\xC4\x9Bn\xC3\xAD i p\xC3\xADsmo a ikony, ne jen barvy."
+						   : "A theme also changes the font and icons, not just the colours.");
 
 	// The accent colour, as a row of coloured circles, and any colour at all
 	// under it: hue and saturation (from SonixOS HUE).
@@ -615,8 +792,7 @@ void appearance_init(gui_config_t *cfg) {
 	sync_tint_toggle();
 	char tint_text[400];
 	snprintf(tint_text, sizeof(tint_text), "%s %s", tr("appearance_dynamic_tint_note"),
-			 cz ? "Nejde spolu se skinem: zapnutí jedno vypne druhé."
-				: "Not together with a skin: turning one on turns the other off.");
+			 cz ? "Nejde spolu se skinem." : "Not together with a skin.");
 	add_note(container, tint_text);
 
 	// ---- Font and icons ----------------------------------------------------
@@ -643,6 +819,19 @@ void appearance_init(gui_config_t *cfg) {
 	settingsrow_add(container, "Menu & bar style", NULL, switch_screen_cb, menustylepage_screen);
 	add_note(container, cz ? "Karty, stavový řádek, poloha hodin, procenta baterie a zaoblené rohy."
 						   : "Cards, the status bar, clock position, battery percentage and rounded corners.");
+	settingsrow_toggle(container, cz ? "Plynul\xC3\xA9 animace" : "Smooth animations", &motion_toggle,
+					   motion_toggle_cb);
+	if (motion_enabled()) {
+		lv_obj_add_state(motion_toggle, LV_STATE_CHECKED);
+	}
+	add_note(container, cz ? "Plynul\xC3\xA9 p\xC5\x99" "echody str\xC3\xA1nek a pohyb obalu."
+						   : "Smooth page transitions and cover motion.");
+	settingsrow_toggle(container, cz ? "Po\xC4\x8D\xC3\xADtadlo FPS" : "FPS counter", &fps_toggle, fps_toggle_cb);
+	if (fpsmeter_enabled()) {
+		lv_obj_add_state(fps_toggle, LV_STATE_CHECKED);
+	}
+	add_note(container, cz ? "Sn\xC3\xADmky za sekundu, vlevo dole."
+						   : "Frames per second, bottom left.");
 
 	// ---- Wallpaper and start -----------------------------------------------
 	settingsrow_heading(container, cz ? "Tapeta a spuštění" : "Wallpaper and start");

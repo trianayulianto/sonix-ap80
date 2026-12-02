@@ -11,6 +11,7 @@
 #include "lvgl/src/misc/cache/instance/lv_image_cache.h"
 
 #include "src/gui/shell/gridpage.h"
+#include "src/gui/shell/theme.h"
 #include "src/system/core/config.h"
 #include "src/system/core/respath.h"
 #include "src/system/image/stb_image_decl.h"
@@ -371,6 +372,8 @@ int iconpack_set(const char *name) {
 	config_save();
 	// The menu tiles drawn in one colour are worked out from these pixels.
 	gridpage_icons_changed();
+	// A skin's flat tiles and square corners come with its pack.
+	theme_look_changed();
 	redraw_everything();
 	fprintf(stderr, "iconpack: now %s (%d icons)\n", current[0] ? current : "built-in", n);
 	return n;

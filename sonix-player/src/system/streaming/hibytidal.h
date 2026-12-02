@@ -24,7 +24,7 @@
 // so it can simply live here:
 #define HIBYTIDAL_CLIENT_ID "fX2JxdmntZWK0ixT"
 //
-// The pairing was verified on a real device (2026-11-24): device login at
+// The pairing works on a real device: device login at
 // link.tidal.com plus playback works with the stock player's own secret and
 // this public id.
 //

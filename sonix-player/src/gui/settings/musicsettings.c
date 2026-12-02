@@ -19,6 +19,7 @@
 #include "src/gui/settings/artistexceptions.h"
 #include "src/gui/settings/lastfmsettings.h"
 #include "src/gui/settings/listenbrainzsettings.h"
+#include "src/gui/settings/playerstylepage.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -1167,6 +1168,7 @@ static void build_mseb_page(gui_config_t *cfg) {
 		lv_obj_set_width(card, lv_pct(100));
 		lv_obj_set_height(card, 116);
 		lv_obj_add_style(card, &theme_style_card, 0);
+		theme_flat_row(card);
 		lv_obj_set_style_radius(card, 12, 0);
 		lv_obj_set_style_border_width(card, 0, 0);
 		lv_obj_set_style_shadow_width(card, 0, 0);
@@ -1766,44 +1768,6 @@ static void coverflow_cb(lv_event_t *e) {
 	coverflow_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
-static lv_obj_t *cover_accent_switch;
-
-static void cover_accent_cb(lv_event_t *e) {
-	player_cover_accent_set(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
-}
-
-// ---------------------------------------------------------------------------
-// Which of the two arrangements the now-playing page uses
-//
-// Here and not under Appearance, where everything applies to the whole
-// interface: this applies to the music on the card and to nothing else -- not
-// to a radio station, not to a stream from a phone, not to an audiobook.
-//
-// The page owns the setting; this stores it and asks the page to decide again.
-// ---------------------------------------------------------------------------
-
-static lv_obj_t *layout_standard_pill;
-static lv_obj_t *layout_compact_pill;
-static lv_obj_t *layout_carousel_pill;
-
-static void layout_refresh(void) {
-	if (!layout_standard_pill) {
-		return;
-	}
-	player_layout_t chosen = player_layout_get();
-	settingsrow_pill_active(layout_standard_pill, chosen == PLAYER_LAYOUT_STANDARD);
-	settingsrow_pill_active(layout_compact_pill, chosen == PLAYER_LAYOUT_COMPACT);
-	settingsrow_pill_active(layout_carousel_pill, chosen == PLAYER_LAYOUT_CAROUSEL);
-}
-
-static void layout_pick_cb(lv_event_t *e) {
-	if (player_sheet_drag_active() || switcher_back_drag_active()) {
-		return;
-	}
-	player_layout_set((player_layout_t)(intptr_t)lv_event_get_user_data(e));
-	layout_refresh();
-}
-
 // ---------------------------------------------------------------------------
 // Library
 //
@@ -1924,32 +1888,10 @@ static void build_nowplaying_page(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(nowplaying_screen, cfg, "musicsettings_now_playing");
 	settingsrow_title_corner_slots(settingsrow_page_title(nowplaying_screen), cfg, 0);
 
-	// How the now-playing page is arranged.
-	lv_obj_t *layout_pills = NULL;
-	settingsrow_pills(container, "musicsettings_player_layout", &layout_pills);
-	layout_standard_pill =
-		settingsrow_pill(layout_pills, "musicsettings_layout_standard", PLAYER_LAYOUT_STANDARD, layout_pick_cb);
-	layout_compact_pill =
-		settingsrow_pill(layout_pills, "Square", PLAYER_LAYOUT_COMPACT, layout_pick_cb);
-	layout_carousel_pill =
-		settingsrow_pill(layout_pills, "Carousel", PLAYER_LAYOUT_CAROUSEL, layout_pick_cb);
-
-	layout_refresh();
-	theme_register_refresh(layout_refresh);
-
-	// Said here rather than left to be discovered: the Waveform arrangement is
-	// built out of a file on the card -- the shape of the track, the sleeve it
-	// takes its colour from, the tags in the pill -- so a radio station, a
-	// stream from a phone and an audiobook all get the standard one whatever
-	// this says. Studio asks for less and takes all of them.
-	option_note(container, "musicsettings_local_only_note");
-
-	// The sleeve's colour as the accent of the other two arrangements too.
-	settingsrow_toggle(container, "musicsettings_cover_accent", &cover_accent_switch, cover_accent_cb);
-	option_note(container, "musicsettings_cover_accent_note");
-	if (player_cover_accent()) {
-		lv_obj_add_state(cover_accent_switch, LV_STATE_CHECKED);
-	}
+	// How the page looks (layout, cover colour as accent, ...) lives in one
+	// place, Appearance > Player style. This row is only a way there, so the
+	// same switches are not kept twice.
+	settingsrow_add(container, "Player style", NULL, switch_screen_cb, playerstylepage_screen);
 
 	// Whose name goes under the title on the now-playing page, in the control
 	// centre and on the screensaver: the album's artist, as the record is
@@ -1970,6 +1912,77 @@ static void build_nowplaying_page(gui_config_t *cfg) {
 	}
 
 	switcher_attach_back_gesture(nowplaying_screen);
+}
+
+// ---------------------------------------------------------------------------
+// Nightly automatic sleep timer, right under the manual one so every sleep
+// setting for the music is in one place. The two time rows borrow the duration wheels:
+// they already run 0-23 and 00-59. Their own switches are hidden because one
+// switch governs the whole window.
+// ---------------------------------------------------------------------------
+static lv_obj_t *auto_sleep_switch;
+static settingsrow_duration_t auto_start_row;
+static settingsrow_duration_t auto_end_row;
+
+static void auto_sleep_refresh(void) {
+	if (!auto_sleep_switch) {
+		return;
+	}
+	sleeptimer_auto_t value;
+	sleeptimer_auto_get(&value);
+	if (value.enabled) {
+		lv_obj_add_state(auto_sleep_switch, LV_STATE_CHECKED);
+	} else {
+		lv_obj_remove_state(auto_sleep_switch, LV_STATE_CHECKED);
+	}
+	lv_obj_set_hidden(auto_start_row.card, !value.enabled);
+	lv_obj_set_hidden(auto_end_row.card, !value.enabled);
+}
+
+static void auto_sleep_toggle_cb(lv_event_t *e) {
+	(void)e;
+	sleeptimer_auto_t value;
+	sleeptimer_auto_get(&value);
+	value.enabled = lv_obj_has_state(auto_sleep_switch, LV_STATE_CHECKED);
+	sleeptimer_auto_set(&value);
+	player_sleep_timer_sync();
+	auto_sleep_refresh();
+}
+
+static void auto_sleep_start_cb(lv_event_t *e) {
+	(void)e;
+	sleeptimer_auto_t value;
+	sleeptimer_auto_get(&value);
+	value.start = settingsrow_duration_minutes(&auto_start_row);
+	sleeptimer_auto_set(&value);
+	player_sleep_timer_sync();
+}
+
+static void auto_sleep_end_cb(lv_event_t *e) {
+	(void)e;
+	sleeptimer_auto_t value;
+	sleeptimer_auto_get(&value);
+	value.end = settingsrow_duration_minutes(&auto_end_row);
+	sleeptimer_auto_set(&value);
+	player_sleep_timer_sync();
+}
+
+static void build_auto_sleep_rows(lv_obj_t *container) {
+	settingsrow_toggle(container, "auto_sleep_timer", &auto_sleep_switch, auto_sleep_toggle_cb);
+
+	settingsrow_toggle_duration(container, "auto_sleep_start", NULL, auto_sleep_start_cb, &auto_start_row);
+	settingsrow_duration_expanded(&auto_start_row, true);
+	lv_obj_set_hidden(auto_start_row.toggle, true);
+
+	settingsrow_toggle_duration(container, "auto_sleep_end", NULL, auto_sleep_end_cb, &auto_end_row);
+	settingsrow_duration_expanded(&auto_end_row, true);
+	lv_obj_set_hidden(auto_end_row.toggle, true);
+
+	sleeptimer_auto_t value;
+	sleeptimer_auto_get(&value);
+	settingsrow_duration_set_minutes(&auto_start_row, value.start);
+	settingsrow_duration_set_minutes(&auto_end_row, value.end);
+	auto_sleep_refresh();
 }
 
 static lv_obj_t *endless_shuffle_switch;
@@ -2063,6 +2076,7 @@ static void build_playback_page(gui_config_t *cfg) {
 	settingsrow_duration_set_minutes(&sleep_row, sleeptimer_minutes(SLEEPTIMER_MUSIC));
 	sleep_refresh();
 	theme_register_refresh(sleep_refresh);
+	build_auto_sleep_rows(container);
 	lv_obj_add_event_cb(playback_screen, playback_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	// And again whenever the control centre switches something while the page
 	// is the one under it.

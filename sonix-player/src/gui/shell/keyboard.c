@@ -676,6 +676,11 @@ static void kb_layouts_cb(lv_event_t *e) {
 
 // Repaints the letter caps and the shift key for the current mode.
 static void kb_refresh_caps(keyboard_t *kb) {
+	// A keyboard is built on first use: until then there is nothing to repaint
+	// (a change of theme walks every keyboard, built or not).
+	if (!kb->mode_label || !kb->shift_icon) {
+		return;
+	}
 	kb_show_panel(kb);
 	for (int i = 0; i < kb->key_count; i++) {
 		lv_label_set_text(kb->letter_label[i], kb_key_cap(kb, kb->key_row[i], kb->key_col[i]));

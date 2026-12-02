@@ -314,32 +314,35 @@ void gb_core_set_color_correction(gb_core_t *wrap, bool enabled) {
 }
 
 bool gb_core_set_bootroms(gb_core_t *wrap, const char *dmg_path, const char *cgb_path) {
-	if (!wrap || !dmg_path || !cgb_path) {
+	if (!wrap) {
 		return false;
 	}
 	// The files are checked here because Memory::LoadBootroom only logs when a
 	// file is missing, and enabling a boot ROM that never loaded gives a white
-	// screen when the game starts.
-	FILE *a = fopen(dmg_path, "rb");
-	FILE *b = fopen(cgb_path, "rb");
-	bool ok = a != NULL && b != NULL;
-	if (a) {
-		fclose(a);
+	// screen when the game starts. Either may be missing (NULL or ""): a card
+	// with only the Game Boy one still shows the logo on Game Boy games.
+	bool have_dmg = false, have_cgb = false;
+	FILE *f;
+	if (dmg_path && dmg_path[0] && (f = fopen(dmg_path, "rb")) != NULL) {
+		fclose(f);
+		have_dmg = true;
 	}
-	if (b) {
-		fclose(b);
-	}
-	if (!ok) {
-		return false;
+	if (cgb_path && cgb_path[0] && (f = fopen(cgb_path, "rb")) != NULL) {
+		fclose(f);
+		have_cgb = true;
 	}
 	Memory *mem = wrap->core->GetMemory();
-	if (!mem) {
+	if (!mem || (!have_dmg && !have_cgb)) {
 		return false;
 	}
-	mem->LoadBootromDMG(dmg_path);
-	mem->LoadBootromGBC(cgb_path);
-	mem->EnableBootromDMG(true);
-	mem->EnableBootromGBC(true);
+	if (have_dmg) {
+		mem->LoadBootromDMG(dmg_path);
+	}
+	if (have_cgb) {
+		mem->LoadBootromGBC(cgb_path);
+	}
+	mem->EnableBootromDMG(have_dmg);
+	mem->EnableBootromGBC(have_cgb);
 	return true;
 }
 

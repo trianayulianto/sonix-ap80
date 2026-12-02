@@ -26,6 +26,11 @@ extern lv_style_t theme_style_screen;
 extern lv_style_t theme_style_panel;
 extern lv_style_t theme_style_card;
 extern lv_style_t theme_style_card_pressed;
+// What a row of a list or of a settings page wears over its card: nothing
+// outside the text look, and there the card taken away (see theme_flat_row()).
+extern lv_style_t theme_style_flat;
+extern lv_style_t theme_style_flat_pressed;
+void theme_flat_row(lv_obj_t *row);
 extern lv_style_t theme_style_text;
 extern lv_style_t theme_style_text_dim;
 extern lv_style_t theme_style_icon;
@@ -154,6 +159,42 @@ theme_card_surface_t theme_get_card_surface(void);
 void theme_set_card_surface(theme_card_surface_t surface);
 
 int theme_get_card_radius(void); // 0, 6, 12 (default), 20
+
+// A change of the look made of several steps -- a whole skin is colours, then
+// a font, then an icon pack -- repaints the pages once, when the last
+// theme_batch_end() closes it, instead of once per step. theme_batch_touch()
+// asks for that repaint from code that has put its own off because a batch
+// is open (theme_batch_open()).
+void theme_batch_begin(void);
+void theme_batch_end(void);
+bool theme_batch_open(void);
+void theme_batch_touch(void);
+
+// A whole skin's shape (keys "tiles = flat" and "corners = square" in its
+// .theme file), honoured while the icon pack of the skin's name is on.
+bool theme_skin_dressed(void);
+bool theme_flat_tiles(void);
+// The text menu of a flat-tile skin: words instead of tiles (see gridpage.c).
+// _wanted is the stored choice, theme_text_menu() whether it shows now.
+bool theme_text_menu_wanted(void);
+bool theme_text_menu(void);
+void theme_set_text_menu(bool on);
+// The Nothing skin's turntable player (see nowplaying/turntable.inc).
+// "Not a Thing" for the Nothing skin, its packs and fonts; any other name as it is.
+const char *theme_shown_name(const char *name);
+bool theme_nothing_dressed(void);
+// Which player the Nothing skin shows: the usual one, the record, the cassette.
+enum { THEME_NOTHING_BASIC = 0, THEME_NOTHING_RECORD = 1, THEME_NOTHING_CASSETTE = 2 };
+int theme_nothing_player(void);
+void theme_set_nothing_player(int style);
+bool theme_turntable(void); // the record or the cassette is showing
+bool theme_cassette_wanted(void);
+// The Nothing skin's control centre drawn in dots; _wanted is the stored choice.
+bool theme_dot_panel_wanted(void);
+bool theme_dot_panel(void);
+void theme_set_dot_panel(bool on);
+// The icon pack changed: the shape a skin gives may have come or gone.
+void theme_look_changed(void);
 void theme_set_card_radius(int px);
 
 theme_border_style_t theme_get_border_style(void);

@@ -18,8 +18,16 @@
 // millisecond and runs on the emulator thread, which has room for it, rather
 // than on the UI thread, which does not.
 
-#define GEARBOY_SCREEN_W 480
-#define GEARBOY_SCREEN_H 432
+// The size of the upscaled picture: 480x432 (exactly 3x) on the 480-pixel
+// panels, and the panel's full width on narrower ones -- 360x324 (2.25x) on
+// the AP80's 360x640. Set once by the page from the panel width, before the
+// first game starts; until then 480x432.
+#define GEARBOY_SCREEN_W gearboy_screen_w()
+#define GEARBOY_SCREEN_H gearboy_screen_h()
+
+void gearboy_set_panel_width(int width);
+int gearboy_screen_w(void);
+int gearboy_screen_h(void);
 
 #define GEARBOY_TITLE_MAX 128
 
@@ -50,7 +58,7 @@ bool gearboy_failed(void);
 // The running game's title, for the page.
 const char *gearboy_title(void);
 
-// The framebuffer, 480x432 RGB565. NULL until a game is running.
+// The framebuffer, GEARBOY_SCREEN_W x GEARBOY_SCREEN_H RGB565. NULL until a game is running.
 //
 // Only the UI thread writes it, inside gearboy_present(); the emulator thread
 // Only the UI thread writes it, inside gearboy_present(); the emulator thread

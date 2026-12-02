@@ -50,4 +50,11 @@ void scrolltext_set(lv_obj_t *label, const char *text);
 // its text may be set with plain lv_label_set_text() at any time.
 void scrolltext_auto(lv_obj_t *label);
 
+// For a name that elsewhere breaks into as many lines as its row holds and is
+// cut with dots after them: with `travel` it stands on one line and travels,
+// without it it is the wrapped name again. May be called at every bind of a
+// row; nothing happens unless the answer has changed. The label's height is
+// set here, its ceiling (max height) is the caller's.
+void scrolltext_auto_lines(lv_obj_t *label, bool travel);
+
 #endif /* SCROLLTEXT_H */

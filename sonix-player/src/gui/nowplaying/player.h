@@ -135,6 +135,9 @@ void player_output_unplugged(const char *what);
 
 // The hardware transport keys, dispatched here from the button threads.
 void player_key_play_pause(void);
+
+// Puts the smooth-animation extras (motion.h) in step after the switch changes.
+void player_motion_refresh(void);
 void player_key_next(void);
 void player_key_prev(void);
 

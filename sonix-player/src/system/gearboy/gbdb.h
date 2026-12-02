@@ -32,10 +32,10 @@ typedef struct {
 	char file[GBROM_NAME_MAX]; // the filename, for the second line
 	uint32_t crc;
 	bool from_db; // true when the name came from the database
-	bool color;   // true when it sits in Games/GBC or ends in .gbc
+	bool color;   // .gbc, a colour cartridge header, or a folder called GBC
 } gbrom_t;
 
-// The card root, under which Games/GB, Games/GBC and the cache live. Like
+// The card root: the whole of it is searched for ROMs; the cache and Games/Saves live under it. Like
 // everything else that writes to the card it comes from outside: the simulator
 // has no card mounted.
 void gbdb_set_root(const char *sd_root);
@@ -46,7 +46,7 @@ void gbdb_set_root(const char *sd_root);
 // with SONIX_GBDB_DIR.
 #define GBDB_DIR SONIX_RESOURCE_DIR "/components"
 
-// Scans Games/GB and Games/GBC, computes the missing CRCs, resolves the names
+// Walks the whole card for .gb, .gbc and .zip ROMs (and the boot ROMs), computes the missing CRCs, resolves the names
 // and returns the list sorted by name. `*out` must be freed with free().
 //
 // Not from the UI thread: the first time round this reads every ROM end to
@@ -65,9 +65,10 @@ int gbdb_scan(gbrom_t **out, bool (*progress)(int done, int total, void *user), 
 // layout, like Games/GB and Games/GBC, and this file owns that layout.
 const char *gbdb_saves_dir(void);
 
-// <card>/Games/Bios, where the real boot ROMs (dmg_boot.bin and cgb_boot.bin)
-// live for the show-boot-rom option. Empty string without a card, as above.
-const char *gbdb_bios_dir(void);
+// The real boot ROMs (for the show-boot-rom option) found anywhere on the card
+// by the last gbdb_scan(): dmg_boot.bin / cgb_boot.bin and the other names
+// they circulate under, checked by size. Each is "" when not found.
+void gbdb_bios_paths(char *dmg, char *cgb, size_t size);
 
 // A file's CRC32, or 0 when it cannot be read.
 uint32_t gbdb_crc32_file(const char *path);

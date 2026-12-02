@@ -378,6 +378,7 @@ static void row_bind(row_t *row, int index) {
 
 	lv_obj_set_hidden(row->button, false);
 	lv_obj_set_y(row->button, index * ROW_PITCH);
+	scrolltext_auto_lines(row->label, theme_text_menu()); // the text look cuts no name short
 	lv_label_set_text(row->label, name);
 	row_show_glyph(row);
 	row_update_playmark(row);

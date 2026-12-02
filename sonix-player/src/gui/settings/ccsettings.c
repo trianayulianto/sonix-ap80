@@ -367,6 +367,7 @@ static void make_row(entry_t *entry, int width) {
 	lv_obj_set_size(row, width, ROW_HEIGHT);
 	lv_obj_set_x(row, 0);
 	lv_obj_add_style(row, &theme_style_card, 0);
+	theme_flat_row(row);
 	lv_obj_set_style_radius(row, ROW_RADIUS, 0);
 	lv_obj_set_style_border_width(row, 0, 0);
 	lv_obj_set_style_shadow_width(row, 0, 0);

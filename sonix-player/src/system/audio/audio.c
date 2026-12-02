@@ -1767,7 +1767,11 @@ static void track_started(void) {
 // playback thread used, how many writes needed recovering, and MemAvailable.
 // While a stream plays the thread runs SCHED_RR on a single core, so whatever
 // it uses is taken from the interface first.
-#define HEALTH_PERIOD_MS 10000
+#define HEALTH_PERIOD_DEFAULT_MS 10000
+static volatile long health_period_ms = HEALTH_PERIOD_DEFAULT_MS;
+#define HEALTH_PERIOD_MS (health_period_ms)
+
+void audio_set_health_period_ms(long ms) { health_period_ms = ms > 0 ? ms : HEALTH_PERIOD_DEFAULT_MS; }
 
 static volatile unsigned write_recoveries; // counted in pcm_write_recover()
 

@@ -48,6 +48,12 @@ void gridpage_set_entries(lv_obj_t *grid, gui_config_t *cfg, const grid_entry_t 
 // out again from the new pixels.
 void gridpage_icons_changed(void);
 
+// The text menu (a flat-tile skin's tiled pages as lists of large words): when
+// `screen` is such a page its words make their entrance, from the right for
+// `dir` > 0, from the left for `dir` < 0, none for 0, and true is returned so
+// that the caller leaves the page glide out.
+bool gridpage_text_enter(lv_obj_t *screen, int dir);
+
 // Lets the tiles of a grid be put in another order by hand, the way icons on
 // a phone's home screen are: a tile held for a moment comes up under the
 // finger, the others make room where it is carried, and it stays where it is
@@ -88,5 +94,20 @@ void gridpage_show_empty(lv_obj_t *grid, lv_obj_t *panel, bool empty);
 // for every second; when it is back, `card_back` is called (the page decides
 // again between its tiles and the scan panel).
 void gridpage_show_no_card(lv_obj_t *grid, lv_obj_t *panel, void (*card_back)(void));
+
+// The words of the text page on `screen` arriving one after another, as on the
+// first page: for a page that comes back into view without a step in the
+// history (the player put away over it). False when it is not a text page.
+bool gridpage_text_reveal(lv_obj_t *screen);
+
+// A word of the text menu has just been touched and the page it opens is not a
+// text page: `head` is that page's large heading, which the word grows into
+// (`opa` is how faint the heading is drawn, of 255). Does nothing when no word
+// is waiting.
+void gridpage_text_fly_to(lv_obj_t *head, int opa);
+
+// `src` in capitals or in small letters (UTF-8, the Latin, Greek and Cyrillic
+// letters), as the text look writes its words.
+void gridpage_text_case(char *dst, size_t cap, const char *src, bool upper);
 
 #endif /* GRIDPAGE_H */

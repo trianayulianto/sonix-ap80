@@ -1,4 +1,4 @@
-Doto here is modified for Sonix ("Doto Sonix"): proportional spacing and single-dot period/colon, made with upd22/respace.py.
+Doto here is modified for Sonix ("Doto Sonix"): proportional spacing and single-dot period/colon, made with ap80/tools/doto_respace.py.
 Copyright 2024 The Doto Project Authors (https://github.com/oliverlalan/Doto)
 Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
 

@@ -7,6 +7,7 @@
 #include "lvgl/lvgl.h"
 
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/settings/appearance.h"
 #include "src/gui/shell/iconpack.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/theme.h"
@@ -57,7 +58,7 @@ static const char *preset_label(int index) {
 
 const char *lookpicker_theme_name(void) {
 	int skin = theme_get_skin();
-	return skin >= 0 ? theme_skin_name(skin) : preset_label(theme_get_preset());
+	return skin >= 0 ? theme_shown_name(theme_skin_name(skin)) : preset_label(theme_get_preset());
 }
 
 static void apply_theme_row(int i) {
@@ -99,6 +100,9 @@ static void finish_cb(void *unused) {
 		veil = NULL;
 	}
 	free_previews();
+	// A theme that is a whole skin goes on in three steps, the last two in
+	// done_cb: one repaint for all of them.
+	theme_batch_begin();
 	if (have_pending) {
 		have_pending = false;
 		if (kind == PICK_THEMES) {
@@ -114,6 +118,7 @@ static void finish_cb(void *unused) {
 	if (done_cb) {
 		done_cb();
 	}
+	theme_batch_end();
 }
 
 static void close_cb(lv_event_t *e) {
@@ -175,7 +180,8 @@ static lv_obj_t *add_section(lv_obj_t *list, const char *text) {
 
 // One theme, painted in its own colours: the page behind, a card with the
 // name and a line of small text on it, and the accent as a dot.
-static lv_obj_t *add_theme_row(lv_obj_t *list, int index, const char *name, const theme_palette_t *p, bool current) {
+static lv_obj_t *add_theme_row(lv_obj_t *list, int index, const char *name, const theme_palette_t *p, bool current,
+							   const lv_image_dsc_t *tile) {
 	lv_obj_t *row = add_row(list, index, current);
 	lv_obj_set_style_bg_color(row, p->screen_bg, 0);
 	lv_obj_set_style_bg_color(row, p->screen_bg, LV_STATE_PRESSED);
@@ -203,14 +209,22 @@ static lv_obj_t *add_theme_row(lv_obj_t *list, int index, const char *name, cons
 	lv_label_set_long_mode(text, LV_LABEL_LONG_DOT);
 	lv_obj_set_style_text_font(text, &font_ui_22, 0);
 	lv_obj_set_style_text_color(text, p->text_primary, 0);
-	lv_label_set_text(text, name);
+	lv_label_set_text(text, theme_shown_name(name));
 	lv_obj_set_clickable(text, false);
 
-	lv_obj_t *small = lv_label_create(card);
-	lv_obj_set_style_text_font(small, &font_ui_20, 0);
-	lv_obj_set_style_text_color(small, p->text_secondary, 0);
-	lv_label_set_text(small, "Aa");
-	lv_obj_set_clickable(small, false);
+	// A whole skin shows its music tile: it brings its icons along. A colour
+	// theme shows "Aa" in its muted colour.
+	if (tile) {
+		lv_obj_t *img = lv_image_create(card);
+		lv_image_set_src(img, tile);
+		lv_obj_set_clickable(img, false);
+	} else {
+		lv_obj_t *small = lv_label_create(card);
+		lv_obj_set_style_text_font(small, &font_ui_20, 0);
+		lv_obj_set_style_text_color(small, p->text_secondary, 0);
+		lv_label_set_text(small, "Aa");
+		lv_obj_set_clickable(small, false);
+	}
 
 	lv_obj_t *dot = lv_obj_create(card);
 	lv_obj_set_size(dot, 22, 22);
@@ -223,9 +237,20 @@ static lv_obj_t *add_theme_row(lv_obj_t *list, int index, const char *name, cons
 	return row;
 }
 
-// The order of the themes: Sonix's own two, then the colour themes, then the
-// skins on the card. `section[i]` is 0, 1 or 2 for those three groups.
+// The order of the themes, in three groups (`section[i]` 0, 1 or 2):
+//  0  whole skins, which bring their font and icons with the Whole skin
+//     switch: Sonix's own two, then the skins on the card that have an icon
+//     pack or a font of their name (Mosaic, Nothing, ...), each dark one
+//     followed by its light one (the list is alphabetical);
+//  1  the colour themes;
+//  2  the other skins on the card, colours only.
 static int theme_order(bool is_skin[], int index[], int section[], int max) {
+	static bool whole[MAX_ROWS];
+	int skins = theme_skin_count();
+	if (skins > MAX_ROWS) {
+		skins = MAX_ROWS;
+	}
+	appearance_skins_whole_look(whole, skins);
 	int n = 0;
 	for (int pass = 0; pass < 2; pass++) {
 		for (int i = 0; i < THEME_PRESET_COUNT && n < max; i++) {
@@ -233,17 +258,65 @@ static int theme_order(bool is_skin[], int index[], int section[], int max) {
 			if (own != (pass == 0)) {
 				continue;
 			}
+			if (pass == 1) {
+				break; // own two first, then the whole skins, then these
+			}
 			is_skin[n] = false;
 			index[n] = i;
-			section[n++] = pass;
+			section[n++] = 0;
+		}
+		if (pass == 0) {
+			for (int i = 0; i < skins && n < max; i++) {
+				if (whole[i]) {
+					is_skin[n] = true;
+					index[n] = i;
+					section[n++] = 0;
+				}
+			}
 		}
 	}
-	for (int i = 0; i < theme_skin_count() && n < max; i++) {
-		is_skin[n] = true;
+	for (int i = 0; i < THEME_PRESET_COUNT && n < max; i++) {
+		if (i == 0 || strcmp(theme_preset_name(i), "Light") == 0) {
+			continue;
+		}
+		is_skin[n] = false;
 		index[n] = i;
-		section[n++] = 2;
+		section[n++] = 1;
+	}
+	for (int i = 0; i < skins && n < max; i++) {
+		if (!whole[i]) {
+			is_skin[n] = true;
+			index[n] = i;
+			section[n++] = 2;
+		}
 	}
 	return n;
+}
+
+// The icon pack a whole skin brings ("" for Sonix's own), for its picture:
+// the pack of the skin's name or, for "<name> Light", the pack "<name>".
+static const char *row_pack(int i, char *out, size_t cap) {
+	out[0] = 0;
+	if (!row_is_skin[i]) {
+		return out;
+	}
+	const char *skin = theme_skin_name(row_index[i]);
+	char base[64];
+	snprintf(base, sizeof(base), "%s", skin);
+	size_t len = strlen(base), k = strlen(" Light");
+	if (len > k && strcmp(base + len - k, " Light") == 0) {
+		base[len - k] = 0;
+	}
+	int n = iconpack_count();
+	for (int pass = 0; pass < 2; pass++) {
+		for (int p = 0; p < n; p++) {
+			if (strcmp(iconpack_name(p), pass == 0 ? skin : base) == 0) {
+				snprintf(out, cap, "%s", iconpack_name(p));
+				return out;
+			}
+		}
+	}
+	return out;
 }
 
 static lv_obj_t *fill_themes(lv_obj_t *list) {
@@ -253,15 +326,23 @@ static lv_obj_t *fill_themes(lv_obj_t *list) {
 	row_count = theme_order(row_is_skin, row_index, section, MAX_ROWS);
 	for (int i = 0; i < row_count; i++) {
 		if (i == 0 || section[i] != section[i - 1]) {
-			static const char *const cs[] = {"Sonix", "Barevn\xC3\xA9 motivy", "Skiny"};
-			static const char *const en[] = {"Sonix", "Colour themes", "Skins"};
+			static const char *const cs[] = {"Cel\xC3\xBD skin", "Barevn\xC3\xA9 motivy",
+											 "Skiny, jen barvy"};
+			static const char *const en[] = {"Whole skin", "Colour themes",
+											 "Skins, colours only"};
 			add_section(list, (picker_czech() ? cs : en)[section[i]]);
 		}
 		row_name[i][0] = 0;
 		bool cur = row_is_skin[i] ? skin == row_index[i] : skin < 0 && preset == row_index[i];
 		const char *name = row_is_skin[i] ? theme_skin_name(row_index[i]) : preset_label(row_index[i]);
 		const theme_palette_t *p = row_is_skin[i] ? theme_skin_palette(row_index[i]) : theme_preset_palette(row_index[i]);
-		lv_obj_t *row = add_theme_row(list, i, name, p, cur);
+		const lv_image_dsc_t *tile = NULL;
+		if (section[i] == 0) {
+			char pack[64];
+			row_image[i][0] = iconpack_preview(row_pack(i, pack, sizeof(pack)), "music", true, 34);
+			tile = row_image[i][0];
+		}
+		lv_obj_t *row = add_theme_row(list, i, name, p, cur, tile);
 		if (cur) {
 			current_row = row;
 		}
@@ -360,10 +441,10 @@ static void open_list(pick_kind_t what, const char *title, void (*on_done)(void)
 			// The name in its own face, and a line of sample text under it.
 			row_font[i] = fonts_preview_open(row_name[i], PREVIEW_FONT_PX);
 			const lv_font_t *face = row_font[i] ? row_font[i] : &font_ui_24;
-			add_label(row, row_name[i][0] ? row_name[i] : "MiSans", face, false);
+			add_label(row, row_name[i][0] ? theme_shown_name(row_name[i]) : "MiSans", face, false);
 			add_label(row, "Abc \xC4\x8D\xC5\x99\xC5\xBE 0123  12:45", face, true);
 		} else {
-			add_label(row, row_name[i][0] ? row_name[i] : "Sonix", &font_ui_22, false);
+			add_label(row, row_name[i][0] ? theme_shown_name(row_name[i]) : "Sonix", &font_ui_22, false);
 			lv_obj_t *strip = lv_obj_create(row);
 			lv_obj_set_size(strip, lv_pct(100), LV_SIZE_CONTENT);
 			lv_obj_set_style_bg_opa(strip, LV_OPA_TRANSP, 0);

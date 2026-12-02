@@ -1,4 +1,4 @@
-# Nothing (inspired by Nothing Phone 2): black, white text, red accent
+# Not a Thing (shown under that name; the files keep the old one): black, white text, red accent
 name = Nothing
 screen = 0x000000
 card = 0x101010

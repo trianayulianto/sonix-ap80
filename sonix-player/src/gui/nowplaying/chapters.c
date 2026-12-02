@@ -9,6 +9,7 @@
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/shell/scrolltext.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
@@ -115,6 +116,9 @@ static lv_obj_t *make_row(int i, const char *title, const char *clock, bool play
 	lv_obj_set_height(label, 32);
 	lv_obj_add_style(label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(label, &font_ui_24, 0);
+	if (theme_text_menu()) {
+		scrolltext_auto(label); // the text look cuts no name short
+	}
 
 	lv_obj_t *time_label = NULL;
 	if (clock) {

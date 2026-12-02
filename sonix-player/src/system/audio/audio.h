@@ -266,4 +266,8 @@ bool audio_external_begin_yielding(int sample_rate, int channels, int bits, int 
 int audio_external_write(const void *frames, int count);
 void audio_external_end(void);
 
+// How often the playback health line is written while a track plays: 0 puts
+// back the default ten seconds. Energy Saver stretches it with the screen dark.
+void audio_set_health_period_ms(long ms);
+
 #endif // AUDIO_H

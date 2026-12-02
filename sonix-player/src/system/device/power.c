@@ -65,6 +65,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef HOST_BUILD
+#include <execinfo.h>
+#endif
+#include <limits.h>
+#include <stdint.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 
 // How often the power state machine polls. Kept short so a power-button press
 // feels responsive; the work done per tick is trivial.
@@ -747,6 +755,278 @@ static bool wifi_wanted(void) {
 // vanish whenever the two do not coincide -- pausing an internet station an hour
 // into a dark screen would take the Wi-Fi down on the next pass. The wait exists
 // so that a pause somebody is about to undo does not cost a reassociation.
+// ---------------------------------------------------------------------------
+// Energy Saver
+//
+// Not a different way of playing: the sound path, the decoder and the DAC are
+// left exactly as they are. What it trims is the player waking up for nothing
+// while the screen is dark -- each wake-up is the core leaving its idle state,
+// and each log line a write that keeps the card awake.
+// ---------------------------------------------------------------------------
+#define SAVER_TICK_MS 1000		  // the power tick with the screen dark
+#define SAVER_LOOP_SLEEP_MS 1000  // the main loop's longest sleep, likewise
+#define SAVER_HEALTH_MS 60000	  // the playback health line, likewise
+
+static bool g_energy_saver;
+static bool g_saver_dark; // the saver's dark-screen settings are in force
+
+bool power_energy_saver(void) { return g_energy_saver; }
+
+// The radios are left exactly as they are without the saver. On the AP80 the
+// first 2.0 test parked Wi-Fi after 15 s and touched its power-save mode, and
+// the device was reset by the hardware watchdog during that Wi-Fi power-off
+// (bcmdhd dhd_stop on an SDIO bus already throwing errors), 2026-11-28. Until
+// the radio teardown is understood the saver does not go near it.
+static uint32_t radio_park_after_ms(void) { return g_radio_park_after_ms; }
+
+uint32_t power_main_loop_max_sleep_ms(void) { return g_saver_dark ? SAVER_LOOP_SLEEP_MS : POWER_TICK_MS; }
+
+// Wi-Fi power save (the radio sleeps between beacons), the same two calls
+// wifitransfer.c makes to switch it off, the other way round. Only while
+// nothing on the player is a server: in power save the AP80's CYW43438 misses
+// unsolicited traffic, which is all AirPlay, DLNA, SonixLink and the transfer
+// page live on. Streaming, radio and downloads are connections the player
+// opens itself and do not mind.
+#define SAVER_SIOCSIWPOWER 0x8B2C
+struct saver_iwreq {
+	char ifname[IFNAMSIZ];
+	union {
+		struct {
+			int value;
+			unsigned char fixed;
+			unsigned char disabled;
+			unsigned short flags;
+		} power;
+		char pad[16];
+	} u;
+};
+struct saver_wl_ioctl {
+	unsigned int cmd;
+	void *buf;
+	unsigned int len;
+	unsigned char set;
+	unsigned int used;
+	unsigned int needed;
+};
+
+// The PM value the radio had before the saver touched it, put back at the wake
+// so the screen-on behaviour is exactly what it was without the saver. -1:
+// nothing to put back.
+static int g_wifi_pm_saved = -1;
+
+static int wl_pm_ioctl(int fd, unsigned int cmd, int *pm) {
+	struct saver_wl_ioctl wl = {.cmd = cmd, .buf = pm, .len = sizeof(*pm), .set = cmd == 86};
+	struct ifreq ifr;
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", "wlan0");
+	ifr.ifr_data = (char *)&wl;
+	return ioctl(fd, SIOCDEVPRIVATE, &ifr);
+}
+
+__attribute__((unused)) static void wifi_power_save_on(void) {
+	if (!wifi_get_enabled() || wifitransfer_get_enabled() || airplay_get_enabled() || dlna_get_enabled() ||
+		sonixlink_get_enabled()) {
+		return;
+	}
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		return;
+	}
+	int before = -1;
+	if (wl_pm_ioctl(fd, 85 /* WLC_GET_PM */, &before) != 0) {
+		before = -1;
+	}
+	if (before == 2) {
+		close(fd);
+		printf("power: saver: Wi-Fi power save was already on\n");
+		return;
+	}
+
+	struct saver_iwreq wrq;
+	memset(&wrq, 0, sizeof(wrq));
+	snprintf(wrq.ifname, sizeof(wrq.ifname), "%s", "wlan0");
+	wrq.u.power.disabled = 0;
+	int r1 = ioctl(fd, SAVER_SIOCSIWPOWER, &wrq);
+	int e1 = r1 < 0 ? errno : 0;
+
+	int pm = 2; // PM_FAST: sleeps between beacons, wakes at once for traffic
+	int r2 = wl_pm_ioctl(fd, 86 /* WLC_SET_PM */, &pm);
+	int e2 = r2 < 0 ? errno : 0;
+	close(fd);
+	if (r2 == 0 && before >= 0) {
+		g_wifi_pm_saved = before;
+	}
+	printf("power: saver: Wi-Fi power save on (was PM %d): wext %s, wl PM 2 %s\n", before,
+		   r1 == 0 ? "ok" : strerror(e1), r2 == 0 ? "ok" : strerror(e2));
+}
+
+__attribute__((unused)) static void wifi_power_save_restore(void) {
+	if (g_wifi_pm_saved < 0) {
+		return;
+	}
+	int pm = g_wifi_pm_saved;
+	g_wifi_pm_saved = -1;
+	if (!wifi_get_enabled()) {
+		return; // the radio went down meanwhile and comes back with its own default
+	}
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		return;
+	}
+	int r = wl_pm_ioctl(fd, 86 /* WLC_SET_PM */, &pm);
+	close(fd);
+	printf("power: saver: Wi-Fi power save back to PM %d (%s)\n", pm, r == 0 ? "ok" : strerror(errno));
+}
+
+// Every LVGL timer still running with the screen dark, written down once per
+// dark spell: each of them wakes the core, and this is the list to look at
+// when the device still wakes more often than it should.
+static void log_running_timers(void) {
+	int running = 0;
+	for (lv_timer_t *t = lv_timer_get_next(NULL); t; t = lv_timer_get_next(t)) {
+		if (lv_timer_get_paused(t)) {
+			continue;
+		}
+		running++;
+		void *cb = (void *)t->timer_cb;
+		const char *name = "?";
+#ifdef HOST_BUILD
+		char **sym = backtrace_symbols(&cb, 1);
+		char namebuf[96] = "?";
+		if (sym) {
+			snprintf(namebuf, sizeof(namebuf), "%s", sym[0]);
+			free(sym);
+		}
+		name = namebuf;
+#endif
+		printf("power: saver: timer running in the dark: %p %s every %u ms\n", cb, name, (unsigned)t->period);
+	}
+	printf("power: saver: %d timers running in the dark\n", running);
+}
+
+// The dark-screen half: on at the blank, off at the wake (or when the switch
+// goes off while the screen is dark).
+static void saver_dark_apply(bool dark) {
+	if (dark == g_saver_dark) {
+		return;
+	}
+	g_saver_dark = dark;
+	if (g_power_timer) {
+		lv_timer_set_period(g_power_timer, dark ? SAVER_TICK_MS : POWER_TICK_MS);
+	}
+	audio_set_health_period_ms(dark ? SAVER_HEALTH_MS : 0);
+	if (dark) {
+		log_running_timers();
+	}
+	printf("power: saver: %s\n", dark ? "screen dark, waking less often" : "screen on, normal pace");
+}
+
+// Online features off: switching the saver on takes Wi-Fi and Bluetooth down,
+// switching it off brings back the ones it took down. Through the same
+// switches the control centre uses, one radio per power tick, and never under
+// something using the radio -- a stream, a download, a server, headphones --
+// which is left alone until it is done. A radio the user switches on again
+// while the saver is on stays on.
+static bool g_saver_radios_pending; // still to be taken down
+static bool g_saver_took_wifi, g_saver_took_bt;
+
+static void saver_radios_tick(void) {
+	if (!g_saver_radios_pending) {
+		return;
+	}
+	if (bluetooth_get_enabled() && !bluetooth_in_use() && !bluetooth_busy()) {
+		g_saver_took_bt = true;
+		printf("power: saver: Bluetooth off\n");
+		bluetooth_set_enabled_transient(false);
+		mem_defer_after_radio_change();
+		return; // one radio per pass, as park_radios_if_idle() does
+	}
+	if (wifi_get_enabled() && !wifi_wanted()) {
+		g_saver_took_wifi = true;
+		printf("power: saver: Wi-Fi off\n");
+		wifi_set_enabled_transient(false);
+		mem_defer_after_radio_change();
+		return;
+	}
+	if ((!wifi_get_enabled() || g_saver_took_wifi) && (!bluetooth_get_enabled() || g_saver_took_bt)) {
+		g_saver_radios_pending = false;
+	}
+}
+
+static void saver_radios_restore(void) {
+	g_saver_radios_pending = false;
+	if (g_saver_took_wifi && !wifi_get_enabled()) {
+		printf("power: saver: Wi-Fi back on\n");
+		wifi_set_enabled_transient(true);
+	}
+	if (g_saver_took_bt && !bluetooth_get_enabled()) {
+		printf("power: saver: Bluetooth back on\n");
+		bluetooth_set_enabled_transient(true);
+	}
+	g_saver_took_wifi = g_saver_took_bt = false;
+}
+
+void power_set_energy_saver(bool enabled) {
+	if (enabled == g_energy_saver) {
+		return;
+	}
+	g_energy_saver = enabled;
+	printf("power: Energy Saver %s\n", enabled ? "on" : "off");
+	if (enabled) {
+		g_saver_radios_pending = true;
+	} else {
+		saver_radios_restore();
+	}
+	saver_dark_apply(enabled && !g_screen_on);
+}
+
+// One line a minute on battery: what the gauge says the player draws, with what
+// it was doing. Read from the log, it is the measurement the saver is judged by.
+#define DRAW_LOG_MS 60000
+static uint32_t g_draw_logged_ms;
+
+static void log_draw(uint32_t now, bool playing, bool on_cable) {
+	if (on_cable || since(g_draw_logged_ms, now) < DRAW_LOG_MS) {
+		return;
+	}
+	g_draw_logged_ms = now;
+	int ma = read_battery_milliamps();
+	if (ma == INT32_MIN) {
+		return;
+	}
+	printf("power: draw %d mA at %d mV, %s%%, screen %s, %s, Wi-Fi %s, BT %s, saver %s\n", ma,
+		   read_battery_millivolts(), read_battery_percent(), g_screen_on ? "on" : "off",
+		   playing ? "playing" : "idle", wifi_get_enabled() ? "on" : "off", bluetooth_get_enabled() ? "on" : "off",
+		   g_energy_saver ? "on" : "off");
+}
+
+// What the kernel offers for a slower core, written down once at startup so a
+// log from the device answers whether the clock can be lowered at all.
+static void log_cpufreq(void) {
+	static const char *names[] = {"scaling_driver", "scaling_available_governors", "scaling_governor",
+								  "scaling_available_frequencies", "cpuinfo_min_freq", "cpuinfo_max_freq",
+								  "scaling_cur_freq"};
+	char path[128];
+	snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cpufreq");
+	if (access(path, F_OK) != 0) {
+		printf("power: cpufreq: none (%s missing)\n", path);
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cpufreq/%s", names[i]);
+		FILE *f = fopen(path, "r");
+		if (!f) {
+			continue;
+		}
+		char line[256] = "";
+		if (fgets(line, sizeof(line), f)) {
+			line[strcspn(line, "\r\n")] = '\0';
+			printf("power: cpufreq: %s = %s\n", names[i], line);
+		}
+		fclose(f);
+	}
+}
+
 static uint32_t g_wifi_idle_since;
 static uint32_t g_bt_idle_since;
 
@@ -768,13 +1048,14 @@ static void park_radios_if_idle(uint32_t now) {
 	// both in the same tick means writing to the SDIO chip while its neighbour's
 	// teardown is still in flight, which wedges the suspend path. The next pass
 	// is 250 ms away; the second radio can wait for it.
-	if (!g_bt_parked && bluetooth_get_enabled() && since(g_bt_idle_since, now) >= g_radio_park_after_ms) {
+	uint32_t park_after = radio_park_after_ms();
+	if (!g_bt_parked && bluetooth_get_enabled() && since(g_bt_idle_since, now) >= park_after) {
 		fprintf(stderr, "power: parking Bluetooth after %u ms unused\n", since(g_bt_idle_since, now));
 		park_bluetooth_now();
 		return;
 	}
 
-	if (g_wifi_parked || !wifi_get_enabled() || since(g_wifi_idle_since, now) < g_radio_park_after_ms) {
+	if (g_wifi_parked || !wifi_get_enabled() || since(g_wifi_idle_since, now) < park_after) {
 		return;
 	}
 
@@ -1562,6 +1843,10 @@ void power_screen_off(void) {
 	// seconds of clock, not however long was left on the slow timer.
 	clock_remember();
 
+	if (g_energy_saver) {
+		saver_dark_apply(true);
+	}
+
 	fprintf(stderr, "power: screen off\n");
 }
 
@@ -1595,6 +1880,7 @@ void power_screen_on(void) {
 		return;
 	}
 	g_screen_on = true;
+	saver_dark_apply(false);
 
 	// And disarms the automatic-shutdown RTC alarm: there is a user. The
 	// shutdown timer goes back to zero here and stays there until the screen is
@@ -1773,6 +2059,7 @@ static void power_timer_cb(lv_timer_t *timer) {
 	}
 	g_usb_present_last = usb_now;
 	g_usb_present_known = true;
+	log_draw(now, playing, usb_now);
 
 	// The automatic shutdown is a shutdown timer, and behaves like one: it is
 	// held at zero for as long as the screen is on or the player is doing
@@ -1812,6 +2099,9 @@ static void power_timer_cb(lv_timer_t *timer) {
 
 	// 4a-bis-2. the radios, a minute after the screen goes dark
 	park_radios_if_idle(now);
+
+	// 4a-bis-2b. Energy Saver's online features off, once nothing uses them
+	saver_radios_tick();
 
 	// 4a-bis-3. the real sleep, a minute after the screen goes dark. Stopped and
 	//           off the network, the SoC halts the way the stock binary makes it
@@ -1989,6 +2279,8 @@ void power_init(const power_config_t *cfg, lv_display_t *disp) {
 	g_radio_park_after_ms = (uint32_t)park_secs * 1000u;
 
 	g_power_timer = lv_timer_create(power_timer_cb, POWER_TICK_MS, NULL);
+	g_draw_logged_ms = now;
+	log_cpufreq();
 
 	printf("power: initialized (max_brightness=%ld, on=%ld, screen_off=%s/%ums, mem=%s/%lus)\n", g_max_brightness,
 		   g_cfg.brightness, g_cfg.screen_off_enabled ? "on" : "off", g_cfg.screen_off_timeout_ms,

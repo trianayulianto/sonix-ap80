@@ -16,6 +16,7 @@
 #include <ucontext.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
 
 #include "src/gui/nowplaying/cover.h"
 #include "src/system/audio/waveform.h"
@@ -1519,6 +1520,126 @@ static void blit_offset(uint16_t *dst, const uint16_t *src, const lv_area_t *are
 	}
 }
 
+// ---------------------------------------------------------------------------
+// The copy into the framebuffer and the page flip, on a thread of their own.
+//
+// FBIOPAN_DISPLAY is latched on the panel's vsync and the ioctl does not
+// return until then. Made on the main thread it held the whole program for up
+// to a frame's time (7 to 13 ms in the device's perf: lines, against 1 to 5 ms
+// to draw the frame), so LVGL's 16 ms refresh slot was missed and motion ran at
+// 20 to 30 frames a second, with or without the animations.
+//
+// Now the flush hands the finished frame to this thread and returns at once:
+// the main loop goes on with input, timers and animation while the copy and
+// the flip wait for the panel. LVGL does not touch the RAM page again before
+// the flip is done -- with one buffer it waits for the flush at the start of
+// the next frame (flip_wait_cb below), by which time the panel has normally
+// long taken it.
+// ---------------------------------------------------------------------------
+
+static pthread_mutex_t flip_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t flip_cond = PTHREAD_COND_INITIALIZER;
+static bool flip_thread_up;
+static bool flip_job;	 // a frame waiting for the thread
+static bool flip_busy;	 // the thread has not finished the last frame
+static lv_display_t *flip_disp;
+static const uint16_t *flip_src;
+static lv_area_t flip_area;
+static bool flip_second_page;
+static bool flip_rotated;
+
+// The driver answers EBUSY while the last pan has not been taken by the panel
+// yet. Left at that, the frame just drawn is never shown, and the next one is
+// drawn into the page still on the panel: a dropped frame, then a torn one.
+// So a busy driver is asked again, a couple of milliseconds apart, for about as
+// long as one refresh of the panel; and the page is only taken as shown once
+// the driver has said yes.
+#define PAN_BUSY_TRIES 10
+#define PAN_BUSY_WAIT_US 2000
+
+static void pan_to(bool second_page) {
+	struct fb_var_screeninfo var = fb_var;
+	var.yoffset = second_page ? fb_var.yres : 0;
+	for (int tries = 0;; tries++) {
+		if (ioctl(fb_fd, FBIOPAN_DISPLAY, &var) == 0) {
+			fb_var.yoffset = var.yoffset;
+			return;
+		}
+		if (errno == EBUSY && tries < PAN_BUSY_TRIES) {
+			usleep(PAN_BUSY_WAIT_US);
+			continue;
+		}
+		// One warning, not one per frame.
+		static bool warned;
+		if (!warned) {
+			perror("fb: FBIOPAN_DISPLAY");
+			warned = true;
+		}
+		return;
+	}
+}
+
+static void *flip_thread(void *unused) {
+	(void)unused;
+	pthread_mutex_lock(&flip_lock);
+	for (;;) {
+		while (!flip_job) {
+			pthread_cond_wait(&flip_cond, &flip_lock);
+		}
+		flip_job = false;
+		lv_area_t area = flip_area;
+		bool second_page = flip_second_page;
+		bool rotated = flip_rotated;
+		const uint16_t *src = flip_src;
+		pthread_mutex_unlock(&flip_lock);
+
+		uint16_t *dst = (uint16_t *)(fb_mem + (second_page ? fb_page_size : 0));
+		if (!area_is_empty(&area)) {
+			if (fb_xoff) {
+				blit_offset(dst, src, &area, rotated);
+			} else {
+				blit_rotated_180(dst, src, &area, (int32_t)fb_var.xres, (int32_t)fb_var.yres);
+			}
+		}
+
+		pthread_mutex_lock(&flip_lock);
+		pan_to(second_page); // under the lock: the wake kick and the screen copy read fb_var too
+		flip_busy = false;
+		lv_display_flush_ready(flip_disp);
+		pthread_cond_broadcast(&flip_cond);
+	}
+	return NULL;
+}
+
+// LVGL's wait for the last flush, without spinning: on a single core a busy
+// wait would take the processor away from the very thread it waits for.
+static void flip_wait_cb(lv_display_t *disp) {
+	(void)disp;
+	pthread_mutex_lock(&flip_lock);
+	while (flip_busy) {
+		pthread_cond_wait(&flip_cond, &flip_lock);
+	}
+	pthread_mutex_unlock(&flip_lock);
+}
+
+// For anything outside the flush that reads or sets the page on screen.
+static void flip_settle(void) {
+	if (flip_thread_up) {
+		flip_wait_cb(NULL);
+	}
+}
+
+static void flip_thread_start(lv_display_t *disp) {
+	flip_disp = disp;
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, flip_thread, NULL) == 0) {
+		pthread_detach(thread);
+		flip_thread_up = true;
+		lv_display_set_flush_wait_cb(disp, flip_wait_cb);
+		printf("fb: copy and page flip on their own thread\n");
+	}
+}
+
 static void fb_pan_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px) {
 	bool second_page;
 
@@ -1538,7 +1659,7 @@ static void fb_pan_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *
 		lv_area_t redraw = rot_page_pending[target];
 		area_merge(&redraw, &rot_frame_dirty);
 
-		if (!area_is_empty(&redraw)) {
+		if (!flip_thread_up && !area_is_empty(&redraw)) {
 			if (fb_xoff) {
 				blit_offset((uint16_t *)(fb_mem + (second_page ? fb_page_size : 0)), (const uint16_t *)px, &redraw,
 							fb_rotated);
@@ -1551,20 +1672,25 @@ static void fb_pan_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *
 		area_clear(&rot_page_pending[target]);
 		area_merge(&rot_page_pending[target ? 0 : 1], &rot_frame_dirty); // the other page still owes it
 		area_clear(&rot_frame_dirty);
+
+		if (flip_thread_up) {
+			pthread_mutex_lock(&flip_lock);
+			flip_src = (const uint16_t *)px;
+			flip_area = redraw;
+			flip_second_page = second_page;
+			flip_rotated = fb_rotated;
+			flip_busy = true;
+			flip_job = true;
+			pthread_cond_broadcast(&flip_cond);
+			pthread_mutex_unlock(&flip_lock);
+			return; // the thread says flush_ready once the panel has the page
+		}
 	} else {
 		second_page = (px >= fb_mem + fb_page_size);
 	}
 
 	if (lv_display_flush_is_last(disp)) {
-		fb_var.yoffset = second_page ? fb_var.yres : 0;
-		if (ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var) < 0) {
-			// One warning, not one per frame.
-			static bool warned;
-			if (!warned) {
-				perror("fb: FBIOPAN_DISPLAY");
-				warned = true;
-			}
-		}
+		pan_to(second_page);
 	}
 	lv_display_flush_ready(disp);
 }
@@ -1676,6 +1802,7 @@ static lv_display_t *try_panned_display(void) {
 		area_set_full(&rot_page_pending[1]);
 		lv_display_set_buffers(disp, off_page, NULL, (uint32_t)off_size, LV_DISPLAY_RENDER_MODE_DIRECT);
 		printf("fb: drawing %dx%u, copied %d columns in\n", (int)disp_w, fb_var.yres, (int)fb_xoff);
+		flip_thread_start(disp);
 	} else {
 		lv_display_set_buffers(disp, fb_mem, fb_mem + fb_page_size, (uint32_t)fb_page_size,
 							   LV_DISPLAY_RENDER_MODE_DIRECT);
@@ -1716,6 +1843,7 @@ uint16_t *display_capture_frame(int *out_w, int *out_h) {
 		return NULL;
 	}
 
+	flip_settle();
 	const uint8_t *page = fb_mem + (fb_var.yoffset ? fb_page_size : 0);
 	memcpy(copy, page, fb_page_size);
 
@@ -1747,6 +1875,7 @@ uint16_t *display_capture_frame(int *out_w, int *out_h) {
 
 void display_wake_begin(lv_display_t *disp) {
 	if (fb_fd >= 0) {
+		flip_settle();
 		fb_var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
 		if (ioctl(fb_fd, FBIOPUT_VSCREENINFO, &fb_var) < 0) {
 			perror("fb: FBIOPUT_VSCREENINFO (wake)");
@@ -1802,6 +1931,7 @@ void display_set_rotated(bool rotated) {
 	if (!fb_display || rotated == fb_rotated) {
 		return;
 	}
+	flip_settle();
 
 	if (fb_xoff) {
 		// Already drawing into a RAM page: only the copy changes.
@@ -2044,6 +2174,8 @@ static void test_screen_cb(lv_timer_t *t) {
 	} else if (which && strcmp(which, "ytm_search") == 0) {
 		extern void ytmpage_test_open_search(void);
 		ytmpage_test_open_search();
+	} else if (which && strncmp(which, "gameboy:", 8) == 0) {
+		gearboyplay_open(which + 8, "Test");
 	} else if (which && strcmp(which, "flappy") == 0) {
 		flappybird_open();
 	} else if (which && strcmp(which, "appearance") == 0) {
@@ -2343,7 +2475,7 @@ int main(int argc, char **argv) {
 	splash_show();
 
 	// The saved icon pack, before any other widget takes an icon. After the
-	// start screen and not before the fonts as it used to be: reading a pack
+	// start screen, not before the fonts: reading a pack
 	// of ~190 pictures from the card takes about three seconds on the AP80,
 	// and those were three seconds of black screen.
 	iconpack_init();
@@ -2826,8 +2958,11 @@ int main(int argc, char **argv) {
 			}
 		}
 		power_keep_animations_paused();
-		if (time_till_next > MAIN_LOOP_MAX_SLEEP_MS) {
-			time_till_next = MAIN_LOOP_MAX_SLEEP_MS; // also catches LV_NO_TIMER_READY
+		// Energy Saver lets the loop sleep a second at a time with the screen
+		// dark; still capped, for the reason above.
+		uint32_t max_sleep = power_main_loop_max_sleep_ms();
+		if (time_till_next > max_sleep) {
+			time_till_next = max_sleep; // also catches LV_NO_TIMER_READY
 		}
 
 		struct pollfd wake = {.fd = gui_post_wake_fd(), .events = POLLIN};

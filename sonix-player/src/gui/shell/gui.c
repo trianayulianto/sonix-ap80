@@ -1,4 +1,5 @@
 #include "gui.h"
+#include "src/gui/shell/fpsmeter.h"
 
 #include <pthread.h>
 #include <stdint.h>
@@ -754,6 +755,7 @@ void gui_init(gui_config_t *cfg) {
 	playerstylepage_init(cfg); labels_settle();
 	menustylepage_init(cfg); labels_settle();
 	appearance_init(cfg); labels_settle();
+	fpsmeter_init();
 	language_init(cfg); labels_settle();
 	libraryscan_init(cfg); labels_settle();
 	msebsettings_init(cfg); labels_settle(); // before musicsettings: the MSEB page hangs its gear off it

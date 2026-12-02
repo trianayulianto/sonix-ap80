@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <linux/input.h>
 #include <linux/netlink.h>
 #include <pthread.h>
@@ -311,6 +312,25 @@ int read_battery_millivolts(void) {
 	}
 	long microvolts = atol(text);
 	return microvolts > 0 ? (int)(microvolts / 1000) : -1;
+}
+
+// What the gauge says flows out of the battery, in mA (positive while
+// discharging, whichever sign the driver uses), or INT32_MIN when it says
+// nothing.
+int read_battery_milliamps(void) {
+	if (g_battery_cfg && g_battery_cfg->battery_capacity_file) {
+		return INT32_MIN;
+	}
+	char text[24];
+	if (!battery_source[0] || !read_sysfs_line(POWER_SUPPLY_DIR, battery_source, "current_now", text, sizeof(text)) ||
+		!(text[0] == '-' || (text[0] >= '0' && text[0] <= '9'))) {
+		return INT32_MIN;
+	}
+	long microamps = atol(text);
+	if (microamps < 0) {
+		microamps = -microamps;
+	}
+	return (int)(microamps / 1000); // the power_supply ABI is in uA
 }
 
 // Set while something has deliberately stopped the charger -- DAC mode with

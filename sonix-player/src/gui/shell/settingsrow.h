@@ -17,6 +17,14 @@ lv_obj_t *settingsrow_title(lv_obj_t *screen, gui_config_t *cfg, const char *tex
 // How far down a page's content has to start to clear the heading and the
 // corner buttons.
 int settingsrow_content_top(gui_config_t *cfg);
+// With the text menu on, shows the page's heading large, thin and faded in
+// place of the usual one (and undoes it with the menu off). Called when the
+// page is shown; `dir` as for the page glide, 0 for no movement.
+void settingsrow_big_heading(lv_obj_t *screen, int dir);
+// That heading, once it is up; NULL on a page without one.
+lv_obj_t *settingsrow_big_heading_of(lv_obj_t *screen);
+// The heading settingsrow_title() put on `screen`, or NULL.
+lv_obj_t *settingsrow_title_of(lv_obj_t *screen);
 
 // Builds the page scaffolding (title + column container) and returns the
 // container the rows go into.
@@ -27,6 +35,15 @@ lv_obj_t *settingsrow_page(lv_obj_t *screen, gui_config_t *cfg, const char *titl
 // or a long title runs underneath them. Harmless to call with 1, and 0 gives a
 // page with no corner buttons the whole width back.
 void settingsrow_title_corner_slots(lv_obj_t *title, gui_config_t *cfg, int buttons);
+// The width at the right of that heading its corner buttons stand in (0 when
+// the page declared none).
+int settingsrow_title_corner_room(lv_obj_t *title);
+// Says the page stands those buttons a line lower in the text look, under the
+// big heading: the heading then keeps its whole line and is never cut short.
+void settingsrow_title_corner_below(lv_obj_t *title, bool below);
+// Gives `head`, a label a page keeps in place of `title`, the face, colour and
+// place of the text look's big heading.
+void settingsrow_big_heading_for(lv_obj_t *head, lv_obj_t *title, lv_obj_t *screen);
 
 // The heading a settingsrow_page() built, for a page whose title changes after
 // it is built (Language names itself in two languages and one of them moves).

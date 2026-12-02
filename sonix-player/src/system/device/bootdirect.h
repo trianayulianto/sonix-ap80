@@ -31,4 +31,7 @@ bool bootdirect_enabled(void);
 // Creates or removes the file. False when the card refused.
 bool bootdirect_set(bool on);
 
+// Why the last bootdirect_set() failed, in English, or "" after a success.
+const char *bootdirect_last_error(void);
+
 #endif /* BOOTDIRECT_H */

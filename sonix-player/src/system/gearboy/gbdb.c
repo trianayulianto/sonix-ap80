@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1 // strcasestr
 #include "gbdb.h"
 
 #include <ctype.h>
@@ -11,12 +12,14 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-// Where ROMs are looked for, under the card root. Two directories rather than
-// one because that is how collections are usually kept, and because which of
-// the two a file came from is half the answer to whether it is a colour title;
-// the extension is the other half.
-#define DIR_GB "Games/GB"
-#define DIR_GBC "Games/GBC"
+// Where ROMs are looked for: the WHOLE card, every folder (see walk_dir).
+// Games/GB and Games/GBC are not required, so a ROM copied anywhere is found,
+// but a file in a folder called GBC still counts as a colour title.
+#define DIR_GBC_NAME "GBC"
+
+// How deep the walk goes. Music libraries are Artist/Album/CD deep; eight is
+// well past any real collection and stops a symlink loop.
+#define WALK_MAX_DEPTH 8
 
 // Where what a game produces ends up: battery-backed RAM (.sav) and save
 // states (.state1). One directory for all of them, beside the ROMs rather than
@@ -46,18 +49,16 @@ void gbdb_set_root(const char *sd_root) {
 	pthread_mutex_unlock(&root_lock);
 }
 
-// See gbdb.h. The directory is not created here: whoever writes into it creates
-// it the first time it is actually needed.
-const char *gbdb_bios_dir(void) {
-	static char path[GBROM_PATH_MAX + 32];
+// The boot ROMs found by the last scan; "" when none.
+static char bios_dmg[GBROM_PATH_MAX];
+static char bios_cgb[GBROM_PATH_MAX];
+
+// See gbdb.h.
+void gbdb_bios_paths(char *dmg, char *cgb, size_t size) {
 	pthread_mutex_lock(&root_lock);
-	if (root_path[0]) {
-		snprintf(path, sizeof(path), "%s/Games/Bios", root_path);
-	} else {
-		path[0] = '\0';
-	}
+	snprintf(dmg, size, "%s", bios_dmg);
+	snprintf(cgb, size, "%s", bios_cgb);
 	pthread_mutex_unlock(&root_lock);
-	return path;
 }
 
 const char *gbdb_saves_dir(void) {
@@ -468,49 +469,180 @@ static bool romlist_push(romlist_t *l, const gbrom_t *r) {
 	return true;
 }
 
-// Lists the candidate files in one directory, without CRC or name. The
-// expensive work comes later, and only for the ones the cache does not cover.
-static void collect_dir(romlist_t *list, const char *root, const char *subdir, bool color_dir) {
-	char dir[WORK_PATH_MAX];
-	snprintf(dir, sizeof(dir), "%s/%s", root, subdir);
+// The boot ROM file names in circulation. The size settles it: the Game Boy's
+// is exactly 256 bytes, the Color's 2304 (2048 in some dumps without the
+// unused hole).
+static const char *const BIOS_DMG_NAMES[] = {"dmg_boot.bin", "dmg_rom.bin", "dmg0_rom.bin", "dmg0_boot.bin",
+											 "gb_bios.bin", "dmg_bios.bin", "bios.gb", "gb_boot.bin"};
+static const char *const BIOS_CGB_NAMES[] = {"cgb_boot.bin", "cgb_rom.bin", "cgb0_boot.bin", "gbc_bios.bin",
+											 "cgb_bios.bin", "bios.gbc", "gbc_boot.bin", "cgb_agb_boot.bin"};
 
+static bool name_in(const char *name, const char *const *list, size_t n) {
+	for (size_t i = 0; i < n; i++) {
+		if (strcasecmp(name, list[i]) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Colour or not, from the file itself. The cartridge header's CGB flag (0x143)
+// is 0x80 for "colour, also runs on the original" and 0xC0 for "colour only".
+static bool rom_header_is_color(const char *path) {
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		return false;
+	}
+	unsigned char flag = 0;
+	bool ok = fseek(f, 0x143, SEEK_SET) == 0 && fread(&flag, 1, 1, f) == 1;
+	fclose(f);
+	return ok && (flag & 0x80);
+}
+
+// A zip counts when its first entry is a .gb or .gbc (the core unpacks it,
+// see Cartridge.cpp). Read from the first local file header: name length at
+// offset 26, the name at 30. Any other zip on the card is left alone.
+static bool zip_rom_entry(const char *path, bool *color) {
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		return false;
+	}
+	unsigned char h[30 + 256];
+	size_t got = fread(h, 1, sizeof(h), f);
+	fclose(f);
+	if (got < 30 || h[0] != 'P' || h[1] != 'K' || h[2] != 3 || h[3] != 4) {
+		return false;
+	}
+	size_t len = (size_t)h[26] | ((size_t)h[27] << 8);
+	if (len == 0 || len > 255 || 30 + len > got) {
+		return false;
+	}
+	char name[256];
+	memcpy(name, h + 30, len);
+	name[len] = '\0';
+	bool gbc = has_ext(name, ".gbc");
+	if (!gbc && !has_ext(name, ".gb")) {
+		return false;
+	}
+	*color = gbc;
+	return true;
+}
+
+// Folders that never hold games and can be large: the system's, Rockbox's and
+// Sonix's own. Names starting with a dot are skipped as well.
+static bool skip_dir(const char *name) {
+	static const char *const SKIP[] = {"System Volume Information", "$RECYCLE.BIN", "LOST.DIR", "sonix"};
+	return name_in(name, SKIP, sizeof(SKIP) / sizeof(SKIP[0]));
+}
+
+typedef struct {
+	romlist_t *list;
+	char dmg[GBROM_PATH_MAX];
+	char cgb[GBROM_PATH_MAX];
+	int dirs;
+} walk_t;
+
+static void consider_file(walk_t *w, const char *path, const char *name, bool in_gbc_dir) {
+	bool gb = has_ext(name, ".gb");
+	bool gbc = has_ext(name, ".gbc");
+	bool zip = has_ext(name, ".zip");
+	bool bin = has_ext(name, ".bin");
+	if (!gb && !gbc && !zip && !bin) {
+		return;
+	}
+
+	struct stat st;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+		return;
+	}
+
+	// Boot ROMs first: bios.gb would otherwise be taken for a game (it is far
+	// too small anyway, but say what it is). The first one found is kept, and
+	// one in a folder called Bios wins over any other.
+	bool is_dmg = name_in(name, BIOS_DMG_NAMES, sizeof(BIOS_DMG_NAMES) / sizeof(BIOS_DMG_NAMES[0]));
+	bool is_cgb = name_in(name, BIOS_CGB_NAMES, sizeof(BIOS_CGB_NAMES) / sizeof(BIOS_CGB_NAMES[0]));
+	if (is_dmg && st.st_size == 256) {
+		if (!w->dmg[0] || strcasestr(path, "/bios/")) {
+			snprintf(w->dmg, sizeof(w->dmg), "%s", path);
+		}
+		return;
+	}
+	if (is_cgb && (st.st_size == 2304 || st.st_size == 2048)) {
+		if (!w->cgb[0] || strcasestr(path, "/bios/")) {
+			snprintf(w->cgb, sizeof(w->cgb), "%s", path);
+		}
+		return;
+	}
+	if (bin) {
+		return;
+	}
+
+	gbrom_t r;
+	memset(&r, 0, sizeof(r));
+	snprintf(r.path, sizeof(r.path), "%s", path);
+	snprintf(r.file, sizeof(r.file), "%.*s", (int)sizeof(r.file) - 1, name);
+
+	if (zip) {
+		// A compressed cartridge is smaller than its 32 KB minimum.
+		bool zcolor = false;
+		if (st.st_size < 64 || st.st_size > ROM_MAX_SIZE || !zip_rom_entry(path, &zcolor)) {
+			return;
+		}
+		r.color = zcolor || in_gbc_dir;
+	} else {
+		// Reject an impossible size now, before reading eight megabytes only
+		// to discover the file was never a cartridge.
+		if (st.st_size < ROM_MIN_SIZE || st.st_size > ROM_MAX_SIZE) {
+			return;
+		}
+		r.color = gbc || in_gbc_dir || rom_header_is_color(path);
+	}
+
+	romlist_push(w->list, &r);
+}
+
+static void walk_dir(walk_t *w, const char *dir, int depth, bool in_gbc_dir) {
+	if (depth > WALK_MAX_DEPTH) {
+		return;
+	}
 	DIR *d = opendir(dir);
 	if (!d) {
 		return;
 	}
+	w->dirs++;
 
 	struct dirent *de;
 	while ((de = readdir(d)) != NULL) {
 		if (de->d_name[0] == '.') {
 			continue;
 		}
-		bool gb = has_ext(de->d_name, ".gb");
-		bool gbc = has_ext(de->d_name, ".gbc");
-		if (!gb && !gbc) {
-			continue;
+		char path[GBROM_PATH_MAX];
+		int n = snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+		if (n < 0 || n >= (int)sizeof(path)) {
+			continue; // a path longer than this is not a ROM worth keeping
 		}
 
-		gbrom_t r;
-		memset(&r, 0, sizeof(r));
-		// The explicit precisions keep a long directory plus a long file name
-		// from overrunning r.path. Truncating here is intended -- a path longer
-		// than this is not a ROM worth keeping.
-		snprintf(r.path, sizeof(r.path), "%.*s/%.*s", (int)sizeof(r.path) / 2 - 2, dir,
-				 (int)sizeof(r.path) / 2 - 2, de->d_name);
-		snprintf(r.file, sizeof(r.file), "%.*s", (int)sizeof(r.file) - 1, de->d_name);
-		r.color = gbc || color_dir;
-
-		// Reject an impossible size now, before reading eight megabytes only
-		// to discover the file was never a cartridge.
-		struct stat st;
-		if (stat(r.path, &st) != 0 || !S_ISREG(st.st_mode)) {
-			continue;
-		}
-		if (st.st_size < ROM_MIN_SIZE || st.st_size > ROM_MAX_SIZE) {
-			continue;
+		bool is_dir;
+		if (de->d_type == DT_DIR) {
+			is_dir = true;
+		} else if (de->d_type == DT_REG) {
+			is_dir = false;
+		} else {
+			struct stat st;
+			if (stat(path, &st) != 0) {
+				continue;
+			}
+			is_dir = S_ISDIR(st.st_mode);
 		}
 
-		romlist_push(list, &r);
+		if (is_dir) {
+			if (skip_dir(de->d_name)) {
+				continue;
+			}
+			walk_dir(w, path, depth + 1, in_gbc_dir || strcasecmp(de->d_name, DIR_GBC_NAME) == 0);
+		} else {
+			consider_file(w, path, de->d_name, in_gbc_dir);
+		}
 	}
 
 	closedir(d);
@@ -533,13 +665,21 @@ int gbdb_scan(gbrom_t **out, bool (*progress)(int done, int total, void *user), 
 	}
 
 	romlist_t list = {0};
-	collect_dir(&list, root, DIR_GB, false);
-	collect_dir(&list, root, DIR_GBC, true);
+	walk_t walk;
+	memset(&walk, 0, sizeof(walk));
+	walk.list = &list;
+	walk_dir(&walk, root, 0, false);
+
+	pthread_mutex_lock(&root_lock);
+	snprintf(bios_dmg, sizeof(bios_dmg), "%s", walk.dmg);
+	snprintf(bios_cgb, sizeof(bios_cgb), "%s", walk.cgb);
+	pthread_mutex_unlock(&root_lock);
 
 	// Logged on every scan, not only on failure: "nothing found" and "looking
 	// in the wrong place" are the same empty screen, and without this line they
 	// can only be told apart by guessing.
-	fprintf(stderr, "gbdb: %s/%s + %s/%s -> %d ROM\n", root, DIR_GB, root, DIR_GBC, list.count);
+	fprintf(stderr, "gbdb: %s, %d folders -> %d ROM; boot rom dmg '%s' cgb '%s'\n", root, walk.dirs, list.count,
+			walk.dmg, walk.cgb);
 
 	if (list.count == 0) {
 		free(list.items);

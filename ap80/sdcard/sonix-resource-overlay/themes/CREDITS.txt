@@ -4,6 +4,11 @@ Skins in this folder
 Nothing.theme, Nothing-Light.theme
     Made for this AP80 port.
 
+Mosaic.theme, Mosaic-Light.theme
+    Made for this AP80 port: our own colours. The keys "tiles = flat" and
+    "corners = square" give square cards and flat colour tiles while the
+    Mosaic icon pack is on (Whole skin).
+
 All other .theme files
     From Compas player, https://github.com/Starnished66/compas-player
     by Starnished66 and the Compas contributors, licensed under the

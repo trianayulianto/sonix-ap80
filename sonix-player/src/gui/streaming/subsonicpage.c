@@ -7,6 +7,7 @@
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/shell/scrolltext.h"
 #include "src/gui/shell/confirm.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
@@ -233,6 +234,9 @@ static lv_obj_t *make_row(const char *name, const char *detail, int index) {
 	lv_obj_set_height(label, lv_font_get_line_height(&font_ui_22));
 	lv_obj_add_style(label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(label, &font_ui_22, 0);
+	if (theme_text_menu()) {
+		scrolltext_auto(label); // the text look cuts no name short
+	}
 
 	if (detail && detail[0]) {
 		lv_obj_t *sub = lv_label_create(texts);
@@ -242,6 +246,9 @@ static lv_obj_t *make_row(const char *name, const char *detail, int index) {
 		lv_obj_set_height(sub, lv_font_get_line_height(&font_ui_18));
 		lv_obj_add_style(sub, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(sub, &font_ui_18, 0);
+		if (theme_text_menu()) {
+			scrolltext_auto(sub);
+		}
 	}
 
 	return row;
