@@ -12,11 +12,15 @@ on:
   pull_request:
     paths:
       - 'sonix-player/**'
+      - 'ap80/**'
+      - 'sonix-packer/assets/R3PII/usr/resource/sonix/**'
       - '.github/workflows/player-build.yml'
   push:
     branches: [main]
     paths:
       - 'sonix-player/**'
+      - 'ap80/**'
+      - 'sonix-packer/assets/R3PII/usr/resource/sonix/**'
       - '.github/workflows/player-build.yml'
 
 permissions:
@@ -85,5 +89,20 @@ jobs:
           path: |
             sonix-player/sonix_player
             sonix-player/sonix_launch
+          if-no-files-found: error
+          retention-days: 14
+
+      # The card package is the same binary plus the resources, zipped by
+      # make_sdcard.sh. It also checks the zip: UTF-8 names, no user files.
+      - name: Build the SD card package
+        run: |
+          ./ap80/make_sdcard.sh
+          test -s ap80/out/sonix/resource/cacert.pem
+
+      - name: Upload the SD card package
+        uses: actions/upload-artifact@v7
+        with:
+          name: sonix-ap80-sdcard
+          path: ap80/sonix-ap80-sdcard.zip
           if-no-files-found: error
           retention-days: 14
