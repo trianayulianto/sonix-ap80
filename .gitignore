@@ -54,3 +54,5 @@ ap80/out/
 .karen/
 __pycache__/
 sonix-player/tmp/
+tmp/
+build/
