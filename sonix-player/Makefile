@@ -62,7 +62,7 @@ CFLAGS = -O3 -g -Wall -MMD -MP -D_FILE_OFFSET_BITS=64 -I. -I$(LVGL_DIR) -DLV_CON
 # libwavpack-dev); on the target they are the ones this Makefile builds below.
 # opusfile.h includes <opus_multistream.h> unprefixed, so the opus/ directory
 # has to be among the -I in both cases.
-HOST_CFLAGS = $(CFLAGS) -DHOST_BUILD=1 $(shell sdl2-config --cflags) $(shell pkg-config --cflags freetype2) \
+HOST_CFLAGS = $(CFLAGS) -DHOST_BUILD=1 -D_GNU_SOURCE $(shell sdl2-config --cflags) $(shell pkg-config --cflags freetype2) \
 			  $(shell pkg-config --cflags opusfile wavpack)
 # -include glibc_compat.h must enter EVERY translation unit of the target
 # build: it carries the .symver lines that keep five maths functions on the
@@ -436,12 +436,17 @@ clean:
 
 .PHONY: test
 TEST_CFLAGS = -O2 -g -Wall -Wextra -I.
-TEST_BINS = build_tests/test_seekpolicy build_tests/test_keymap build_tests/test_hookclicks
+TEST_BINS = build_tests/test_seekpolicy build_tests/test_keymap build_tests/test_hookclicks \
+			build_tests/test_streamsync build_tests/test_streamcache_store \
+			build_tests/test_xmltext
 
 test: $(TEST_BINS)
 	./build_tests/test_seekpolicy
 	./build_tests/test_keymap
 	./build_tests/test_hookclicks
+	./build_tests/test_streamsync
+	./build_tests/test_streamcache_store
+	./build_tests/test_xmltext
 	python3 ../scripts/check_languages.py
 
 # The headers are prerequisites so that editing one rebuilds the test, but they
@@ -463,6 +468,23 @@ build_tests/test_hookclicks: tests/test_hookclicks.c src/system/input/hookclicks
 							 src/system/input/hookclicks.h
 	@mkdir -p build_tests
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
+
+build_tests/test_streamsync: tests/test_streamsync.c src/system/streaming/streamsync.c \
+							 src/system/streaming/streamsync.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -pthread -o $@ $(filter %.c,$^)
+
+build_tests/test_xmltext: tests/test_xmltext.c src/system/streaming/xmltext.c \
+						 src/system/streaming/xmltext.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
+
+build_tests/test_streamcache_store: tests/test_streamcache_store.c \
+								 src/system/streaming/streamcache_store.c \
+								 src/system/decode/growfile.c \
+								 src/system/streaming/streamcache_store.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -pthread -o $@ $(filter %.c,$^)
 
 # The bundled libraries and their extracted sources. The downloaded tarballs stay.
 .PHONY: libs-clean

@@ -1,5 +1,7 @@
 #include "onair.h"
 
+#include "xmltext.h"
+
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -414,44 +416,6 @@ static void drop_urls(char *text) {
 	*w = '\0';
 }
 
-// HTML tags go, and the common entities become their characters.
-static void drop_html(char *text) {
-	static const struct {
-		const char *entity;
-		char c;
-	} ENTITIES[] = {{"&amp;", '&'}, {"&quot;", '"'}, {"&apos;", '\''}, {"&#39;", '\''},
-					{"&#039;", '\''}, {"&lt;", '<'}, {"&gt;", '>'},	 {"&nbsp;", ' '}};
-
-	char *w = text;
-	for (const char *r = text; *r;) {
-		if (*r == '<' && (isalpha((unsigned char)r[1]) || r[1] == '/')) {
-			const char *close = strchr(r, '>');
-			if (close && close - r < 40) {
-				*w++ = ' ';
-				r = close + 1;
-				continue;
-			}
-		}
-		if (*r == '&') {
-			bool done = false;
-			for (size_t i = 0; i < sizeof(ENTITIES) / sizeof(ENTITIES[0]); i++) {
-				size_t len = strlen(ENTITIES[i].entity);
-				if (strncasecmp(r, ENTITIES[i].entity, len) == 0) {
-					*w++ = ENTITIES[i].c;
-					r += len;
-					done = true;
-					break;
-				}
-			}
-			if (done) {
-				continue;
-			}
-		}
-		*w++ = *r++;
-	}
-	*w = '\0';
-}
-
 static bool is_separator(char c) { return c == ' ' || c == '-' || c == '|' || c == '/' || c == ':'; }
 
 // Separators left dangling at either end, and " - - " in the middle where a
@@ -500,7 +464,7 @@ void onair_clean(char *text, size_t size) {
 		from_fields(text);
 	}
 
-	drop_html(text);
+	xml_strip_html(text);
 	drop_urls(text);
 	flatten(text);
 	drop_code_pieces(text);

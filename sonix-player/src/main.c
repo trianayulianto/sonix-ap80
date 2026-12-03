@@ -2167,6 +2167,7 @@ static void read_only_note_cb(lv_timer_t *t) {
 
 #ifdef HOST_BUILD
 #include "src/gui/flappybird/flappybird.h"
+#include "src/gui/gearboy/gearboyplay.h"
 #include "src/gui/shell/switcher.h"
 static void test_switch_cb(lv_timer_t *t) {
 	(void)t;

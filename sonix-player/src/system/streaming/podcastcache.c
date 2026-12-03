@@ -1,5 +1,8 @@
 #include "podcastcache.h"
 
+#include "streamcache_fetch.h"
+#include "streamcache_store.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -24,7 +27,9 @@
 #define FETCH_TIMEOUT_SECS 20
 #define FETCH_CHUNK 32768
 
-static char cache_dir[512];
+static streamcache_store_t store =
+	STREAMCACHE_STORE_INIT("podcastcache", "podcast-art", PODCASTCACHE_MAX_BYTES, PODCASTCACHE_CLEAR_EVERY);
+#define cache_dir store.dir
 
 // Every error exit records what went wrong, and the page shows that instead of
 // the generic phrase. Before, any failure -- no card, no network, card full --
@@ -50,14 +55,10 @@ static void register_abandon_once(void) {
 
 void podcastcache_set_root(const char *sd_root) {
 	register_abandon_once();
-	if (!sd_root || !*sd_root) {
-		cache_dir[0] = '\0';
-		return;
-	}
-	snprintf(cache_dir, sizeof(cache_dir), "%s/%s", sd_root, PODCASTCACHE_DIR);
+	streamcache_store_set_root(&store, sd_root, PODCASTCACHE_DIR);
 }
 
-bool podcastcache_ready(void) { return cache_dir[0] != '\0'; }
+bool podcastcache_ready(void) { return streamcache_store_ready(&store); }
 
 // The extension from the MIME type the feed declares. The decoder picks its
 // path from the extension, so a FLAC named .bin never opens. The fallback is
@@ -86,26 +87,13 @@ static const char *extension_for(const char *mime) {
 }
 
 void podcastcache_path(long long episode_id, const char *mime, char *out, size_t size) {
-	if (!out || size == 0) {
-		return;
-	}
-	if (!podcastcache_ready()) {
-		out[0] = '\0';
-		return;
-	}
-	// The directory part is capped at what fits alongside the file name: a
-	// path truncated halfway would silently open (or delete) something
-	// elsewhere.
-	snprintf(out, size, "%.400s/%lld.%s", cache_dir, episode_id, extension_for(mime));
+	char id[32];
+	snprintf(id, sizeof(id), "%lld", episode_id);
+	streamcache_store_path(&store, id, extension_for(mime), out, size);
 }
 
-// A present file may still be an interrupted download: while it grows an empty
-// marker sits beside it, removed only once the download completes. The episode
-// is written straight to its final name -- the decoder opens it while it grows,
-// and renaming halfway would change the file under it -- so completeness has to
-// be recorded somewhere else.
 static void marker_path(const char *path, char *out, size_t size) {
-	snprintf(out, size, "%.500s.incompleto", path);
+	streamcache_store_marker_path(path, out, size);
 }
 
 bool podcastcache_has(long long episode_id, const char *mime, char *out, size_t size) {
@@ -114,22 +102,7 @@ bool podcastcache_has(long long episode_id, const char *mime, char *out, size_t 
 	if (!path[0]) {
 		return false;
 	}
-
-	char marker[544];
-	marker_path(path, marker, sizeof(marker));
-	struct stat unused;
-	if (stat(marker, &unused) == 0) {
-		return false; // interrupted: download it again
-	}
-
-	struct stat st;
-	if (stat(path, &st) != 0 || st.st_size == 0) {
-		return false;
-	}
-	if (out && size) {
-		snprintf(out, size, "%s", path);
-	}
-	return true;
+	return streamcache_store_have_file(path, out, size);
 }
 
 bool podcastcache_find(long long episode_id, char *out, size_t size) {
@@ -145,348 +118,24 @@ bool podcastcache_find(long long episode_id, char *out, size_t size) {
 	return false;
 }
 
-// mkdir -p over the two levels needed (.local, then the cache directory).
-static bool ensure_dir(void) {
-	if (!podcastcache_ready()) {
-		return false;
-	}
+static bool ensure_dir(void) { return streamcache_store_ensure_dir(&store); }
 
-	char path[512];
-	snprintf(path, sizeof(path), "%s", cache_dir);
-	for (char *p = path + 1; *p; p++) {
-		if (*p != '/') {
-			continue;
-		}
-		*p = '\0';
-		mkdir(path, 0777);
-		*p = '/';
-	}
-	if (mkdir(path, 0777) != 0 && errno != EEXIST) {
-		fprintf(stderr, "podcastcache: cannot create %s: %s\n", path, strerror(errno));
-		return false;
-	}
-	return true;
-}
+long long podcastcache_bytes(void) { return streamcache_store_bytes(&store); }
 
-// ---------------------------------------------------------------------------
-// measuring and pruning
-// ---------------------------------------------------------------------------
-
-typedef struct {
-	char name[64];
-	long long size;
-	long atime; // last access: what tells which episodes are being listened to
-} entry_t;
-
-static int scan(entry_t *out, int max, long long *total_out) {
-	long long total = 0;
-	int count = 0;
-
-	DIR *d = opendir(cache_dir);
-	if (!d) {
-		if (total_out) {
-			*total_out = 0;
-		}
-		return 0;
-	}
-
-	struct dirent *e;
-	while ((e = readdir(d)) != NULL) {
-		if (e->d_name[0] == '.') {
-			continue;
-		}
-		char path[640];
-		if ((size_t)snprintf(path, sizeof(path), "%s/%s", cache_dir, e->d_name) >= sizeof(path)) {
-			continue;
-		}
-		struct stat st;
-		if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-			continue;
-		}
-		total += st.st_size;
-
-		// Whatever is downloading right now cannot be deleted, nor can its
-		// sidecars: the comparison is on the name without extension, so
-		// "101.flac", "101.flac.tags" and "101.jpg" are all protected while
-		// "101.flac" grows.
-		//
-		// Without this, high-resolution material -- two or three episodes and
-		// the cache ceiling is already reached -- had a new download delete the
-		// file that was playing.
-		char stem[640];
-		snprintf(stem, sizeof(stem), "%.500s/%.63s", cache_dir, e->d_name);
-		char *dot = strrchr(stem + strlen(cache_dir) + 1, '.');
-		if (dot) {
-			*dot = '\0';
-		}
-		if (growfile_prefix_is_growing(stem)) {
-			continue;
-		}
-		if (out && count < max && strlen(e->d_name) < sizeof(out[0].name)) {
-			snprintf(out[count].name, sizeof(out[count].name), "%.63s", e->d_name);
-			out[count].size = (long long)st.st_size;
-			out[count].atime = (long)st.st_atime;
-			count++;
-		}
-	}
-	closedir(d);
-
-	if (total_out) {
-		*total_out = total;
-	}
-	return count;
-}
-
-#define PRUNE_MAX_ENTRIES 512
-
-static bool is_protected_stem(const char *stem);
-static bool is_recent_stem(const char *stem);
-
-// Drops the least-listened entries until the cache is back under its ceiling.
-// By last access rather than creation: something downloaded a month ago but
-// played yesterday stays, while something downloaded yesterday and never
-// resumed can go.
-static void prune(long long keep_room_for) {
-	// Borrowed for the length of the pass and given straight back: this runs
-	// only when a download is about to overflow the cache, so forty kilobytes
-	// are not worth holding for the life of the player.
-	entry_t *entries = malloc(sizeof(*entries) * PRUNE_MAX_ENTRIES);
-	if (!entries) {
-		return; // nothing is deleted, and the ceiling is checked again next time
-	}
-
-	long long total = 0;
-	int count = scan(entries, PRUNE_MAX_ENTRIES, &total);
-	if (total + keep_room_for <= PODCASTCACHE_MAX_BYTES) {
-		free(entries);
-		return;
-	}
-
-	// Selection sort: at most 512 entries, and only occasionally.
-	for (int i = 0; i < count; i++) {
-		int oldest = i;
-		for (int k = i + 1; k < count; k++) {
-			if (entries[k].atime < entries[oldest].atime) {
-				oldest = k;
-			}
-		}
-		entry_t tmp = entries[i];
-		entries[i] = entries[oldest];
-		entries[oldest] = tmp;
-	}
-
-	for (int i = 0; i < count && total + keep_room_for > PODCASTCACHE_MAX_BYTES; i++) {
-		char path[640];
-		snprintf(path, sizeof(path), "%.500s/%.63s", cache_dir, entries[i].name);
-
-		// Episodes still ahead in the queue are off limits, and so are their
-		// sidecars. Pruning is meant to make room, not to dismantle the queue
-		// being listened to: without this check, being near the ceiling was
-		// enough for the next download to take away the following episode --
-		// and its tags, which is what the Queue page reads to draw titles. The
-		// periodic clear below already made this check; pruning did not.
-		char stem[640];
-		snprintf(stem, sizeof(stem), "%s", path);
-		char *dot = strrchr(stem + strlen(cache_dir) + 1, '.');
-		if (dot) {
-			*dot = '\0';
-		}
-		if (is_protected_stem(stem) || is_recent_stem(stem)) {
-			continue;
-		}
-
-		if (remove(path) == 0) {
-			total -= entries[i].size;
-			printf("podcastcache: removed %s (%lld KB)\n", entries[i].name, entries[i].size / 1024);
-		}
-	}
-
-	free(entries);
-}
-
-static bool is_recent_stem(const char *stem);
-
-// Episodes still ahead in the queue, which the periodic clear must not touch.
-static pthread_mutex_t protected_lock = PTHREAD_MUTEX_INITIALIZER;
-static char protected_paths[PODCASTCACHE_PROTECTED_MAX][512];
-static int protected_count;
+static void prune(long long keep_room_for) { streamcache_store_prune(&store, keep_room_for); }
 
 void podcastcache_set_protected(const char *const *paths, int count) {
-	pthread_mutex_lock(&protected_lock);
-	protected_count = 0;
-	for (int i = 0; i < count && protected_count < PODCASTCACHE_PROTECTED_MAX; i++) {
-		if (paths[i] && paths[i][0]) {
-			snprintf(protected_paths[protected_count++], sizeof(protected_paths[0]), "%s", paths[i]);
-		}
-	}
-	pthread_mutex_unlock(&protected_lock);
+	streamcache_store_set_protected(&store, paths, count);
 }
 
-// True when `stem` (the name without extension) belongs to a protected episode
-// or one of its sidecars.
-static bool is_protected_stem(const char *stem) {
-	size_t len = strlen(stem);
-	pthread_mutex_lock(&protected_lock);
-	bool match = false;
-	for (int i = 0; i < protected_count && !match; i++) {
-		match = strncmp(protected_paths[i], stem, len) == 0;
-	}
-	pthread_mutex_unlock(&protected_lock);
-	return match;
-}
+void podcastcache_clear(void) { streamcache_store_clear(&store, false); }
 
-// `keep_playing` true spares what is downloading right now, plus its sidecars.
-// The periodic clear needs it because it runs while something is playing; a
-// clear the user asked for takes everything.
-static void clear_files(bool keep_playing) {
-	if (!podcastcache_ready()) {
-		return;
-	}
-	DIR *d = opendir(cache_dir);
-	if (!d) {
-		return;
-	}
-	int removed = 0;
-	struct dirent *e;
-	while ((e = readdir(d)) != NULL) {
-		if (e->d_name[0] == '.') {
-			continue;
-		}
-		char path[640];
-		if ((size_t)snprintf(path, sizeof(path), "%s/%s", cache_dir, e->d_name) >= sizeof(path)) {
-			continue;
-		}
-		if (keep_playing) {
-			char stem[640];
-			snprintf(stem, sizeof(stem), "%.500s/%.63s", cache_dir, e->d_name);
-			char *dot = strrchr(stem + strlen(cache_dir) + 1, '.');
-			if (dot) {
-				*dot = '\0';
-			}
-			if (growfile_prefix_is_growing(stem) || is_protected_stem(stem) || is_recent_stem(stem)) {
-				continue;
-			}
-		}
-		if (remove(path) == 0) {
-			removed++;
-		}
-	}
-	closedir(d);
-	printf("podcastcache: cleared (%d files)\n", removed);
-}
+void podcastcache_note_played(const char *path) { streamcache_store_note_played(&store, path); }
 
-// ---------------------------------------------------------------------------
-// the periodic clear
-//
-// The cache is a staging area, not a library. Keeping everything ever listened
-// to fills the user's card with files they did not put there and will never see
-// (it lives in a hidden directory). The one-gigabyte ceiling alone is not
-// enough: it gets reached and stays reached.
-//
-// So the clear runs at two moments: every PODCASTCACHE_CLEAR_EVERY episodes
-// started, and at program exit (which on this device means shutdown or reboot,
-// since /usr/bin/hiby_player.sh restarts as soon as the process leaves).
-// Whatever is downloading at that moment is spared, otherwise the episode being
-// listened to would be deleted.
-// ---------------------------------------------------------------------------
+void podcastcache_clear_on_exit(void) { streamcache_store_clear_on_exit(&store); }
 
-static int played_since_clear;
-
-// Ring of the most recently downloaded. Deliberately small: a safety net for
-// the window between "the file exists" and "the queue knows about it", not a
-// second cache.
-#define RECENT_MAX 8
-static pthread_mutex_t recent_lock = PTHREAD_MUTEX_INITIALIZER;
-static char recent_paths[RECENT_MAX][512];
-static int recent_next;
-
-static bool is_recent_stem(const char *stem) {
-	size_t len = strlen(stem);
-	pthread_mutex_lock(&recent_lock);
-	bool match = false;
-	for (int i = 0; i < RECENT_MAX && !match; i++) {
-		match = recent_paths[i][0] && strncmp(recent_paths[i], stem, len) == 0;
-	}
-	pthread_mutex_unlock(&recent_lock);
-	return match;
-}
-
-// Cover art lives in a sibling directory of the episodes (.local/podcast-art
-// beside .local/podcast-cache) and has the same lifetime: transient files that
-// must not survive a power cycle. The path is derived from the episode
-// directory rather than asked of the GUI, so every exit route (shutdown,
-// reboot, update, factory reset) clears both with one call.
-static void clear_art_files(void) {
-	char art[sizeof(cache_dir) + 16];
-	snprintf(art, sizeof(art), "%s", cache_dir);
-	char *slash = strrchr(art, '/');
-	if (!slash) {
-		return;
-	}
-	snprintf(slash + 1, sizeof(art) - (size_t)(slash + 1 - art), "podcast-art");
-
-	DIR *d = opendir(art);
-	if (!d) {
-		return;
-	}
-	int removed = 0;
-	struct dirent *e;
-	while ((e = readdir(d)) != NULL) {
-		if (e->d_name[0] == '.') {
-			continue;
-		}
-		char path[sizeof(art) + 300];
-		if ((size_t)snprintf(path, sizeof(path), "%s/%s", art, e->d_name) >= sizeof(path)) {
-			continue;
-		}
-		if (remove(path) == 0) {
-			removed++;
-		}
-	}
-	closedir(d);
-	printf("podcastcache: covers cleared (%d files)\n", removed);
-}
-
-void podcastcache_clear_on_exit(void) {
-	if (!podcastcache_ready()) {
-		return;
-	}
-	printf("podcastcache: shutting down, clearing the cache\n");
-	clear_files(false);
-	clear_art_files();
-}
-
-// Reads one key back from the tags sidecar. False when it is not there.
 static bool read_tag(const char *path, const char *key, char *out, size_t size) {
-	if (!out || size == 0) {
-		return false;
-	}
-	out[0] = '\0';
-
-	char tags[544];
-	snprintf(tags, sizeof(tags), "%.500s.tags", path);
-	FILE *f = fopen(tags, "r");
-	if (!f) {
-		return false;
-	}
-
-	size_t key_len = strlen(key);
-	char line[512];
-	bool found = false;
-	while (!found && fgets(line, sizeof(line), f)) {
-		if (strncmp(line, key, key_len) != 0 || line[key_len] != '=') {
-			continue;
-		}
-		char *value = line + key_len + 1;
-		char *end = value + strlen(value);
-		while (end > value && (end[-1] == '\n' || end[-1] == '\r')) {
-			*--end = '\0';
-		}
-		snprintf(out, size, "%s", value);
-		found = out[0] != '\0';
-	}
-	fclose(f);
-	return found;
+	return streamcache_store_read_tag(path, key, out, size);
 }
 
 bool podcastcache_feed_id(const char *path, long long *out) {
@@ -555,107 +204,37 @@ typedef struct {
 	unsigned generation;
 } download_t;
 
-// Changing episode raises this number; threads downloading something else
-// notice at the next chunk and stop, so the bandwidth goes to what is being
-// listened to now.
-static unsigned generation = 1;
-static pthread_mutex_t gen_lock = PTHREAD_MUTEX_INITIALIZER;
+// The generation counter, the active stream and the network flags are shared
+// with the other caches; the turn is device-wide (streamturn.c).
+static streamcache_fetch_t fetch = STREAMCACHE_FETCH_INIT("podcastcache", "podcast download");
 
-// ---------------------------------------------------------------------------
-// one download at a time
-//
-// The turn does not belong to podcasts but to the device, which has one network
-// and one card to share with Qobuz and Tidal as well, so it lives in
-// streamturn.c. The full reasoning is there.
-// ---------------------------------------------------------------------------
+static void busy_acquire(void) { streamcache_fetch_acquire(); }
+static void busy_release(void) { streamcache_fetch_release_turn(); }
 
-static void busy_acquire(void) { streamturn_acquire(); }
-static void busy_release(void) { streamturn_release(); }
+void podcastcache_set_slow_start_cb(void (*cb)(int seconds)) { streamcache_fetch_set_slow_start_cb(&fetch, cb); }
 
-static void (*slow_start_cb)(int seconds);
+void podcastcache_wait_idle(void) { streamcache_fetch_wait_idle(); }
 
-void podcastcache_set_slow_start_cb(void (*cb)(int seconds)) { slow_start_cb = cb; }
+long long podcastcache_downloading_id(void) { return streamcache_fetch_active_id(&fetch); }
 
-void podcastcache_wait_idle(void) { streamturn_wait_idle(); }
+void podcastcache_set_network_wanted(bool wanted) { streamcache_fetch_set_network_wanted(&fetch, wanted); }
+bool podcastcache_network_wanted(void) { return streamcache_fetch_network_wanted(&fetch); }
 
-// The stream of the download in progress, so another thread can shake it loose.
-// Only one runs at a time (the rule above), so a single pointer is enough.
-// Guarded by its own lock and cleared before download_end frees the memory, so
-// the wake never lands on a dead object.
-static pthread_mutex_t active_lock = PTHREAD_MUTEX_INITIALIZER;
-static http_stream_t *active_stream;
+void podcastcache_abandon_all(void) { streamcache_fetch_abandon_all(&fetch); }
 
-// The id of the episode downloading right now (0 = none). "Is this episode
-// already downloading?" is answered from this, by id, rather than from growfile
-// by path: an id is exact, while two paths for the same episode can differ.
-static long long active_episode_id;
-
-long long podcastcache_downloading_id(void) {
-	pthread_mutex_lock(&active_lock);
-	long long id = active_episode_id;
-	pthread_mutex_unlock(&active_lock);
-	return id;
-}
-
-// See podcastcache.h. A single bool, written by the interface thread and read
-// by the power loop: neither can observe half of it.
-static volatile bool network_wanted;
-
-void podcastcache_set_network_wanted(bool wanted) { network_wanted = wanted; }
-bool podcastcache_network_wanted(void) { return network_wanted; }
-
-void podcastcache_abandon_all(void) {
-	pthread_mutex_lock(&gen_lock);
-	generation++;
-	pthread_mutex_unlock(&gen_lock);
-
-	// On a real network raising the number is not enough on its own: the
-	// downloader only notices at the next chunk, and if the socket is stalled
-	// -- Wi-Fi breathing, slow server -- the next chunk arrives after the
-	// receive timeout, twenty seconds. For all that time the abandoned download
-	// holds the turn and the episode the user just asked for cannot start.
-	//
-	// The wake is the same trick as the radio: close the socket under the
-	// blocked recv(), which returns at once, and the download loop sees the
-	// changed generation and releases the turn immediately.
-	pthread_mutex_lock(&active_lock);
-	if (active_stream) {
-		http_stream_wake(active_stream);
-	}
-	pthread_mutex_unlock(&active_lock);
-}
-
-static unsigned current_generation(void) {
-	pthread_mutex_lock(&gen_lock);
-	unsigned value = generation;
-	pthread_mutex_unlock(&gen_lock);
-	return value;
-}
+static unsigned current_generation(void) { return streamcache_fetch_generation(&fetch); }
 
 // Stops advertising this episode as downloading. Required on every path that
 // leaves without downloading anything: the id is published as soon as the turn
 // is taken (see podcastcache_start), so a failed start would leave it lying,
 // and whoever believes it waits for a file that is not coming.
-static void clear_active(long long episode_id) {
-	pthread_mutex_lock(&active_lock);
-	if (active_episode_id == episode_id) {
-		active_episode_id = 0;
-	}
-	pthread_mutex_unlock(&active_lock);
-}
+static void clear_active(long long episode_id) { streamcache_fetch_clear_active(&fetch, episode_id); }
 
 // Closes everything and records how it ended.
 static void download_end(download_t *d, bool ok) {
 	// The stream is about to die: take it out of sight of anything that could
 	// wake it first, then close it. The other order is a wake on freed memory.
-	pthread_mutex_lock(&active_lock);
-	if (active_stream == &d->stream) {
-		active_stream = NULL;
-	}
-	if (active_episode_id == d->episode_id) {
-		active_episode_id = 0;
-	}
-	pthread_mutex_unlock(&active_lock);
+	streamcache_fetch_release(&fetch, &d->stream, d->episode_id);
 
 	if (d->f) {
 		if (fclose(d->f) != 0) {
@@ -817,9 +396,7 @@ bool podcastcache_start(long long episode_id, const char *url, const char *mime,
 	// The socket, in contrast, stays NULL until it really exists: an abandon
 	// reads it to close it, and the generation alone is enough to stop a
 	// download in the meantime.
-	pthread_mutex_lock(&active_lock);
-	active_episode_id = d->episode_id;
-	pthread_mutex_unlock(&active_lock);
+	streamcache_fetch_publish_id(&fetch, d->episode_id);
 
 	if (!http_stream_open(&d->stream, url, FETCH_TIMEOUT_SECS)) {
 		const char *why = http_last_error();
@@ -856,10 +433,7 @@ bool podcastcache_start(long long episode_id, const char *url, const char *mime,
 
 	// From here on this is the download in progress, and an abandon has to be
 	// able to close its socket (see podcastcache_abandon_all).
-	pthread_mutex_lock(&active_lock);
-	active_stream = &d->stream;
-	active_episode_id = d->episode_id;
-	pthread_mutex_unlock(&active_lock);
+	streamcache_fetch_publish_stream(&fetch, &d->stream, d->episode_id);
 
 	growfile_announce(d->path, d->total);
 
@@ -975,8 +549,8 @@ bool podcastcache_start(long long episode_id, const char *url, const char *mime,
 
 			// A wait measured in seconds is worth telling the user about.
 			int wait_secs = (int)((want - d->done) / measured);
-			if (wait_secs >= 2 && slow_start_cb) {
-				slow_start_cb(wait_secs);
+			if (wait_secs >= 2) {
+				streamcache_fetch_slow_start(&fetch, wait_secs);
 			}
 		}
 	}

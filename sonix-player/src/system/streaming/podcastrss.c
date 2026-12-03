@@ -1,5 +1,7 @@
 #include "podcastrss.h"
 
+#include "xmltext.h"
+
 #include <ctype.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -116,128 +118,6 @@ bool podcastrss_url_for(long long feed_id, char *out, size_t size) {
 // for and what survives the feeds found in the wild.
 // ---------------------------------------------------------------------------
 
-// The next '<' in [p, end) that opens markup, past any CDATA section: show
-// notes carry HTML in CDATA, "<item>" and "</title>" included.
-static const char *next_markup(const char *p, const char *end) {
-	while (p && p < end) {
-		const char *lt = memchr(p, '<', (size_t)(end - p));
-		if (!lt) {
-			return NULL;
-		}
-		if (end - lt >= 9 && strncmp(lt, "<![CDATA[", 9) == 0) {
-			const char *stop = strstr(lt + 9, "]]>");
-			if (!stop || stop >= end) {
-				return NULL;
-			}
-			p = stop + 3;
-			continue;
-		}
-		return lt;
-	}
-	return NULL;
-}
-
-// The next start tag `name` in [p, end): "<name" followed by '>', '/' or space,
-// so "<title" does not match "<titles". NULL when there is none.
-static const char *find_tag(const char *p, const char *end, const char *name) {
-	size_t n = strlen(name);
-	while (p && p < end) {
-		const char *lt = next_markup(p, end);
-		if (!lt || lt + 1 + n >= end) {
-			return NULL;
-		}
-		if (strncmp(lt + 1, name, n) == 0) {
-			char c = lt[1 + n];
-			if (c == '>' || c == '/' || isspace((unsigned char)c)) {
-				return lt;
-			}
-		}
-		p = lt + 1;
-	}
-	return NULL;
-}
-
-// The end tag "</name>" from p on, or NULL.
-static const char *find_end(const char *p, const char *end, const char *name) {
-	char close[64];
-	int n = snprintf(close, sizeof(close), "</%s>", name);
-	while (p && p < end) {
-		const char *lt = next_markup(p, end);
-		if (!lt || lt + n > end) {
-			return NULL;
-		}
-		if (strncmp(lt, close, (size_t)n) == 0) {
-			return lt;
-		}
-		p = lt + 1;
-	}
-	return NULL;
-}
-
-// Turns the character references and the five named entities, plus a few that
-// feeds use as if XML had them, into UTF-8, in place.
-static void decode_entities(char *s) {
-	static const struct {
-		const char *name;
-		const char *text;
-	} NAMED[] = {
-		{"amp", "&"},		{"lt", "<"},			{"gt", ">"},			 {"quot", "\""},
-		{"apos", "'"},		{"nbsp", " "},			{"rsquo", "\xE2\x80\x99"}, {"lsquo", "\xE2\x80\x98"},
-		{"rdquo", "\xE2\x80\x9D"}, {"ldquo", "\xE2\x80\x9C"}, {"ndash", "\xE2\x80\x93"}, {"mdash", "\xE2\x80\x94"},
-		{"hellip", "\xE2\x80\xA6"},
-	};
-	char *w = s;
-	for (char *r = s; *r;) {
-		if (*r != '&') {
-			*w++ = *r++;
-			continue;
-		}
-		char *semi = strchr(r, ';');
-		if (!semi || semi - r > 10) {
-			*w++ = *r++;
-			continue;
-		}
-		bool done = false;
-		if (r[1] == '#') {
-			unsigned long code = r[2] == 'x' || r[2] == 'X' ? strtoul(r + 3, NULL, 16) : strtoul(r + 2, NULL, 10);
-			if (code > 0 && code < 0x110000) {
-				if (code < 0x80) {
-					*w++ = (char)code;
-				} else if (code < 0x800) {
-					*w++ = (char)(0xC0 | (code >> 6));
-					*w++ = (char)(0x80 | (code & 0x3F));
-				} else if (code < 0x10000) {
-					*w++ = (char)(0xE0 | (code >> 12));
-					*w++ = (char)(0x80 | ((code >> 6) & 0x3F));
-					*w++ = (char)(0x80 | (code & 0x3F));
-				} else {
-					*w++ = (char)(0xF0 | (code >> 18));
-					*w++ = (char)(0x80 | ((code >> 12) & 0x3F));
-					*w++ = (char)(0x80 | ((code >> 6) & 0x3F));
-					*w++ = (char)(0x80 | (code & 0x3F));
-				}
-				done = true;
-			}
-		} else {
-			for (size_t i = 0; i < sizeof(NAMED) / sizeof(NAMED[0]) && !done; i++) {
-				size_t n = strlen(NAMED[i].name);
-				if ((size_t)(semi - r - 1) == n && strncmp(r + 1, NAMED[i].name, n) == 0) {
-					for (const char *t = NAMED[i].text; *t;) {
-						*w++ = *t++;
-					}
-					done = true;
-				}
-			}
-		}
-		if (done) {
-			r = semi + 1;
-		} else {
-			*w++ = *r++;
-		}
-	}
-	*w = '\0';
-}
-
 // Whitespace runs to one space, and none at either end.
 static void squeeze(char *s) {
 	char *w = s;
@@ -268,7 +148,7 @@ static bool element_text(const char *tag, const char *end, const char *name, cha
 		return false;
 	}
 	const char *body = gt + 1;
-	const char *close = find_end(body, end, name);
+	const char *close = xml_find_end(body, end, name);
 	if (!close) {
 		return false;
 	}
@@ -289,7 +169,7 @@ static bool element_text(const char *tag, const char *end, const char *name, cha
 		out[used++] = *p++;
 	}
 	out[used] = '\0';
-	decode_entities(out);
+	xml_decode_entities(out);
 	squeeze(out);
 	return out[0] != '\0';
 }
@@ -332,7 +212,7 @@ static bool tag_attribute(const char *tag, const char *end, const char *attr, ch
 		}
 		memcpy(out, v, len);
 		out[len] = '\0';
-		decode_entities(out);
+		xml_decode_entities(out);
 		squeeze(out);
 		return out[0] != '\0';
 	}
@@ -341,7 +221,7 @@ static bool tag_attribute(const char *tag, const char *end, const char *attr, ch
 
 // The text of the first element `name` in [p, end).
 static bool first_text(const char *p, const char *end, const char *name, char *out, size_t size) {
-	const char *tag = find_tag(p, end, name);
+	const char *tag = xml_find_tag(p, end, name);
 	return tag && element_text(tag, end, name, out, size);
 }
 
@@ -453,13 +333,13 @@ typedef struct {
 // The channel's own artwork: itunes:image, which is square, before the RSS
 // <image>.
 static void channel_image(const char *head, const char *end, char *out, size_t size) {
-	const char *tag = find_tag(head, end, "itunes:image");
+	const char *tag = xml_find_tag(head, end, "itunes:image");
 	if (tag && tag_attribute(tag, end, "href", out, size)) {
 		return;
 	}
-	const char *image = find_tag(head, end, "image");
+	const char *image = xml_find_tag(head, end, "image");
 	if (image) {
-		const char *stop = find_end(image, end, "image");
+		const char *stop = xml_find_end(image, end, "image");
 		if (stop) {
 			first_text(image, stop, "url", out, size);
 		}
@@ -468,11 +348,11 @@ static void channel_image(const char *head, const char *end, char *out, size_t s
 
 // The channel's title: the first <title> that is not the one inside <image>.
 static void channel_title(const char *head, const char *end, char *out, size_t size) {
-	const char *image = find_tag(head, end, "image");
-	const char *image_end = image ? find_end(image, end, "image") : NULL;
-	const char *tag = find_tag(head, end, "title");
+	const char *image = xml_find_tag(head, end, "image");
+	const char *image_end = image ? xml_find_end(image, end, "image") : NULL;
+	const char *tag = xml_find_tag(head, end, "title");
 	if (tag && image && image_end && tag > image && tag < image_end) {
-		tag = find_tag(image_end, end, "title");
+		tag = xml_find_tag(image_end, end, "title");
 	}
 	if (tag) {
 		element_text(tag, end, "title", out, size);
@@ -490,11 +370,11 @@ static int by_date_cmp(const void *a, const void *b) {
 static bool parse(const char *url, const char *body, size_t len, parsed_t *out) {
 	memset(out, 0, sizeof(*out));
 	const char *end = body + len;
-	const char *channel = find_tag(body, end, "channel");
+	const char *channel = xml_find_tag(body, end, "channel");
 	if (!channel) {
 		return false;
 	}
-	const char *first_item = find_tag(channel, end, "item");
+	const char *first_item = xml_find_tag(channel, end, "item");
 	const char *head_end = first_item ? first_item : end;
 
 	podcast_feed_t *feed = &out->feed;
@@ -511,11 +391,11 @@ static bool parse(const char *url, const char *body, size_t len, parsed_t *out) 
 
 	int capacity = 0;
 	for (const char *item = first_item; item && out->count < RSS_MAX_ITEMS;) {
-		const char *item_end = find_end(item, end, "item");
+		const char *item_end = xml_find_end(item, end, "item");
 		if (!item_end) {
 			break; // cut off by the size limit
 		}
-		const char *enclosure = find_tag(item, item_end, "enclosure");
+		const char *enclosure = xml_find_tag(item, item_end, "enclosure");
 		char audio[PODCAST_URL_MAX] = "";
 		if (enclosure && tag_attribute(enclosure, item_end, "url", audio, sizeof(audio))) {
 			if (out->count == capacity) {
@@ -547,7 +427,7 @@ static bool parse(const char *url, const char *body, size_t len, parsed_t *out) 
 			if (first_text(item, item_end, "itunes:duration", text, sizeof(text))) {
 				e->duration_secs = parse_duration(text);
 			}
-			const char *art = find_tag(item, item_end, "itunes:image");
+			const char *art = xml_find_tag(item, item_end, "itunes:image");
 			if (!art || !tag_attribute(art, item_end, "href", e->image, sizeof(e->image))) {
 				snprintf(e->image, sizeof(e->image), "%s", feed->image);
 			}
@@ -556,7 +436,7 @@ static bool parse(const char *url, const char *body, size_t len, parsed_t *out) 
 			}
 			out->count++;
 		}
-		item = find_tag(item_end, end, "item");
+		item = xml_find_tag(item_end, end, "item");
 	}
 	feed->episode_count = out->count;
 	// Newest first, as the catalogue lists them; most feeds already are.
