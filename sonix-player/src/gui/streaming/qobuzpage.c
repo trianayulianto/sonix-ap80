@@ -1,4 +1,8 @@
 #include "qobuzpage.h"
+
+#include "streampage_art.h"
+#include "streampage_rows.h"
+#include "streampage_busy.h"
 #include "src/gui/shell/scrolltext.h"
 
 #include <pthread.h>
@@ -60,6 +64,9 @@ static lv_obj_t *search_screen;
 // Global rather than hidden behind a function: the Streaming grid wants the
 // address of the variable (grid_entry_t.target), as for every other page.
 lv_obj_t *qobuz_screen;
+
+static streampage_art_t art;
+static streampage_busy_t busy;
 
 // ---------------------------------------------------------------------------
 // the worker
@@ -128,58 +135,6 @@ static void submit(const job_t *job) {
 	job_serial++;
 	pthread_cond_signal(&job_ready);
 	pthread_mutex_unlock(&job_lock);
-}
-
-// ---------------------------------------------------------------------------
-// the busy veil
-//
-// Only for requests that lead to a list, and only because it blocks touching a
-// second entry while the first is still arriving. It lasts as long as one HTTP
-// request.
-//
-// Playback does NOT raise it: the track starts while it is still downloading
-// (see qobuzcache_start), so there is no wait to show, and a veil raised here
-// would stay up for the whole prefetch of the following tracks.
-// ---------------------------------------------------------------------------
-
-// The wait indicator: a spinner in the middle of the screen, no text --
-// understood without reading and needing no translation. The text callers pass
-// is ignored.
-static lv_obj_t *busy_layer;
-
-static void busy_hide(void) {
-	if (busy_layer) {
-		lv_obj_set_hidden(busy_layer, true);
-	}
-}
-
-static void busy_show(const char *text) {
-	(void)text;
-	if (!busy_layer) {
-		return;
-	}
-	lv_obj_set_hidden(busy_layer, false);
-	lv_obj_move_foreground(busy_layer);
-}
-
-static void build_busy_layer(void) {
-	busy_layer = lv_obj_create(lv_layer_sys());
-	lv_obj_set_size(busy_layer, lv_pct(100), lv_pct(100));
-	lv_obj_set_pos(busy_layer, 0, 0);
-	lv_obj_set_style_bg_color(busy_layer, lv_color_black(), 0);
-	lv_obj_set_style_bg_opa(busy_layer, LV_OPA_50, 0);
-	lv_obj_set_style_border_width(busy_layer, 0, 0);
-	lv_obj_set_style_radius(busy_layer, 0, 0);
-	lv_obj_set_scrollable(busy_layer, false);
-	lv_obj_set_hidden(busy_layer, true);
-	lv_obj_set_flex_flow(busy_layer, LV_FLEX_FLOW_COLUMN);
-	lv_obj_set_flex_align(busy_layer, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-	// White rather than the theme colour: the veil underneath is 50% black over
-	// any page, so the background here is dark in both themes.
-	lv_obj_t *spin = spinner_create(busy_layer, &icon_loader_big);
-	lv_obj_set_style_image_recolor(spin, lv_color_white(), 0);
-	lv_obj_set_style_image_recolor_opa(spin, LV_OPA_COVER, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -418,259 +373,12 @@ static void row_menu_cb(lv_event_t *e) {
 	popover_show(lv_event_get_current_target(e), &item, 1);
 }
 
-// Side of a row thumbnail, in pixels.
-#define ROW_THUMB 60
-
-// Row cover art.
-//
-// The loader has twelve slots and a list can hold far more rows than that, so
-// slots are a shared pool and not assigned seats: they go to the rows currently
-// visible and move to new ones as the list scrolls.
-static lv_obj_t *row_thumbs[QOBUZ_MAX_HELD];
-static char row_cover_url[QOBUZ_MAX_HELD][QOBUZART_URL_MAX];
-static cover_image_t row_images[QOBUZ_MAX_HELD];
-static bool row_has_image[QOBUZ_MAX_HELD];
-
-// This row already asked for its cover and did not get one: dead URL, image
-// that fails to decode, host that does not answer. The reload pass restarts
-// every time a slot frees up, so without this one broken row would be asked for
-// forever and keep a slot from the rows that can be served.
-static bool row_art_failed[QOBUZ_MAX_HELD];
-
-// The token that claims the cover slots: only its address matters, never its
-// value. See qobuzart.h.
-static const char qobuz_art_owner;
-
-// Which row occupies each slot right now, -1 = free.
-static int slot_owner[QOBUZART_SLOTS];
-
-// The timer that collects covers as they arrive. It lives exactly as long as
-// the requests do: started when a slot is taken (art_wake()) and pausing itself
-// when the last one frees up, so it costs nothing when no art is in flight.
-static lv_timer_t *art_timer;
-
-static bool art_any_pending(void) {
-	for (int i = 0; i < QOBUZART_SLOTS; i++) {
-		if (slot_owner[i] >= 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static void art_wake(void) {
-	if (art_timer) {
-		lv_timer_resume(art_timer);
-	}
-}
-
-static void art_release_slot(int slot) {
-	if (slot < 0 || slot >= QOBUZART_SLOTS) {
-		return;
-	}
-	qobuzart_release(&qobuz_art_owner, slot);
-	slot_owner[slot] = -1;
-}
-
-// Finished thumbnails are collected here periodically: same shape as the local
-// cover loader -- the thread works, the list draws, and whatever is ready shows
-// up on the next pass.
-static void art_request_visible(void);
-
-static void art_poll_cb(lv_timer_t *timer) {
-	bool freed = false;
-	if (!art_any_pending()) {
-		lv_timer_pause(timer); // nothing in flight: art_wake() restarts it
-		return;
-	}
-
-	for (int slot = 0; slot < QOBUZART_SLOTS; slot++) {
-		int row = slot_owner[slot];
-		if (row < 0 || row >= QOBUZ_MAX_HELD || !row_thumbs[row]) {
-			continue;
-		}
-		cover_image_t image;
-		bool finished = false;
-		if (!qobuzart_take(&qobuz_art_owner, slot, &image, &finished)) {
-			if (finished) {
-				row_art_failed[row] = true; // failed: never requested again
-				freed = true;
-				slot_owner[slot] = -1; // nothing to show: the slot goes back
-			}
-			continue;
-		}
-
-		cover_free(&row_images[row]);
-		row_images[row] = image;
-		row_has_image[row] = true;
-		// The grey note placeholder was recoloured by the theme: a real cover
-		// must keep its own colours, otherwise it turns into a flat square.
-		lv_obj_remove_style(row_thumbs[row], &theme_style_icon, 0);
-		lv_obj_set_style_image_recolor_opa(row_thumbs[row], LV_OPA_TRANSP, 0);
-		lv_obj_set_style_radius(row_thumbs[row], 6, 0);
-		lv_obj_set_style_clip_corner(row_thumbs[row], true, 0);
-		lv_image_set_src(row_thumbs[row], &row_images[row].dsc);
-
-		// Served: the slot goes back to the pool for the next row.
-		slot_owner[slot] = -1;
-		freed = true;
-	}
-
-	// A slot that just freed up must be handed out immediately.
-	//
-	// There are more rows than slots, so art_request_visible() serves what it
-	// can and returns; without this pass the rows beyond the twelfth would only
-	// be asked for again on the next scroll, and never at all if the last
-	// scroll happened while every slot was busy.
-	if (freed) {
-		art_request_visible();
-	}
-
-}
-
-// Requests covers for the visible rows, plus some margin above and below so
-// slow scrolling finds them already there. Called on fill and on every scroll.
-static void art_request_visible(void) {
-	if (!list_container) {
-		return;
-	}
-
-	int32_t view_top = lv_obj_get_scroll_y(list_container);
-	int32_t view_height = lv_obj_get_height(list_container);
-	int32_t margin = view_height / 2;
-
-	uint32_t children = lv_obj_get_child_count(list_container);
-	for (uint32_t c = 0; c < children && c < QOBUZ_MAX_HELD; c++) {
-		int row = (int)c;
-		if (!row_thumbs[row] || row_has_image[row] || row_art_failed[row] || !row_cover_url[row][0]) {
-			continue;
-		}
-
-		lv_obj_t *widget = lv_obj_get_child(list_container, (int32_t)c);
-		int32_t y = lv_obj_get_y(widget);
-		int32_t h = lv_obj_get_height(widget);
-		if (y + h < view_top - margin || y > view_top + view_height + margin) {
-			continue; // too far off screen to be worth a request
-		}
-
-		// Already queued for this row?
-		bool queued = false;
-		for (int slot = 0; slot < QOBUZART_SLOTS && !queued; slot++) {
-			queued = slot_owner[slot] == row;
-		}
-		if (queued) {
-			continue;
-		}
-
-		int free_slot = -1;
-		for (int slot = 0; slot < QOBUZART_SLOTS && free_slot < 0; slot++) {
-			if (slot_owner[slot] < 0) {
-				free_slot = slot;
-			}
-		}
-		if (free_slot < 0) {
-			return; // all busy: the rest on the next pass
-		}
-
-		slot_owner[free_slot] = row;
-		art_wake();
-		qobuzart_request(&qobuz_art_owner, free_slot, row_cover_url[row], ROW_THUMB);
-	}
-}
-
 static void maybe_load_more(void);
 
 static void list_scrolled_cb(lv_event_t *e) {
 	(void)e;
-	art_request_visible();
+	streampage_art_request_visible(&art);
 	maybe_load_more();
-}
-
-// The rows all go away at once (lv_obj_clean): the pointers must be forgotten
-// BEFORE that, or the thumbnail pass writes to dead objects.
-static void art_forget_rows(void) {
-	for (int slot = 0; slot < QOBUZART_SLOTS; slot++) {
-		art_release_slot(slot);
-	}
-	for (int row = 0; row < QOBUZ_MAX_HELD; row++) {
-		row_thumbs[row] = NULL;
-		row_cover_url[row][0] = '\0';
-		row_has_image[row] = false;
-		row_art_failed[row] = false;
-		cover_free(&row_images[row]);
-	}
-}
-
-// Gives the decoded thumbnails back without taking the list apart.
-//
-// Not art_forget_rows(): that one is only safe because an lv_obj_clean()
-// follows it immediately, so the widgets still pointing at the freed pixels are
-// destroyed before anything can draw them. Here the rows have to survive --
-// coming back to the page must find the list where it was left -- so every
-// widget goes back to the grey note first, with the styles the note needs and
-// the ones the photograph needed taken off again.
-//
-// row_art_failed is deliberately NOT cleared: a cover that would not download
-// still will not, and forgetting that would send the same failing requests
-// again at every visit.
-static void art_drop_pictures(void) {
-	for (int slot = 0; slot < QOBUZART_SLOTS; slot++) {
-		art_release_slot(slot);
-	}
-	for (int row = 0; row < QOBUZ_MAX_HELD; row++) {
-		if (row_thumbs[row] && row_has_image[row]) {
-			lv_image_set_src(row_thumbs[row], &icon_music2);
-			lv_obj_add_style(row_thumbs[row], &theme_style_icon, 0);
-			lv_obj_set_style_image_recolor_opa(row_thumbs[row], LV_OPA_COVER, 0);
-			lv_obj_set_style_clip_corner(row_thumbs[row], false, 0);
-			lv_obj_set_style_radius(row_thumbs[row], 0, 0);
-		}
-		row_has_image[row] = false;
-		cover_free(&row_images[row]);
-	}
-}
-
-// Two hundred rows of 60x60 is 1.4 MB, held until the list is rebuilt, so the
-// pictures are given back a while after the page is left. Not the moment it is
-// left: tapping a row goes to the player and coming straight back is the
-// ordinary way to use this page, and freeing on the way out would re-read and
-// re-decode a dozen pictures every time something is played.
-#define ART_DROP_DELAY_MS 20000
-
-static lv_timer_t *art_drop_timer;
-
-static void art_drop_cb(lv_timer_t *timer) {
-	lv_timer_pause(timer);
-	art_drop_pictures();
-
-	// And back to the kernel, not merely back to the arena. A thumbnail is
-	// 7200 bytes, well under the 96 kB mmap threshold main.c sets, so the
-	// thumbnails come out of the heap rather than out of their own mappings
-	// and freeing them alone leaves the arena holding the space.
-	malloc_trim(0);
-}
-
-static void list_loaded_cb(lv_event_t *e) {
-	(void)e;
-	if (art_drop_timer) {
-		lv_timer_pause(art_drop_timer); // back before the wait ran out
-	}
-	if (!list_container) {
-		return; // the screen exists before the page inside it does
-	}
-	// Whatever was given back while the page was away is asked for again. Free
-	// when nothing was dropped: every row still holding its picture is skipped.
-	art_wake();
-	lv_obj_update_layout(list_container);
-	art_request_visible();
-}
-
-static void list_unloaded_cb(lv_event_t *e) {
-	(void)e;
-	if (art_drop_timer) {
-		lv_timer_reset(art_drop_timer);
-		lv_timer_resume(art_drop_timer);
-	}
 }
 
 // One list row: name on top, detail below, and -- where applicable -- the
@@ -680,94 +388,8 @@ static void list_unloaded_cb(lv_event_t *e) {
 // high: that is what makes the ellipsis the only possible outcome for text that
 // is too long, instead of letting it wrap over the subtitle.
 static lv_obj_t *make_row(const char *name, const char *detail, const char *cover_url, bool dimmed, int index) {
-	lv_obj_t *row = lv_btn_create(list_container);
-	lv_obj_set_size(row, lv_pct(100), 88);
-	lv_obj_add_style(row, &theme_style_card, 0);
-	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
-	lv_obj_set_style_radius(row, 12, 0);
-	lv_obj_set_style_border_width(row, 0, 0);
-	lv_obj_set_style_shadow_width(row, 0, 0);
-	lv_obj_set_style_pad_hor(row, 16, 0);
-	lv_obj_set_style_pad_ver(row, 0, 0);
-	lv_obj_set_style_pad_column(row, 8, 0);
-	lv_obj_set_scrollable(row, false);
-	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-	// Gestures (back, and pulling in the player sheet) often start on a row,
-	// and a button keeps the press to itself: without this neither drag works
-	// on these lists.
-	lv_obj_set_event_bubble(row, true);
-	lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
-
-	// The cover, where there is a URL for one. It starts as the grey note and
-	// becomes the real image once the thread has downloaded it: the list is
-	// readable immediately, without waiting for the network.
-	if (cover_url && cover_url[0] && index < QOBUZ_MAX_HELD) {
-		lv_obj_t *thumb = lv_image_create(row);
-		lv_obj_set_size(thumb, ROW_THUMB, ROW_THUMB);
-		lv_image_set_inner_align(thumb, LV_IMAGE_ALIGN_CENTER);
-		lv_image_set_src(thumb, &icon_music2);
-		lv_obj_add_style(thumb, &theme_style_icon, 0);
-		lv_obj_set_style_image_recolor_opa(thumb, LV_OPA_COVER, 0);
-		lv_obj_set_event_bubble(thumb, true);
-		row_thumbs[index] = thumb;
-		snprintf(row_cover_url[index], sizeof(row_cover_url[0]), "%s", cover_url);
-	}
-
-	lv_obj_t *texts = lv_obj_create(row);
-	lv_obj_set_flex_grow(texts, 1);
-	lv_obj_set_height(texts, LV_SIZE_CONTENT);
-	lv_obj_set_style_bg_opa(texts, 0, 0);
-	lv_obj_set_style_border_width(texts, 0, 0);
-	lv_obj_set_style_pad_all(texts, 0, 0);
-	lv_obj_set_style_pad_row(texts, 6, 0); // breathing room between title and subtitle
-	lv_obj_set_scrollable(texts, false);
-	lv_obj_set_event_bubble(texts, true);
-	lv_obj_set_flex_flow(texts, LV_FLEX_FLOW_COLUMN);
-	lv_obj_set_flex_align(texts, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-
-	lv_obj_t *label = lv_label_create(texts);
-	lv_label_set_text(label, name);
-	scrolltext_auto(label);
-	lv_obj_set_width(label, lv_pct(100));
-	lv_obj_set_height(label, lv_font_get_line_height(&font_ui_22));
-	lv_obj_add_style(label, &theme_style_text, 0);
-	lv_obj_set_style_text_font(label, &font_ui_22, 0);
-
-	// A track the subscription does not cover stays in the list but is visibly
-	// unplayable: hiding it would leave a gap in the album with no explanation.
-	if (dimmed) {
-		lv_obj_set_style_text_color(label, theme()->text_secondary, 0);
-	}
-
-	if (detail && detail[0]) {
-		lv_obj_t *sub = lv_label_create(texts);
-		lv_label_set_text(sub, detail);
-		scrolltext_auto(sub);
-		lv_obj_set_width(sub, lv_pct(100));
-		lv_obj_set_height(sub, lv_font_get_line_height(&font_ui_18));
-		lv_obj_add_style(sub, &theme_style_text_dim, 0);
-		lv_obj_set_style_text_font(sub, &font_ui_18, 0);
-	}
-
-	// The ellipsis button, where the list has something to offer per entry.
-	if (row_menu_kind(result_kind) != ROW_MENU_NONE) {
-		lv_obj_t *menu_btn = lv_btn_create(row);
-		lv_obj_set_size(menu_btn, 44, 44);
-		lv_obj_set_style_bg_opa(menu_btn, LV_OPA_TRANSP, 0);
-		lv_obj_set_style_border_width(menu_btn, 0, 0);
-		lv_obj_set_style_shadow_width(menu_btn, 0, 0);
-		lv_obj_set_style_pad_all(menu_btn, 0, 0);
-		lv_obj_add_event_cb(menu_btn, row_menu_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
-
-		lv_obj_t *dots = lv_image_create(menu_btn);
-		lv_image_set_src(dots, &icon_ellipsis_vertical);
-		lv_obj_add_style(dots, &theme_style_icon, 0);
-		lv_obj_set_style_image_recolor_opa(dots, LV_OPA_COVER, 0);
-		lv_obj_center(dots);
-	}
-
-	return row;
+	return streampage_make_row(&art, list_container, name, detail, cover_url, dimmed, index,
+				   row_menu_kind(result_kind) != ROW_MENU_NONE, row_clicked_cb, row_menu_cb);
 }
 
 // `from` is the first row to create: 0 rebuilds everything, a higher value
@@ -775,7 +397,7 @@ static lv_obj_t *make_row(const char *name, const char *detail, const char *cove
 // what keeps the scroll position steady when the next page arrives.
 static void fill_list(int from) {
 	if (from == 0) {
-		art_forget_rows();
+		streampage_art_forget_rows(&art);
 		lv_obj_clean(list_container);
 	}
 	list_kind = result_kind;
@@ -831,7 +453,7 @@ static void fill_list(int from) {
 	// Covers for the visible rows. This runs after the rows exist and after
 	// LVGL has computed the layout, because it reads their coordinates.
 	lv_obj_update_layout(list_container);
-	art_request_visible();
+	streampage_art_request_visible(&art);
 
 	if (result_count == 0) {
 		lv_obj_set_hidden(list_empty, false);
@@ -848,7 +470,7 @@ static void fill_list(int from) {
 
 static void job_done_cb(void *user) {
 	(void)user;
-	busy_hide();
+	streampage_busy_hide(&busy);
 
 	if (result_error[0]) {
 		gui_notify_popup(result_error);
@@ -1653,7 +1275,7 @@ static bool list_back_guard(void) {
 	page_more = false;
 	page_loading = false;
 	start_worker();
-	busy_show("loading");
+	streampage_busy_show(&busy, "loading");
 	submit(&previous);
 	return true;
 }
@@ -1688,7 +1310,7 @@ static void run(const job_t *job, const char *waiting_text) {
 	// No veil for playback: it starts right away and there is nothing to wait
 	// for.
 	if (job->kind != JOB_PLAY) {
-		busy_show(waiting_text);
+		streampage_busy_show(&busy, waiting_text);
 	}
 	submit(job);
 }
@@ -2334,9 +1956,9 @@ static void home_loaded_cb(lv_event_t *e) {
 
 static void build_list_page(gui_config_t *cfg) {
 	list_screen = lv_obj_create(NULL);
-	lv_obj_add_event_cb(list_screen, list_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
-	lv_obj_add_event_cb(list_screen, list_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
+	streampage_art_attach(&art, list_screen);
 	list_container = settingsrow_page(list_screen, cfg, "qobuz");
+	streampage_art_set_list(&art, list_container);
 	list_title = settingsrow_page_title(list_screen);
 
 	list_empty = lv_label_create(list_screen);
@@ -2373,18 +1995,14 @@ void qobuzpage_init(gui_config_t *cfg) {
 	build_search_page(cfg);
 	build_settings_page(cfg);
 	build_login_page(cfg);
-	build_busy_layer();
+	streampage_busy_init(&busy);
 	qobuzcache_set_slow_start_cb(on_slow_start);
 	device_state_add_prepare_cb(qobuz_prepare_track);
 
 	// The queue watchdog: tells the prefetch thread which track is missing next.
 	// One second is enough -- this is about tracks, not frames.
 	lv_timer_create(queue_watch_cb, 1000, NULL);
-	// Created paused: the first cover request starts it.
-	art_timer = lv_timer_create(art_poll_cb, 120, NULL);
-	lv_timer_pause(art_timer);
-	art_drop_timer = lv_timer_create(art_drop_cb, ART_DROP_DELAY_MS, NULL);
-	lv_timer_pause(art_drop_timer);
+	streampage_art_init(&art);
 	qobuzart_set_root(storage_sd_root());
 
 	qobuzcache_set_root(storage_sd_root());

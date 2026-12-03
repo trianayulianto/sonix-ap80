@@ -1,5 +1,7 @@
 #include "opml.h"
 
+#include "xmltext.h"
+
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -72,154 +74,6 @@ int opml_find_files(const char *card_root, char (*out)[512], int max) {
 // reading
 // ---------------------------------------------------------------------------
 
-static void put_utf8(unsigned long cp, char **at, const char *end) {
-	char buf[4];
-	int n;
-	if (cp < 0x80) {
-		buf[0] = (char)cp;
-		n = 1;
-	} else if (cp < 0x800) {
-		buf[0] = (char)(0xC0 | (cp >> 6));
-		buf[1] = (char)(0x80 | (cp & 0x3F));
-		n = 2;
-	} else if (cp < 0x10000) {
-		buf[0] = (char)(0xE0 | (cp >> 12));
-		buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-		buf[2] = (char)(0x80 | (cp & 0x3F));
-		n = 3;
-	} else if (cp < 0x110000) {
-		buf[0] = (char)(0xF0 | (cp >> 18));
-		buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-		buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-		buf[3] = (char)(0x80 | (cp & 0x3F));
-		n = 4;
-	} else {
-		return;
-	}
-	if (*at + n >= end) {
-		return;
-	}
-	memcpy(*at, buf, (size_t)n);
-	*at += n;
-}
-
-// An attribute value from `from` to `to`, entities resolved, into `out`.
-static void unescape(const char *from, const char *to, char *out, size_t size) {
-	char *at = out;
-	const char *end = out + size;
-	while (from < to && at + 1 < end) {
-		if (*from != '&') {
-			*at++ = *from++;
-			continue;
-		}
-		const char *semi = memchr(from, ';', (size_t)(to - from));
-		if (!semi || semi - from > 10) {
-			*at++ = *from++;
-			continue;
-		}
-		size_t len = (size_t)(semi - from - 1);
-		const char *name = from + 1;
-		unsigned long cp = 0;
-		bool known = true;
-		if (len == 3 && strncmp(name, "amp", 3) == 0) {
-			cp = '&';
-		} else if (len == 2 && strncmp(name, "lt", 2) == 0) {
-			cp = '<';
-		} else if (len == 2 && strncmp(name, "gt", 2) == 0) {
-			cp = '>';
-		} else if (len == 4 && strncmp(name, "quot", 4) == 0) {
-			cp = '"';
-		} else if (len == 4 && strncmp(name, "apos", 4) == 0) {
-			cp = '\'';
-		} else if (len >= 2 && name[0] == '#') {
-			char number[12];
-			snprintf(number, sizeof(number), "%.*s", (int)len - 1, name + 1);
-			if (number[0] == 'x' || number[0] == 'X') {
-				cp = strtoul(number + 1, NULL, 16);
-			} else {
-				cp = strtoul(number, NULL, 10);
-			}
-			known = cp > 0;
-		} else {
-			known = false;
-		}
-		if (!known) {
-			*at++ = *from++;
-			continue;
-		}
-		put_utf8(cp, &at, end);
-		from = semi + 1;
-	}
-	*at = '\0';
-
-	// Leading and trailing white space, which a hand-edited file often has.
-	char *start = out;
-	while (*start && isspace((unsigned char)*start)) {
-		start++;
-	}
-	if (start != out) {
-		memmove(out, start, strlen(start) + 1);
-	}
-	size_t n = strlen(out);
-	while (n > 0 && isspace((unsigned char)out[n - 1])) {
-		out[--n] = '\0';
-	}
-}
-
-// The value of attribute `want` inside the tag text [tag, tag_end), case
-// ignored in the name. False when the tag does not have it.
-static bool attribute(const char *tag, const char *tag_end, const char *want, char *out, size_t size) {
-	size_t want_len = strlen(want);
-	const char *p = tag;
-	while (p < tag_end) {
-		while (p < tag_end && (isspace((unsigned char)*p) || *p == '/')) {
-			p++;
-		}
-		const char *name = p;
-		while (p < tag_end && !isspace((unsigned char)*p) && *p != '=' && *p != '>' && *p != '/') {
-			p++;
-		}
-		size_t name_len = (size_t)(p - name);
-		while (p < tag_end && isspace((unsigned char)*p)) {
-			p++;
-		}
-		if (p >= tag_end || *p != '=') {
-			if (name_len == 0) {
-				p++;
-			}
-			continue;
-		}
-		p++;
-		while (p < tag_end && isspace((unsigned char)*p)) {
-			p++;
-		}
-		const char *value;
-		const char *value_end;
-		if (p < tag_end && (*p == '"' || *p == '\'')) {
-			char quote = *p++;
-			value = p;
-			while (p < tag_end && *p != quote) {
-				p++;
-			}
-			value_end = p;
-			if (p < tag_end) {
-				p++;
-			}
-		} else {
-			value = p;
-			while (p < tag_end && !isspace((unsigned char)*p) && *p != '>') {
-				p++;
-			}
-			value_end = p;
-		}
-		if (name_len == want_len && strncasecmp(name, want, want_len) == 0) {
-			unescape(value, value_end, out, size);
-			return true;
-		}
-	}
-	return false;
-}
-
 int opml_read(const char *path, opml_feed_t *out, int max) {
 	if (!path || !out || max <= 0) {
 		return -1;
@@ -273,9 +127,9 @@ int opml_read(const char *path, opml_feed_t *out, int max) {
 		}
 		opml_feed_t feed;
 		memset(&feed, 0, sizeof(feed));
-		if (attribute(open + 8, q, "xmlUrl", feed.url, sizeof(feed.url)) && feed.url[0]) {
-			if (!attribute(open + 8, q, "title", feed.title, sizeof(feed.title)) || !feed.title[0]) {
-				attribute(open + 8, q, "text", feed.title, sizeof(feed.title));
+		if (xml_attribute(open + 8, q, "xmlUrl", feed.url, sizeof(feed.url)) && feed.url[0]) {
+			if (!xml_attribute(open + 8, q, "title", feed.title, sizeof(feed.title)) || !feed.title[0]) {
+				xml_attribute(open + 8, q, "text", feed.title, sizeof(feed.title));
 			}
 			if (!feed.title[0]) {
 				snprintf(feed.title, sizeof(feed.title), "%.*s", (int)sizeof(feed.title) - 1, feed.url);

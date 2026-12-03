@@ -1,5 +1,9 @@
 #include "tidalcache.h"
 
+#include "streamcache_dash.h"
+#include "streamcache_fetch.h"
+#include "streamcache_store.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -21,17 +25,9 @@
 #define FETCH_TIMEOUT_SECS 20
 #define FETCH_CHUNK 32768
 
-// A DASH segment is a few hundred kilobytes -- four seconds of audio -- and is
-// fetched into memory whole before being unwrapped. The ceiling is deliberately
-// generous: it only stops a runaway response from taking all the RAM there is.
-#define SEGMENT_LIMIT (8 * 1024 * 1024)
-
-// How many segments are fetched before playback starts. Each is worth about
-// four seconds, so three put roughly a dozen seconds in hand: the same order of
-// magnitude as the Qobuz prebuffer, arrived at by a different route.
-#define DASH_HEAD_SEGMENTS 3
-
-static char cache_dir[512];
+static streamcache_store_t store =
+	STREAMCACHE_STORE_INIT("tidalcache", "tidal-art", TIDALCACHE_MAX_BYTES, TIDALCACHE_CLEAR_EVERY);
+#define cache_dir store.dir
 
 static __thread char last_error[192];
 
@@ -41,6 +37,9 @@ static void set_error(const char *what) { snprintf(last_error, sizeof(last_error
 
 void tidalcache_abandon_all(void);
 
+// Registers with the shared turn once, at the first opportunity: from then on
+// a track requested from Qobuz knows how to make a Tidal download let go, and
+// vice versa.
 static void register_abandon_once(void) {
 	static bool done;
 	if (!done) {
@@ -51,14 +50,10 @@ static void register_abandon_once(void) {
 
 void tidalcache_set_root(const char *sd_root) {
 	register_abandon_once();
-	if (!sd_root || !*sd_root) {
-		cache_dir[0] = '\0';
-		return;
-	}
-	snprintf(cache_dir, sizeof(cache_dir), "%s/%s", sd_root, TIDALCACHE_DIR);
+	streamcache_store_set_root(&store, sd_root, TIDALCACHE_DIR);
 }
 
-bool tidalcache_ready(void) { return cache_dir[0] != '\0'; }
+bool tidalcache_ready(void) { return streamcache_store_ready(&store); }
 
 // The extension from the MIME type. The decoder picks by extension: nothing
 // will open a FLAC called .bin.
@@ -96,46 +91,22 @@ const char *tidalcache_extension(const tidal_stream_t *stream) {
 	return extension_for(stream->mime);
 }
 
-void tidalcache_path(long track_id, const char *mime, char *out, size_t size) {
-	if (!out || size == 0) {
-		return;
-	}
-	if (!tidalcache_ready()) {
-		out[0] = '\0';
-		return;
-	}
-	// The folder is clamped to what fits alongside the file name: a path
-	// truncated halfway would open, or delete, something else entirely, and
-	// do it silently.
-	snprintf(out, size, "%.400s/%ld.%s", cache_dir, track_id, extension_for(mime));
-}
-
 static void path_with_ext(long track_id, const char *ext, char *out, size_t size) {
-	snprintf(out, size, "%.400s/%ld.%s", cache_dir, track_id, ext);
+	char id[32];
+	snprintf(id, sizeof(id), "%ld", track_id);
+	streamcache_store_path(&store, id, ext, out, size);
 }
 
-// The file may exist and still be an interrupted download: while it grows an
-// empty marker sits beside it, removed only once the download is complete.
+void tidalcache_path(long track_id, const char *mime, char *out, size_t size) {
+	path_with_ext(track_id, extension_for(mime), out, size);
+}
+
 static void marker_path(const char *path, char *out, size_t size) {
-	snprintf(out, size, "%.500s.incompleto", path);
+	streamcache_store_marker_path(path, out, size);
 }
 
 static bool have_file(const char *path, char *out, size_t size) {
-	char marker[544];
-	marker_path(path, marker, sizeof(marker));
-	struct stat unused;
-	if (stat(marker, &unused) == 0) {
-		return false; // interrupted: download it again
-	}
-
-	struct stat st;
-	if (stat(path, &st) != 0 || st.st_size == 0) {
-		return false;
-	}
-	if (out && size) {
-		snprintf(out, size, "%s", path);
-	}
-	return true;
+	return streamcache_store_have_file(path, out, size);
 }
 
 bool tidalcache_has(long track_id, const char *mime, char *out, size_t size) {
@@ -168,344 +139,30 @@ bool tidalcache_find(long track_id, char *out, size_t size) {
 	return false;
 }
 
-// mkdir -p over the two levels needed: .local, then the cache folder.
-static bool ensure_dir(void) {
-	if (!tidalcache_ready()) {
-		return false;
-	}
+static bool ensure_dir(void) { return streamcache_store_ensure_dir(&store); }
 
-	char path[512];
-	snprintf(path, sizeof(path), "%s", cache_dir);
-	for (char *p = path + 1; *p; p++) {
-		if (*p != '/') {
-			continue;
-		}
-		*p = '\0';
-		mkdir(path, 0777);
-		*p = '/';
-	}
-	if (mkdir(path, 0777) != 0 && errno != EEXIST) {
-		fprintf(stderr, "tidalcache: cannot create %s: %s\n", path, strerror(errno));
-		return false;
-	}
-	return true;
-}
+long tidalcache_bytes(void) { return (long)streamcache_store_bytes(&store); }
 
-// ---------------------------------------------------------------------------
-// measuring and pruning
-// ---------------------------------------------------------------------------
-
-typedef struct {
-	char name[64];
-	long size;
-	long atime; // last access: what tells which tracks are still listened to
-} entry_t;
-
-static int scan(entry_t *out, int max, long *total_out) {
-	long total = 0;
-	int count = 0;
-
-	DIR *d = opendir(cache_dir);
-	if (!d) {
-		if (total_out) {
-			*total_out = 0;
-		}
-		return 0;
-	}
-
-	struct dirent *e;
-	while ((e = readdir(d)) != NULL) {
-		if (e->d_name[0] == '.') {
-			continue;
-		}
-		char path[640];
-		if ((size_t)snprintf(path, sizeof(path), "%s/%s", cache_dir, e->d_name) >= sizeof(path)) {
-			continue;
-		}
-		struct stat st;
-		if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-			continue;
-		}
-		total += st.st_size;
-
-		// What is downloading right now cannot be deleted, nor can its
-		// sidecars: the name is compared without its extension, so
-		// "101.flac", "101.flac.tags" and "101.jpg" are all protected while
-		// "101.flac" is still growing.
-		char stem[640];
-		snprintf(stem, sizeof(stem), "%.500s/%.63s", cache_dir, e->d_name);
-		char *dot = strrchr(stem + strlen(cache_dir) + 1, '.');
-		if (dot) {
-			*dot = '\0';
-		}
-		if (growfile_prefix_is_growing(stem)) {
-			continue;
-		}
-		if (out && count < max && strlen(e->d_name) < sizeof(out[0].name)) {
-			snprintf(out[count].name, sizeof(out[count].name), "%.63s", e->d_name);
-			out[count].size = (long)st.st_size;
-			out[count].atime = (long)st.st_atime;
-			count++;
-		}
-	}
-	closedir(d);
-
-	if (total_out) {
-		*total_out = total;
-	}
-	return count;
-}
-
-long tidalcache_bytes(void) {
-	if (!tidalcache_ready()) {
-		return 0;
-	}
-	long total = 0;
-	scan(NULL, 0, &total);
-	return total;
-}
-
-#define PRUNE_MAX_ENTRIES 512
-
-// Drops the least recently played until the cache fits again. By last access
-// and not creation date: an album downloaded a month ago but played again
-// yesterday has to stay.
-static void prune(long keep_room_for) {
-	// Borrowed for the length of the pass and given straight back: this runs
-	// only when a download is about to overflow the cache, so forty kilobytes
-	// are not worth holding for the life of the player.
-	entry_t *entries = malloc(sizeof(*entries) * PRUNE_MAX_ENTRIES);
-	if (!entries) {
-		return; // nothing is deleted, and the ceiling is checked again next time
-	}
-
-	long total = 0;
-	int count = scan(entries, PRUNE_MAX_ENTRIES, &total);
-	if (total + keep_room_for <= TIDALCACHE_MAX_BYTES) {
-		free(entries);
-		return;
-	}
-
-	for (int i = 0; i < count; i++) {
-		int oldest = i;
-		for (int k = i + 1; k < count; k++) {
-			if (entries[k].atime < entries[oldest].atime) {
-				oldest = k;
-			}
-		}
-		entry_t tmp = entries[i];
-		entries[i] = entries[oldest];
-		entries[oldest] = tmp;
-	}
-
-	for (int i = 0; i < count && total + keep_room_for > TIDALCACHE_MAX_BYTES; i++) {
-		char path[640];
-		snprintf(path, sizeof(path), "%.500s/%.63s", cache_dir, entries[i].name);
-		if (remove(path) == 0) {
-			total -= entries[i].size;
-			printf("tidalcache: removed %s (%ld KB)\n", entries[i].name, entries[i].size / 1024);
-		}
-	}
-
-	free(entries);
-}
-
-static bool is_recent_stem(const char *stem);
-
-// The tracks the queue still has ahead of it, which the automatic clear must
-// not touch.
-static pthread_mutex_t protected_lock = PTHREAD_MUTEX_INITIALIZER;
-static char protected_paths[TIDALCACHE_PROTECTED_MAX][512];
-static int protected_count;
+static void prune(long keep_room_for) { streamcache_store_prune(&store, keep_room_for); }
 
 void tidalcache_set_protected(const char *const *paths, int count) {
-	pthread_mutex_lock(&protected_lock);
-	protected_count = 0;
-	for (int i = 0; i < count && protected_count < TIDALCACHE_PROTECTED_MAX; i++) {
-		if (paths[i] && paths[i][0]) {
-			snprintf(protected_paths[protected_count++], sizeof(protected_paths[0]), "%s", paths[i]);
-		}
-	}
-	pthread_mutex_unlock(&protected_lock);
+	streamcache_store_set_protected(&store, paths, count);
 }
 
-static bool is_protected_stem(const char *stem) {
-	size_t len = strlen(stem);
-	pthread_mutex_lock(&protected_lock);
-	bool match = false;
-	for (int i = 0; i < protected_count && !match; i++) {
-		match = strncmp(protected_paths[i], stem, len) == 0;
-	}
-	pthread_mutex_unlock(&protected_lock);
-	return match;
-}
+void tidalcache_clear(void) { streamcache_store_clear(&store, false); }
 
-static void clear_files(bool keep_playing) {
-	if (!tidalcache_ready()) {
-		return;
-	}
-	DIR *d = opendir(cache_dir);
-	if (!d) {
-		return;
-	}
-	int removed = 0;
-	struct dirent *e;
-	while ((e = readdir(d)) != NULL) {
-		if (e->d_name[0] == '.') {
-			continue;
-		}
-		char path[640];
-		if ((size_t)snprintf(path, sizeof(path), "%s/%s", cache_dir, e->d_name) >= sizeof(path)) {
-			continue;
-		}
-		if (keep_playing) {
-			char stem[640];
-			snprintf(stem, sizeof(stem), "%.500s/%.63s", cache_dir, e->d_name);
-			char *dot = strrchr(stem + strlen(cache_dir) + 1, '.');
-			if (dot) {
-				*dot = '\0';
-			}
-			if (growfile_prefix_is_growing(stem) || is_protected_stem(stem) || is_recent_stem(stem)) {
-				continue;
-			}
-		}
-		if (remove(path) == 0) {
-			removed++;
-		}
-	}
-	closedir(d);
-	printf("tidalcache: cleared (%d files)\n", removed);
-}
+void tidalcache_note_played(const char *path) { streamcache_store_note_played(&store, path); }
 
-void tidalcache_clear(void) { clear_files(false); }
+void tidalcache_clear_on_exit(void) { streamcache_store_clear_on_exit(&store); }
 
-// ---------------------------------------------------------------------------
-// the periodic clear
-// ---------------------------------------------------------------------------
-
-static int played_since_clear;
-
-#define RECENT_MAX 8
-static pthread_mutex_t recent_lock = PTHREAD_MUTEX_INITIALIZER;
-static char recent_paths[RECENT_MAX][512];
-static int recent_next;
-
-static bool is_recent_stem(const char *stem) {
-	size_t len = strlen(stem);
-	pthread_mutex_lock(&recent_lock);
-	bool match = false;
-	for (int i = 0; i < RECENT_MAX && !match; i++) {
-		match = recent_paths[i][0] && strncmp(recent_paths[i], stem, len) == 0;
-	}
-	pthread_mutex_unlock(&recent_lock);
-	return match;
-}
-
-void tidalcache_note_played(const char *path) {
-	if (!tidalcache_ready()) {
-		return;
-	}
-
-	if (path && path[0]) {
-		pthread_mutex_lock(&recent_lock);
-		snprintf(recent_paths[recent_next], sizeof(recent_paths[0]), "%s", path);
-		recent_next = (recent_next + 1) % RECENT_MAX;
-		pthread_mutex_unlock(&recent_lock);
-	}
-
-	played_since_clear++;
-	if (played_since_clear < TIDALCACHE_CLEAR_EVERY) {
-		return;
-	}
-	played_since_clear = 0;
-	printf("tidalcache: %d tracks since the last sweep, cleaning up\n", TIDALCACHE_CLEAR_EVERY);
-	clear_files(true);
-}
-
-// Cover art lives in a sibling folder of the tracks (.local/tidal-art next to
-// .local/tidal-cache) and has the same lifetime: transient data that must not
-// survive a power cycle.
-static void clear_art_files(void) {
-	char art[sizeof(cache_dir) + 16];
-	snprintf(art, sizeof(art), "%s", cache_dir);
-	char *slash = strrchr(art, '/');
-	if (!slash) {
-		return;
-	}
-	snprintf(slash + 1, sizeof(art) - (size_t)(slash + 1 - art), "tidal-art");
-
-	DIR *d = opendir(art);
-	if (!d) {
-		return;
-	}
-	int removed = 0;
-	struct dirent *e;
-	while ((e = readdir(d)) != NULL) {
-		if (e->d_name[0] == '.') {
-			continue;
-		}
-		char path[sizeof(art) + 300];
-		if ((size_t)snprintf(path, sizeof(path), "%s/%s", art, e->d_name) >= sizeof(path)) {
-			continue;
-		}
-		if (remove(path) == 0) {
-			removed++;
-		}
-	}
-	closedir(d);
-	printf("tidalcache: covers cleared (%d files)\n", removed);
-}
-
-void tidalcache_clear_on_exit(void) {
-	if (!tidalcache_ready()) {
-		return;
-	}
-	printf("tidalcache: shutting down, clearing the cache\n");
-	clear_files(false);
-	clear_art_files();
-}
-
-// ---------------------------------------------------------------------------
-// the sidecar files
-// ---------------------------------------------------------------------------
-
+// Reads one key back from the tags sidecar. False when it is not there.
 static bool read_tag(const char *path, const char *key, char *out, size_t size) {
-	if (!out || size == 0) {
-		return false;
-	}
-	out[0] = '\0';
-
-	char tags[544];
-	snprintf(tags, sizeof(tags), "%.500s.tags", path);
-	FILE *f = fopen(tags, "r");
-	if (!f) {
-		return false;
-	}
-
-	size_t key_len = strlen(key);
-	char line[512];
-	bool found = false;
-	while (!found && fgets(line, sizeof(line), f)) {
-		if (strncmp(line, key, key_len) != 0 || line[key_len] != '=') {
-			continue;
-		}
-		char *value = line + key_len + 1;
-		char *end = value + strlen(value);
-		while (end > value && (end[-1] == '\n' || end[-1] == '\r')) {
-			*--end = '\0';
-		}
-		snprintf(out, size, "%s", value);
-		found = out[0] != '\0';
-	}
-	fclose(f);
-	return found;
+	return streamcache_store_read_tag(path, key, out, size);
 }
 
-const char *tidalcache_dir(void) { return cache_dir[0] ? cache_dir : NULL; }
+const char *tidalcache_dir(void) { return streamcache_store_dir(&store); }
 
-bool tidalcache_owns(const char *path) {
-	return path && cache_dir[0] && strncmp(path, cache_dir, strlen(cache_dir)) == 0;
-}
+bool tidalcache_owns(const char *path) { return streamcache_store_owns(&store, path); }
 
 bool tidalcache_album_id(const char *path, char *out, size_t size) {
 	if (!tidalcache_owns(path)) {
@@ -660,69 +317,25 @@ typedef struct {
 	int next_segment; // the next one to request, in Tidal's numbering
 } download_t;
 
-static unsigned generation = 1;
-static pthread_mutex_t gen_lock = PTHREAD_MUTEX_INITIALIZER;
+static streamcache_fetch_t fetch = STREAMCACHE_FETCH_INIT("tidalcache", "tidal download");
 
-static void (*slow_start_cb)(int seconds);
+void tidalcache_set_slow_start_cb(void (*cb)(int seconds)) { streamcache_fetch_set_slow_start_cb(&fetch, cb); }
 
-void tidalcache_set_slow_start_cb(void (*cb)(int seconds)) { slow_start_cb = cb; }
+void tidalcache_wait_idle(void) { streamcache_fetch_wait_idle(); }
 
-void tidalcache_wait_idle(void) { streamturn_wait_idle(); }
+long tidalcache_downloading_id(void) { return (long)streamcache_fetch_active_id(&fetch); }
 
-static pthread_mutex_t active_lock = PTHREAD_MUTEX_INITIALIZER;
-static http_stream_t *active_stream;
-static long active_track_id;
+void tidalcache_set_network_wanted(bool wanted) { streamcache_fetch_set_network_wanted(&fetch, wanted); }
+bool tidalcache_network_wanted(void) { return streamcache_fetch_network_wanted(&fetch); }
 
-long tidalcache_downloading_id(void) {
-	pthread_mutex_lock(&active_lock);
-	long id = active_track_id;
-	pthread_mutex_unlock(&active_lock);
-	return id;
-}
+void tidalcache_abandon_all(void) { streamcache_fetch_abandon_all(&fetch); }
 
-static volatile bool network_wanted;
-
-void tidalcache_set_network_wanted(bool wanted) { network_wanted = wanted; }
-bool tidalcache_network_wanted(void) { return network_wanted; }
-
-void tidalcache_abandon_all(void) {
-	pthread_mutex_lock(&gen_lock);
-	generation++;
-	pthread_mutex_unlock(&gen_lock);
-
-	// The tug on the socket, as in qobuzcache: bumping the generation alone is
-	// not enough, because the downloader only notices at the next chunk and a
-	// stalled socket can keep it waiting twenty seconds.
-	//
-	// FILE only. DASH has no socket to tug -- each segment is its own request
-	// -- and needs none: a segment is four seconds of audio, a few hundred
-	// kilobytes, so the check between segments comes round fast enough not to
-	// be noticed.
-	pthread_mutex_lock(&active_lock);
-	if (active_stream) {
-		http_stream_wake(active_stream);
-	}
-	pthread_mutex_unlock(&active_lock);
-}
-
-static unsigned current_generation(void) {
-	pthread_mutex_lock(&gen_lock);
-	unsigned value = generation;
-	pthread_mutex_unlock(&gen_lock);
-	return value;
-}
+static unsigned current_generation(void) { return streamcache_fetch_generation(&fetch); }
 
 static void download_end(download_t *d, bool ok) {
 	// The stream is about to die: take it out of sight of anything that might
 	// tug it first, and only then close it.
-	pthread_mutex_lock(&active_lock);
-	if (active_stream == &d->http) {
-		active_stream = NULL;
-	}
-	if (active_track_id == d->track_id) {
-		active_track_id = 0;
-	}
-	pthread_mutex_unlock(&active_lock);
+	streamcache_fetch_release(&fetch, &d->http, d->track_id);
 
 	if (d->f) {
 		if (fclose(d->f) != 0) {
@@ -810,59 +423,51 @@ static bool pump_file(download_t *d, long until, bool *finished) {
 
 // One segment: request, unwrap, write. `count` of them, or to the end when
 // count is 0.
+static bool open_output(download_t *d);
+
+static bool dash_segment_url(const void *stream, int index, char *out, size_t size) {
+	return tidal_dash_segment_url(stream, index, out, size);
+}
+
+static bool dash_open_output(void *opaque) { return open_output(opaque); }
+
+static void dash_set_error_key(const char *key) { set_error(tr(key)); }
+
+static void dash_slow_start(int seconds) { streamcache_fetch_slow_start(&fetch, seconds); }
+
+static void dash_context(streamcache_dash_t *ctx, download_t *d, char *out, size_t size) {
+	*ctx = (streamcache_dash_t){
+		.label = "tidalcache",
+		.cannot_reach_key = "tidal_cannot_reach_tidal",
+		.format_key = "tidal_format_unsupported",
+		.init_url = d->stream.init_url,
+		.codecs = d->stream.codecs,
+		.start_number = d->stream.start_number,
+		.segment_count = d->stream.segment_count,
+		.generation = d->generation,
+		.current_generation = current_generation,
+		.stream = &d->stream,
+		.segment_url = dash_segment_url,
+		.open_output = dash_open_output,
+		.unwrap = &d->unwrap,
+		.f = &d->f,
+		.done = &d->done,
+		.next_segment = &d->next_segment,
+		.path = d->path,
+		.set_error_raw = set_error,
+		.set_error_key = dash_set_error_key,
+		.prune = prune,
+		.slow_start = dash_slow_start,
+		.opaque = d,
+		.out = out,
+		.out_size = size,
+	};
+}
+
 static bool pump_dash(download_t *d, int count, bool *finished) {
-	*finished = false;
-
-	// In long: the sum of two ints coming off the network can overflow, and a
-	// negative limit ended the track before it began.
-	long last = (long)d->stream.start_number + (long)d->stream.segment_count;
-
-	int done_now = 0;
-	while (count == 0 || done_now < count) {
-		if ((long)d->next_segment >= last) {
-			*finished = true;
-			return true;
-		}
-		if (current_generation() != d->generation) {
-			return false;
-		}
-
-		char url[TIDAL_URL_MAX];
-		if (!tidal_dash_segment_url(&d->stream, d->next_segment, url, sizeof(url))) {
-			fprintf(stderr, "tidalcache: cannot build segment %d\n", d->next_segment);
-			return false;
-		}
-
-		char *body = NULL;
-		size_t len = 0;
-		if (!http_get(url, &body, &len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS) || !body) {
-			fprintf(stderr, "tidalcache: segment %d did not arrive\n", d->next_segment);
-			free(body);
-			return false;
-		}
-		if (len == 0) {
-			// An empty segment is not a segment. Carrying on would leave a
-			// silent gap in the middle of the track, in a file then marked
-			// complete and never downloaded again.
-			fprintf(stderr, "tidalcache: segment %d empty\n", d->next_segment);
-			free(body);
-			return false;
-		}
-
-		bool ok = mp4flac_segment(&d->unwrap, (const uint8_t *)body, len);
-		free(body);
-		if (!ok) {
-			return false;
-		}
-
-		fflush(d->f);
-		d->done = d->unwrap.written;
-		growfile_progress(d->path, d->done);
-
-		d->next_segment++;
-		done_now++;
-	}
-	return true;
+	streamcache_dash_t ctx;
+	dash_context(&ctx, d, NULL, 0);
+	return streamcache_dash_pump(&ctx, count, finished);
 }
 
 static void *download_thread(void *arg) {
@@ -881,18 +486,9 @@ static void *download_thread(void *arg) {
 
 // What both shapes have in common: the marker and the output file.
 static bool open_output(download_t *d) {
-	// The marker before the file: if power is lost between the two lines, an
-	// orphan marker (which does nothing) is better than an incomplete file
-	// that looks good.
-	FILE *marker = fopen(d->marker, "wb");
-	if (marker) {
-		fclose(marker);
-	}
-
-	d->f = fopen(d->path, "wb");
-	if (!d->f) {
-		fprintf(stderr, "tidalcache: %s does not open for writing: %s\n", d->path, strerror(errno));
-		set_error(errno == ENOSPC ? tr("card_full") : tr("card_write_failed"));
+	int err = streamcache_fetch_open_output(&d->f, d->path, d->marker, "tidalcache");
+	if (err) {
+		set_error(err == ENOSPC ? tr("card_full") : tr("card_write_failed"));
 		return false;
 	}
 	return true;
@@ -909,81 +505,24 @@ static bool open_output(download_t *d) {
 // False means `d` is still alive: either it went well and the rest downloads
 // on a thread, or it failed before opening anything and must be freed by hand.
 static bool start_dash(download_t *d, bool *consumed, char *out, size_t size) {
-	// The init segment. Not audio: it carries the STREAMINFO, without which
-	// the file is not a FLAC. If it does not arrive there is nothing to be
-	// done, and saying so now beats discovering it at the first frame.
-	char *init = NULL;
-	size_t init_len = 0;
-	if (!http_get(d->stream.init_url, &init, &init_len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS) || !init) {
-		const char *why = http_last_error();
-		set_error(why && why[0] ? why : tr("tidal_cannot_reach_tidal"));
-		free(init);
-		return false;
-	}
-
-	// Make room before starting, which needs an idea of how much the track
-	// will take. A single file has Content-Length; DASH does not, so it is
-	// estimated: a segment is about four seconds, and 24-bit FLAC runs about
-	// half a megabyte per second. The estimate is coarse and deliberately high
-	// -- pruning a little more than necessary costs a cover re-fetch, pruning
-	// too little fills the user's card. prune(0) here would prune nothing at
-	// all and let the cache grow past its ceiling.
-	prune((long)d->stream.segment_count * 2L * 1024L * 1024L);
-
-	if (!open_output(d)) {
-		free(init);
-		return false;
-	}
-
-	bool ok = mp4flac_begin(&d->unwrap, d->f, d->stream.codecs, (const uint8_t *)init, init_len);
-	free(init);
-	if (!ok) {
-		set_error(tr("tidal_format_unsupported"));
-		fclose(d->f);
-		d->f = NULL;
-		return false;
-	}
-	d->done = d->unwrap.written;
-	d->next_segment = d->stream.start_number;
-
-	growfile_announce(d->path, 0); // total unknown: it emerges as the file grows
-	snprintf(out, size, "%.500s", d->path);
-
-	// Prebuffer: a few segments in hand before the decoder starts. Each is
-	// worth about four seconds.
-	int head = DASH_HEAD_SEGMENTS;
-	if (head > d->stream.segment_count) {
-		head = d->stream.segment_count;
-	}
-
-	struct timespec t0;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-
-	bool finished = false;
-	if (!pump_dash(d, head, &finished)) {
-		set_error(current_generation() != d->generation ? tr("download_cancelled") : tr("download_interrupted"));
+	streamcache_dash_t ctx;
+	dash_context(&ctx, d, out, size);
+	switch (streamcache_dash_start(&ctx)) {
+	case STREAMCACHE_DASH_PUMP_FAILED:
 		download_end(d, false);
 		*consumed = true;
 		out[0] = '\0';
 		return false;
-	}
-
-	// If the first segments took more than a couple of seconds, the rest will
-	// take as long per piece, which is worth telling the user.
-	if (!finished && slow_start_cb) {
-		struct timespec t1;
-		clock_gettime(CLOCK_MONOTONIC, &t1);
-		double elapsed = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-		if (elapsed >= 2.0) {
-			slow_start_cb((int)elapsed);
-		}
-	}
-
-	if (finished) {
+	case STREAMCACHE_DASH_COMPLETE:
 		download_end(d, true); // short track: it is all here already
 		*consumed = true;
+		return true;
+	case STREAMCACHE_DASH_RUNNING:
+		return true;
+	case STREAMCACHE_DASH_OPEN_FAILED:
+	default:
+		return false;
 	}
-	return true;
 }
 
 static bool start_file(download_t *d, bool *consumed, int duration_secs, char *out, size_t size) {
@@ -1002,9 +541,7 @@ static bool start_file(download_t *d, bool *consumed, int duration_secs, char *o
 		return false;
 	}
 
-	pthread_mutex_lock(&active_lock);
-	active_stream = &d->http;
-	pthread_mutex_unlock(&active_lock);
+	streamcache_fetch_publish_stream(&fetch, &d->http, d->track_id);
 
 	growfile_announce(d->path, d->total);
 
@@ -1065,8 +602,8 @@ static bool start_file(download_t *d, bool *consumed, int duration_secs, char *o
 				   required / 1024, measured / 1024, want / 1024, d->total / 1024);
 
 			int wait_secs = (int)((want - d->done) / measured);
-			if (wait_secs >= 2 && slow_start_cb) {
-				slow_start_cb(wait_secs);
+			if (wait_secs >= 2) {
+				streamcache_fetch_slow_start(&fetch, wait_secs);
 			}
 		}
 	}
@@ -1154,16 +691,14 @@ bool tidalcache_start(long track_id, const tidal_stream_t *stream, int duration_
 	// being listened to in order to get ahead with the next one. Abandoning is
 	// done by whoever received a user command -- the page, via
 	// streamturn_abandon_all().
-	streamturn_acquire();
+	streamcache_fetch_acquire();
 
 	// The generation is taken AFTER the wait: a value read before it would be
 	// stale by the time the turn arrives, and a track change that happened
 	// during the wait would cancel this download the moment it starts.
 	d->generation = current_generation();
 
-	pthread_mutex_lock(&active_lock);
-	active_track_id = track_id;
-	pthread_mutex_unlock(&active_lock);
+	streamcache_fetch_publish_id(&fetch, track_id);
 
 	bool consumed = false;
 	bool started = d->stream.kind == TIDAL_STREAM_DASH ? start_dash(d, &consumed, out, size)
@@ -1181,15 +716,8 @@ bool tidalcache_start(long track_id, const tidal_stream_t *stream, int duration_
 		if (d->http_open) {
 			http_stream_close(&d->http);
 		}
-		pthread_mutex_lock(&active_lock);
-		if (active_stream == &d->http) {
-			active_stream = NULL;
-		}
-		if (active_track_id == track_id) {
-			active_track_id = 0;
-		}
-		pthread_mutex_unlock(&active_lock);
-		streamturn_release();
+		streamcache_fetch_release(&fetch, &d->http, track_id);
+		streamcache_fetch_release_turn();
 		free(d);
 		return false;
 	}

@@ -8,6 +8,7 @@
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
+#include "reorderlist.h"
 #include "src/system/input/kblayout.h"
 #include "src/system/core/lang.h"
 
@@ -160,27 +161,6 @@ static void drop(kblayout_t layout, lv_point_t point) {
 	keyboard_refresh_layout();
 }
 
-static void edge_scroll(lv_point_t point) {
-	lv_area_t view;
-	lv_obj_get_coords(page, &view);
-	int step = 0;
-	if (point.y < view.y1 + EDGE_PX) {
-		step = -EDGE_STEP;
-	} else if (point.y > view.y2 - EDGE_PX) {
-		step = EDGE_STEP;
-	}
-	if (step == 0) {
-		return;
-	}
-	int scroll = lv_obj_get_scroll_y(page);
-	int limit = scroll + lv_obj_get_scroll_bottom(page);
-	int wanted = scroll + step;
-	wanted = wanted < 0 ? 0 : (wanted > limit ? limit : wanted);
-	if (wanted != scroll) {
-		lv_obj_scroll_to_y(page, wanted, LV_ANIM_OFF);
-	}
-}
-
 static void drag_cb(lv_event_t *e) {
 	lv_event_code_t code = lv_event_get_code(e);
 	lv_obj_t *grip = lv_event_get_current_target(e);
@@ -239,7 +219,7 @@ static void drag_cb(lv_event_t *e) {
 	}
 
 	if (code == LV_EVENT_PRESSING) {
-		edge_scroll(point);
+		reorderlist_edge_scroll(page, point);
 		ghost_follow(point);
 		if (LV_ABS(point.y - drag_from.y) > DROP_MIN_TRAVEL || LV_ABS(point.x - drag_from.x) > DROP_MIN_TRAVEL) {
 			drag_moved = true;

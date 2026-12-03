@@ -2138,6 +2138,7 @@ static void limit_realtime_share(void) {
 
 #ifdef HOST_BUILD
 #include "src/gui/flappybird/flappybird.h"
+#include "src/gui/gearboy/gearboyplay.h"
 #include "src/gui/shell/switcher.h"
 static void test_switch_cb(lv_timer_t *t) {
 	(void)t;
