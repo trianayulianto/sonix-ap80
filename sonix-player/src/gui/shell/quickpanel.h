@@ -73,6 +73,8 @@ typedef enum {
 	// Bit-perfect, the switch at the top of Music settings > Sound.
 	QP_BTN_BIT_PERFECT,
 	QP_BTN_ENERGY_SAVER,
+	// Sound character (tube voicing): tap on/off, hold for its page.
+	QP_BTN_TUBE,
 	QP_BTN_COUNT,
 	QP_BTN_NONE = QP_BTN_COUNT, // an empty place in the grid
 } quickpanel_button_t;

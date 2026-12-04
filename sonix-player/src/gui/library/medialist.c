@@ -503,8 +503,9 @@ static bool album_head;
 // ...and always in the text look, whose album page is that layout.
 static bool head_on(void);
 
-// "Album grid": the lists of albums as a grid of covers. Off by default.
-static bool album_grid;
+// The cover grid: which lists are a grid of covers, MEDIALIST_GRID_* bits.
+// Off by default.
+static int grid_view;
 // ...and how many to a line: 2, 3 or 4.
 static int grid_columns = 2;
 
@@ -524,7 +525,11 @@ static void load_view_settings(void) {
 	show_artist = config_get_int("library", "show_artist", 0) != 0;
 	go_to_current = config_get_int("library", "go_to_current", 0) != 0;
 	album_head = config_get_int("library", "album_head", 0) != 0;
-	album_grid = config_get_int("library", "album_grid", 0) != 0;
+	// "grid_view" replaced the old on/off "album_grid", which covered both
+	// lists: a card set up with that keeps its grid on both.
+	grid_view = (int)config_get_int("library", "grid_view",
+									config_get_int("library", "album_grid", 0) != 0 ? MEDIALIST_GRID_BOTH : 0);
+	grid_view &= MEDIALIST_GRID_BOTH;
 	grid_columns = (int)config_get_int("library", "grid_columns", 2);
 	if (grid_columns < 2 || grid_columns > 4) {
 		grid_columns = 2;
@@ -995,9 +1000,19 @@ static bool panel_text_grid(const panel_t *p) {
 }
 
 static bool panel_wants_grid(const panel_t *p) {
-	return panel_text_grid(p) || (album_grid && !p->is_tracks && !p->from_paths &&
-								  (p->kind == LIBRARY_LIST_ALBUMS || p->kind == LIBRARY_LIST_ARTISTS ||
-								   p->kind == LIBRARY_LIST_ALBUM_ARTISTS));
+	if (panel_text_grid(p)) {
+		return true;
+	}
+	if (p->is_tracks || p->from_paths) {
+		return false;
+	}
+	if (p->kind == LIBRARY_LIST_ALBUMS) {
+		return (grid_view & MEDIALIST_GRID_ALBUMS) != 0;
+	}
+	if (p->kind == LIBRARY_LIST_ARTISTS || p->kind == LIBRARY_LIST_ALBUM_ARTISTS) {
+		return (grid_view & MEDIALIST_GRID_ARTISTS) != 0;
+	}
+	return false;
 }
 
 // Lays the pool out as rows or as tiles. The same widgets serve both: a tile is
@@ -5321,16 +5336,22 @@ static void grid_fonts_changed(void) { panels_reshape(true); }
 
 bool medialist_album_grid(void) {
 	load_view_settings();
-	return album_grid;
+	return (grid_view & MEDIALIST_GRID_ALBUMS) != 0;
 }
 
-void medialist_set_album_grid(bool on) {
+int medialist_grid_view(void) {
 	load_view_settings();
-	if (album_grid == on) {
+	return grid_view;
+}
+
+void medialist_set_grid_view(int view) {
+	load_view_settings();
+	view &= MEDIALIST_GRID_BOTH;
+	if (grid_view == view) {
 		return;
 	}
-	album_grid = on;
-	config_set_int("library", "album_grid", on ? 1 : 0);
+	grid_view = view;
+	config_set_int("library", "grid_view", view);
 	config_save();
 	panels_reshape(false);
 }

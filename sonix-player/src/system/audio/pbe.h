@@ -55,6 +55,11 @@ int surround_get_mix(void);
 void afr_set(int level);
 int afr_get(void);
 
+// Every value on the Rockbox DSP page back to Rockbox's defaults (PBE off at
+// -2.5 dB precut, flat Bass / Treble, surround off with its default detail,
+// AFR off). The master switch is left as it is.
+void rbdsp_reset(void);
+
 void pbe_process(short *frames, int frame_count, int channels, int sample_rate);
 void pbe_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate);
 
