@@ -37,6 +37,15 @@ int main(void) {
     EXPECT(seekpolicy_can_commit(SEEK_STATUS_PLAYING));
     EXPECT(seekpolicy_can_commit(SEEK_STATUS_PAUSED));
 
+    /* A headset hold lives on the driver's repeats, not on the step timer. */
+    EXPECT(seekpolicy_headset_hold_steps(1000, 1000));
+    EXPECT(seekpolicy_headset_hold_steps(1250, 1000));
+    EXPECT(!seekpolicy_headset_hold_steps(1500, 1000));
+    EXPECT(!seekpolicy_headset_hold_lost(1800, 1000));
+    EXPECT(seekpolicy_headset_hold_lost(2000, 1000));
+    EXPECT(seekpolicy_headset_hold_steps(5u, 0xFFFFFFF0u)); /* clock wrap */
+    EXPECT(!seekpolicy_headset_hold_lost(5u, 0xFFFFFFF0u));
+
     puts("test_seekpolicy: ok");
     return 0;
 }

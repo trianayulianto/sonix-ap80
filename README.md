@@ -309,6 +309,13 @@ New in 2.0.2:
 - **Fix**: the control centre showed an extra button for an unfinished
   feature, which pushed the other buttons out of their places.
 
+New in 2.0.3:
+
+- **Fix**: the time bar on the playing screen could get stuck at 0:00, or
+  keep jumping back towards 0:00 while the music played on, until Sonix was
+  restarted. It happened when the player missed the moment a seek button on
+  a headphone cable remote was let go.
+
 ## How it works
 
 ```

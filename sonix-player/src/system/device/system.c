@@ -1573,11 +1573,11 @@ static bool mapped_action_repeats(keymap_button_t button) {
 
 // A seek whose release never arrives -- a lost value-0, or the node gone away
 // -- must not stay open for ever: after this long the scrub is committed and
-// the hold is dropped. A headset hold is re-armed by the driver's 200 ms
-// repeat, so its deadline only runs once the repeats stop. A case button has
-// no such evidence: the app owns its repeat timer, so the cap is long enough
-// that a deliberate hold is never cut short.
-#define SEEK_DEADLINE_HEADSET_MS 10000
+// the hold is dropped. A headset hold is re-armed only by the driver's 200 ms
+// repeat (SEEKPOLICY_HEADSET_LOST_MS after the last one), never by the app's
+// own step timer, so its deadline runs as soon as the repeats stop. A case
+// button has no such evidence: the app owns its repeat timer, so the cap is
+// long enough that a deliberate hold is never cut short.
 #define SEEK_DEADLINE_BUTTON_MS 60000
 
 // A headset hold whose deadline committed early: the remaining value-1 repeats
@@ -1949,6 +1949,8 @@ static void *input_thread_func(void *arg) {
 	// start a second scrub or a second commit on release.
 	int headset_hold_consumed = -1;
 	uint32_t headset_hold_consumed_until = 0;
+	// When the driver last said the held headset hold code is still down.
+	uint32_t headset_repeat_at = 0;
 
 	for (;;) {
 		// The deadline is whatever the held key is waiting for; with nothing
@@ -2015,6 +2017,7 @@ static void *input_thread_func(void *arg) {
 					headset_hold_consumed = held;
 					headset_hold_consumed_until = now + HEADSET_HOLD_CONSUMED_MS;
 				}
+				printf("input: %s seek hold %d ended without a release\n", node, held);
 				device_state_scrub_commit();
 				seeked = false;
 				held_repeated = false;
@@ -2051,19 +2054,23 @@ static void *input_thread_func(void *arg) {
 				}
 				bool seeking = key_seeks_held(held, info->headset);
 				bool seek_started = false;
-				if (!suppressed) {
+				// A headset hold steps only while the driver's repeats keep
+				// coming: the timer firing says nothing about the key.
+				bool headset_quiet = info->headset && seeking && seeked &&
+									 !seekpolicy_headset_hold_steps(now, headset_repeat_at);
+				if (headset_quiet) {
+					seek_started = true; // still the same hold, just no step
+				} else if (!suppressed) {
 					seek_started = repeat_held(held, info->headset);
 				}
 				if (seeking && seek_started) {
 					// From here the release has nothing left to do: the press
 					// became a seek and must not also change track. A headset's
-					// 200 ms value-1 stream is evidence the key is still down,
-					// so its deadline is re-armed and only a lost release fires
-					// it. A case button repeats on this thread's timer, which is
-					// not evidence about the physical key: it gets one long cap.
-					if (info->headset) {
-						seek_deadline = now + SEEK_DEADLINE_HEADSET_MS;
-					} else if (!seeked) {
+					// deadline is moved by the driver's value-1 repeats alone
+					// (see the press path), so it is left alone here. A case
+					// button repeats on this thread's timer, which is not
+					// evidence about the physical key: it gets one long cap.
+					if (!info->headset && !seeked) {
 						seek_deadline = now + SEEK_DEADLINE_BUTTON_MS;
 					}
 					seeked = true;
@@ -2149,10 +2156,17 @@ static void *input_thread_func(void *arg) {
 					headset_hold_consumed = -1; // the release was lost; this is a new press
 				}
 				if (held == ev.code) {
-					continue; // the driver's 200 ms repeat: still held
+					// The driver's 200 ms repeat: still held, and the only thing
+					// that keeps an open headset seek alive.
+					headset_repeat_at = now_ms();
+					if (seeked) {
+						seek_deadline = headset_repeat_at + SEEKPOLICY_HEADSET_LOST_MS;
+					}
+					continue;
 				}
 				held = ev.code;
 				held_since = now_ms();
+				headset_repeat_at = held_since;
 				deferred = false;
 				seeked = false;
 				held_repeated = false;
@@ -2161,7 +2175,7 @@ static void *input_thread_func(void *arg) {
 					seeked = true;
 					held_repeated = true;
 					next_repeat = now_ms() + SEEK_REPEAT_MS;
-					seek_deadline = now_ms() + SEEK_DEADLINE_HEADSET_MS;
+					seek_deadline = headset_repeat_at + SEEKPOLICY_HEADSET_LOST_MS;
 					printf("input: %s headset hold %d -> %s\n", node, ev.code,
 						   seekpolicy_headset_forward(ev.code) ? "forward" : "back");
 				} else {
