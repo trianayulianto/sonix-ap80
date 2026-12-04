@@ -12,6 +12,7 @@
 #include "src/gui/settings/musicsettings.h"
 #include "src/gui/settings/powersettings.h"
 #include "src/gui/audio/peqpage.h"
+#include "src/gui/audio/tubepage.h"
 #include "src/gui/library/audiobooks.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/scrolltext.h"
@@ -40,6 +41,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/library/library.h"
 #include "src/system/audio/eq.h"
+#include "src/system/audio/tubesim.h"
 #include "src/system/audio/pbe.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/playback/sleeptimer.h"
@@ -136,6 +138,7 @@ static lv_obj_t *gapless_btn;
 static lv_obj_t *rockbox_btn;
 static lv_obj_t *bit_perfect_btn;
 static lv_obj_t *energy_saver_btn;
+static lv_obj_t *tube_btn;
 
 // ---------------------------------------------------------------------------
 // Which buttons the panel carries, and where
@@ -173,6 +176,7 @@ static const char *const button_key[QP_BTN_COUNT] = {
 	[QP_BTN_ROCKBOX] = "rockbox",
 	[QP_BTN_BIT_PERFECT] = "bit_perfect",
 	[QP_BTN_ENERGY_SAVER] = "energy_saver",
+	[QP_BTN_TUBE] = "tube",
 };
 
 static const char *const button_tag[QP_BTN_COUNT] = {
@@ -196,6 +200,7 @@ static const char *const button_tag[QP_BTN_COUNT] = {
 	[QP_BTN_ROCKBOX] = "Rockbox DSP",
 	[QP_BTN_BIT_PERFECT] = "musicsettings_bit_perfect",
 	[QP_BTN_ENERGY_SAVER] = "power_energy_saver",
+	[QP_BTN_TUBE] = "tube_title",
 };
 
 static uint8_t slots[QP_SLOT_COUNT];  // the grid, QP_BTN_NONE where it is empty
@@ -1152,6 +1157,24 @@ static void order_load(void) {
 			hidden[hidden_n++] = line[i];
 		}
 	}
+
+	// Sound character is not offered in this build (tubesim.h): its button
+	// leaves the grid -- its place stays empty rather than moving the others --
+	// and the list of unused ones.
+	if (!TUBESIM_AVAILABLE) {
+		for (int i = 0; i < QP_SLOT_COUNT; i++) {
+			if (slots[i] == QP_BTN_TUBE) {
+				slots[i] = QP_BTN_NONE;
+			}
+		}
+		int kept = 0;
+		for (int i = 0; i < hidden_n; i++) {
+			if (hidden[i] != QP_BTN_TUBE) {
+				hidden[kept++] = hidden[i];
+			}
+		}
+		hidden_n = kept;
+	}
 }
 
 // Writes `count` names from `items` under `key`, "-" for an empty place.
@@ -1230,6 +1253,8 @@ static lv_obj_t *button_widget(quickpanel_button_t which) {
 		return bit_perfect_btn;
 	case QP_BTN_ENERGY_SAVER:
 		return energy_saver_btn;
+	case QP_BTN_TUBE:
+		return tube_btn;
 	default:
 		return NULL;
 	}
@@ -1450,6 +1475,8 @@ const lv_image_dsc_t *quickpanel_button_icon(quickpanel_button_t button) {
 		return &icon_bit_perfect_quick;
 	case QP_BTN_ENERGY_SAVER:
 		return &icon_energy_saver_quick;
+	case QP_BTN_TUBE:
+		return &icon_tube_sound_quick;
 	default:
 		return &icon_wifi;
 	}
@@ -1547,11 +1574,12 @@ static void refresh_audio_buttons(void) {
 	circle_button_set_on(rockbox_btn, rbdsp_enabled());
 	circle_button_set_on(bit_perfect_btn, audio_get_bit_perfect());
 	circle_button_set_on(energy_saver_btn, power_energy_saver());
+	circle_button_set_on(tube_btn, tubesim_get_mode() != TUBESIM_OFF);
 
 	// Bit-perfect holds the effects off (musicsettings.c): their buttons are
 	// greyed out and take no touch, the press that opens their page included.
 	bool pure = audio_get_bit_perfect();
-	lv_obj_t *effects[] = {eq_btn, mseb_btn, peq_btn, fade_btn, rockbox_btn};
+	lv_obj_t *effects[] = {eq_btn, mseb_btn, peq_btn, fade_btn, rockbox_btn, tube_btn};
 	for (size_t i = 0; i < sizeof(effects) / sizeof(effects[0]); i++) {
 		if (effects[i]) {
 			lv_obj_set_state(effects[i], LV_STATE_DISABLED, pure);
@@ -1775,6 +1803,21 @@ static void rockbox_clicked_cb(lv_event_t *e) {
 		return; // the engine passes the sound through untouched in that mode
 	}
 	musicsettings_set_rockbox_enabled(!rbdsp_enabled());
+	toggled();
+}
+
+// Sound character: off, or back to the voicing that was on last.
+static void tube_clicked_cb(lv_event_t *e) {
+	(void)e;
+	if (long_press_consumed) {
+		long_press_consumed = false;
+		return;
+	}
+	if (held_by_bit_perfect()) {
+		return;
+	}
+	tubesim_toggle();
+	config_save();
 	toggled();
 }
 
@@ -2370,6 +2413,15 @@ void quickpanel_init(gui_config_t *cfg) {
 	energy_saver_btn = make_circle_button(row, &icon_energy_saver_quick);
 	lv_obj_add_event_cb(energy_saver_btn, energy_saver_clicked_cb, LV_EVENT_CLICKED, NULL);
 	lv_obj_add_event_cb(energy_saver_btn, open_page_cb, LV_EVENT_LONG_PRESSED, powersettings_screen);
+
+	// Sound character: tap on/off, hold for its page. Not created at all while
+	// the effect is not offered (tubesim.h): order_load() keeps its button out
+	// of both lists, so order_apply() would never hide a widget made for it.
+	if (TUBESIM_AVAILABLE) {
+		tube_btn = make_circle_button(row, &icon_tube_sound_quick);
+		lv_obj_add_event_cb(tube_btn, tube_clicked_cb, LV_EVENT_CLICKED, NULL);
+		lv_obj_add_event_cb(tube_btn, open_page_cb, LV_EVENT_LONG_PRESSED, tubepage_screen());
+	}
 
 	gapless_btn = make_circle_button(row, &icon_gapless_off_quick);
 	lv_obj_add_event_cb(gapless_btn, gapless_clicked_cb, LV_EVENT_CLICKED, NULL);

@@ -118,6 +118,20 @@ int surround_get_mix(void) { return sr_mix; }
 void afr_set(int level) { afr_level = clampi(level, 0, 3); config_set_int("sound", "afr", afr_level); settings_version++; }
 int afr_get(void) { return afr_level; }
 
+void rbdsp_reset(void) {
+	pbe_set_strength(0);
+	pbe_set_precut(-25);
+	tone_set_bass(0);
+	tone_set_treble(0);
+	surround_set_delay(0);
+	surround_set_balance(35);
+	surround_set_fx1(3400);
+	surround_set_fx2(320);
+	surround_set_side_only(false);
+	surround_set_mix(50);
+	afr_set(0);
+}
+
 static int clamp_tone(int v) { return v < TONE_MIN ? TONE_MIN : (v > TONE_MAX ? TONE_MAX : v); }
 void tone_set_bass(int db) { bass = clamp_tone(db); config_set_int("sound", "tone_bass", bass); settings_version++; }
 void tone_set_treble(int db) { treble = clamp_tone(db); config_set_int("sound", "tone_treble", treble); settings_version++; }

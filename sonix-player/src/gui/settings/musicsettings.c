@@ -15,6 +15,7 @@
 #include "src/gui/audio/eqpage.h"
 #include "src/gui/audio/msebsettings.h"
 #include "src/gui/audio/peqpage.h"
+#include "src/gui/audio/tubepage.h"
 #include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/settings/artistexceptions.h"
 #include "src/gui/settings/lastfmsettings.h"
@@ -32,6 +33,7 @@
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/audio/eq.h"
 #include "src/system/audio/pbe.h"
+#include "src/system/audio/tubesim.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/decode/decode.h"
 #include "src/system/audio/replaygain.h"
@@ -487,7 +489,7 @@ static void build_soundfield_page(gui_config_t *cfg) {
 // controls, ported from Rockbox's DSP. The engine is in src/system/audio/pbe.c.
 // ---------------------------------------------------------------------------
 
-static lv_obj_t *rbbass_screen;
+lv_obj_t *rbbass_screen; // exported for SONIX_TEST_SCREEN=page:rbbass
 static lv_obj_t *pbe_switch, *pbe_card, *pbe_value, *pbe_slider;
 static lv_obj_t *pbe_precut_value, *pbe_precut_slider, *pbe_precut_card;
 static lv_obj_t *tone_bass_value, *tone_bass_slider, *tone_treble_value, *tone_treble_slider;
@@ -601,6 +603,27 @@ static void tone_treble_cb(lv_event_t *e) {
 	rbbass_labels();
 }
 
+static void rbdsp_reset_action(void *user) {
+	(void)user;
+	rbdsp_reset();
+	config_save();
+	pbe_last_strength = 25;
+	lv_slider_set_value(pbe_slider, pbe_last_strength / PBE_STEP, LV_ANIM_OFF);
+	lv_slider_set_value(pbe_precut_slider, pbe_get_precut() - PBE_PRECUT_MIN, LV_ANIM_OFF);
+	lv_slider_set_value(tone_bass_slider, tone_get_bass() - TONE_MIN, LV_ANIM_OFF);
+	lv_slider_set_value(tone_treble_slider, tone_get_treble() - TONE_MIN, LV_ANIM_OFF);
+	lv_slider_set_value(sr_bal_slider, surround_get_balance(), LV_ANIM_OFF);
+	lv_slider_set_value(sr_fx1_slider, (surround_get_fx1() - 600) / 200, LV_ANIM_OFF);
+	lv_slider_set_value(sr_fx2_slider, (surround_get_fx2() - 40) / 40, LV_ANIM_OFF);
+	lv_slider_set_value(sr_mix_slider, surround_get_mix() / 5, LV_ANIM_OFF);
+	rbbass_refresh();
+}
+
+static void rbdsp_reset_cb(lv_event_t *e) {
+	(void)e;
+	confirm_show("rb_reset_confirm", "rb_reset_note", "reset", rbdsp_reset_action, NULL);
+}
+
 static void build_rbbass_page(gui_config_t *cfg) {
 	rbbass_screen = lv_obj_create(NULL);
 	lv_obj_t *container = settingsrow_page(rbbass_screen, cfg, "Rockbox DSP");
@@ -680,6 +703,8 @@ static void build_rbbass_page(gui_config_t *cfg) {
 							"bass sounds fuller, with Rockbox's own EQ curve on top. Lower the precut if it clips. "
 							"Haas surround widens the stage by delaying bands of one side; AFR softens 3 and 8 kHz "
 							"for long listening. Same order and values as Rockbox.");
+
+	settingsrow_action(container, "sound_reset_defaults", rbdsp_reset_cb, NULL);
 
 	rbbass_refresh();
 	switcher_attach_back_gesture(rbbass_screen);
@@ -1345,11 +1370,13 @@ void musicsettings_set_mseb_enabled(bool enabled) {
 // that can be switched off, not a selection of them: a green chevron on MSEB
 // and a grey one on an enabled fade is not a nuance, it is a lie.
 static lv_obj_t *eq_row, *peq_row, *mseb_row, *soundfield_row, *crossfeed_row, *fade_row, *balance_row, *vlimit_row;
+static lv_obj_t *tube_row;
 
 static void refresh_active_chevrons(void) {
 	settingsrow_chevron_active(eq_row, eq_get_enabled());
 	settingsrow_chevron_active(peq_row, peq_get_enabled());
 	settingsrow_chevron_active(mseb_row, mseb_get_enabled());
+	settingsrow_chevron_active(tube_row, tubesim_get_mode() != TUBESIM_OFF);
 	settingsrow_chevron_active(soundfield_row, soundfield_get_enabled());
 	settingsrow_chevron_active(crossfeed_row, crossfeed_get_enabled());
 	settingsrow_chevron_active(fade_row, musicsettings_fade_enabled());
@@ -1390,10 +1417,13 @@ static lv_obj_t *keep_articles_switch;
 static lv_obj_t *detect_changes_switch;
 static lv_obj_t *nowplaying_screen;
 static lv_obj_t *allow_delete_switch;
-static lv_obj_t *library_screen;
+lv_obj_t *musiclibrary_screen; // exported for SONIX_TEST_SCREEN=page:musiclibrary
 static lv_obj_t *album_view_switch;
 static lv_obj_t *album_head_switch;
-static lv_obj_t *album_grid_switch, *album_grid_pills;
+// Off / Albums / Artists / Both: one choice, so one row of pills.
+#define GRID_VIEW_PILLS 4
+static lv_obj_t *grid_view_pill[GRID_VIEW_PILLS];
+static lv_obj_t *grid_columns_card;
 // Under the switch: 2, 3 or 4 tiles to a line.
 #define GRID_COLUMN_PILLS 3
 static lv_obj_t *grid_column_pill[GRID_COLUMN_PILLS];
@@ -1648,25 +1678,30 @@ static void album_head_cb(lv_event_t *e) {
 	medialist_set_album_head(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
+// The pills in order: Off, Albums, Artists, Both -- their user data is the
+// MEDIALIST_GRID_* value.
+static const int GRID_VIEW_VALUES[GRID_VIEW_PILLS] = {0, MEDIALIST_GRID_ALBUMS, MEDIALIST_GRID_ARTISTS,
+													  MEDIALIST_GRID_BOTH};
+
 static void album_grid_refresh(void) {
-	if (!album_grid_switch) {
+	if (!grid_columns_card) {
 		return;
 	}
-	if (medialist_album_grid()) {
-		lv_obj_add_state(album_grid_switch, LV_STATE_CHECKED);
-		lv_obj_set_hidden(album_grid_pills, false);
-	} else {
-		lv_obj_remove_state(album_grid_switch, LV_STATE_CHECKED);
-		lv_obj_set_hidden(album_grid_pills, true);
+	int view = medialist_grid_view();
+	for (int i = 0; i < GRID_VIEW_PILLS; i++) {
+		settingsrow_pill_active(grid_view_pill[i], view == GRID_VIEW_VALUES[i]);
 	}
+	lv_obj_set_hidden(grid_columns_card, view == 0);
 	for (int i = 0; i < GRID_COLUMN_PILLS; i++) {
 		settingsrow_pill_active(grid_column_pill[i], medialist_grid_columns() == i + 2);
 	}
 }
 
-static void album_grid_cb(lv_event_t *e) {
-	(void)e;
-	medialist_set_album_grid(lv_obj_has_state(album_grid_switch, LV_STATE_CHECKED));
+static void grid_view_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	medialist_set_grid_view((int)(intptr_t)lv_event_get_user_data(e));
 	album_grid_refresh();
 }
 
@@ -1782,9 +1817,9 @@ static void allow_delete_cb(lv_event_t *e) {
 }
 
 static void build_library_page(gui_config_t *cfg) {
-	library_screen = lv_obj_create(NULL);
-	lv_obj_t *container = settingsrow_page(library_screen, cfg, "musicsettings_library");
-	settingsrow_title_corner_slots(settingsrow_page_title(library_screen), cfg, 0);
+	musiclibrary_screen = lv_obj_create(NULL);
+	lv_obj_t *container = settingsrow_page(musiclibrary_screen, cfg, "musicsettings_library");
+	settingsrow_title_corner_slots(settingsrow_page_title(musiclibrary_screen), cfg, 0);
 
 	// Which tiles the Music page shows, and in what order.
 	musictiles_init(cfg);
@@ -1819,11 +1854,20 @@ static void build_library_page(gui_config_t *cfg) {
 
 	// How the lists of albums are laid out: a row each, or a grid of covers two,
 	// three or four to a line. The pills are numbers, the same in every language.
-	settingsrow_toggle_pills(container, "musicsettings_album_grid", album_grid_cb, &album_grid_switch, &album_grid_pills);
-	for (int i = 0; i < GRID_COLUMN_PILLS; i++) {
-		char columns[4];
-		snprintf(columns, sizeof(columns), "%d", i + 2);
-		grid_column_pill[i] = settingsrow_pill_text(album_grid_pills, columns, i + 2, grid_columns_cb);
+	{
+		static const char *const GRID_VIEW_TEXT[GRID_VIEW_PILLS] = {"musicsettings_grid_off", "albums", "artists",
+																	"musicsettings_grid_both"};
+		lv_obj_t *pills;
+		settingsrow_pills(container, "musicsettings_album_grid", &pills);
+		for (int i = 0; i < GRID_VIEW_PILLS; i++) {
+			grid_view_pill[i] = settingsrow_pill(pills, GRID_VIEW_TEXT[i], GRID_VIEW_VALUES[i], grid_view_cb);
+		}
+		grid_columns_card = settingsrow_pills(container, "musicsettings_grid_columns", &pills);
+		for (int i = 0; i < GRID_COLUMN_PILLS; i++) {
+			char columns[4];
+			snprintf(columns, sizeof(columns), "%d", i + 2);
+			grid_column_pill[i] = settingsrow_pill_text(pills, columns, i + 2, grid_columns_cb);
+		}
 	}
 	option_note(container, "musicsettings_album_grid_note");
 	album_grid_refresh();
@@ -1873,7 +1917,7 @@ static void build_library_page(gui_config_t *cfg) {
 		lv_obj_add_state(card_playlists_switch, LV_STATE_CHECKED);
 	}
 
-	switcher_attach_back_gesture(library_screen);
+	switcher_attach_back_gesture(musiclibrary_screen);
 }
 
 // ---------------------------------------------------------------------------
@@ -2181,6 +2225,7 @@ static void bit_perfect_paint(void) {
 	bp_dim(eq_row, on);
 	bp_dim(peq_row, on);
 	bp_dim(mseb_row, on);
+	bp_dim(tube_row, on);
 	bp_dim(soundfield_row, on);
 	bp_dim(crossfeed_row, on);
 	bp_dim(balance_row, on);
@@ -2281,7 +2326,7 @@ void musicsettings_init(gui_config_t *cfg) {
 	settingsrow_add(container, "musicsettings_scan_options", NULL, switch_screen_cb, scan_screen);
 
 	build_library_page(cfg);
-	settingsrow_add(container, "musicsettings_library", NULL, switch_screen_cb, library_screen);
+	settingsrow_add(container, "musicsettings_library", NULL, switch_screen_cb, musiclibrary_screen);
 
 	build_nowplaying_page(cfg);
 	settingsrow_add(container, "musicsettings_now_playing", NULL, switch_screen_cb, nowplaying_screen);
@@ -2335,6 +2380,10 @@ void musicsettings_init(gui_config_t *cfg) {
 	settingsrow_add(container, "Rockbox DSP", NULL, switch_screen_cb, rbbass_screen);
 
 	settingsrow_heading(container, "musicsettings_section_effects");
+	tubepage_init(cfg);
+	tube_row = settingsrow_add(container, "tube_title", NULL, switch_screen_cb, tubepage_screen());
+	lv_obj_set_hidden(tube_row, !TUBESIM_AVAILABLE); // not offered yet: see tubesim.h
+
 	build_soundfield_page(cfg);
 	soundfield_row = settingsrow_add(container, "musicsettings_soundfield", NULL, switch_screen_cb, soundfield_screen);
 

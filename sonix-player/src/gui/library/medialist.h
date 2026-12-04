@@ -49,8 +49,16 @@ void medialist_set_album_head(bool on);
 // instead of one row each. An artist's cover is one of their records'. The
 // Playlists page reads the same switch (playlistpage.c). Off by default;
 // Music > Library.
+//
+// Which lists: none, albums (with the Playlists page), artists, or both;
+// one choice in Music > Library. medialist_album_grid() says whether the
+// albums' part is on, which is what the Playlists page follows.
+#define MEDIALIST_GRID_ALBUMS 1
+#define MEDIALIST_GRID_ARTISTS 2
+#define MEDIALIST_GRID_BOTH (MEDIALIST_GRID_ALBUMS | MEDIALIST_GRID_ARTISTS)
 bool medialist_album_grid(void);
-void medialist_set_album_grid(bool on);
+int medialist_grid_view(void);
+void medialist_set_grid_view(int view);
 
 // How many tiles to a line when "Album grid" is on: 2, 3 or 4, chosen under
 // the switch. 2 by default.

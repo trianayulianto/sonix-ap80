@@ -294,6 +294,28 @@ New in 2.0:
   waits while the computer has the card over USB; the text look's long names
   scroll instead of being cut off.
 
+New in 2.0.1:
+
+- **Game Boy Color games** no longer have gaps in the sound.
+- **Game Boy grid filter** is thin and even on the 360-pixel screen.
+- **Cover grid for artists too.** *Settings > Music > Library > Cover grid*
+  is now one choice: Off, Albums, Artists or Both, with the number of covers
+  per line below it.
+- **Rockbox DSP: Restore default settings** at the bottom of the page puts
+  every slider back where it started.
+
+New in 2.0.2:
+
+- **Fix**: the control centre showed an extra button for an unfinished
+  feature, which pushed the other buttons out of their places.
+
+New in 2.0.3:
+
+- **Fix**: the time bar on the playing screen could get stuck at 0:00, or
+  keep jumping back towards 0:00 while the music played on, until Sonix was
+  restarted. It happened when the player missed the moment a seek button on
+  a headphone cable remote was let go.
+
 ## How it works
 
 ```

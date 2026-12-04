@@ -33,14 +33,18 @@ void gearboy_refresh_video_settings(void) {}
 
 #else
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <time.h>
 
 #include "src/gb/gbcore.h"
 #include "src/system/audio/audio.h"
@@ -55,6 +59,21 @@ void gearboy_refresh_video_settings(void) {}
 // delay between finger and sound: shorter turns every system hiccup into a
 // dropout, longer makes the game feel late.
 #define AUDIO_BUFFER_MS 46
+
+// The same for Game Boy Color games. They run the CPU at double speed and so
+// cost the core about twice as much per frame; on the AP80's single X1600 core
+// a frame then comes close to the 16.7 ms it may take, and every hiccup of the
+// interface turned into a gap in the sound. A deeper buffer rides those out;
+// 80 ms of latency is still below what a player notices on a button.
+#define AUDIO_BUFFER_MS_CGB 80
+
+// The emulator thread's niceness. The thread and the interface share one core;
+// when both want it the sound must win, because a late video frame is a
+// skipped frame nobody sees and a late audio frame is a click everybody hears.
+// Not a real-time class: if the core ever ran slower than real time a FIFO
+// thread would never block and the screen -- and the menu -- would freeze.
+// -10 gives it about nine tenths of a contested core and the interface the rest.
+#define EMU_NICE (-10)
 
 // Audio frames written per iteration while paused. 738 per channel is what one
 // real frame produces at 44100 Hz, so the paused loop ticks at the same rate as
@@ -177,6 +196,33 @@ static bool out_3x = true;
 static uint8_t col_span[GB_WIDTH];
 static uint8_t row_span[GB_HEIGHT];
 
+// For the grid shaders at a non-integer scale: how much of each output column
+// and row the LCD grid line covers, in sixteenths. The line is the last third
+// of every Game Boy pixel -- the same proportion the 3x grid draws as one whole
+// column -- and at 2.25x that third is 0.75 of an output pixel which lands
+// anywhere, so it is drawn by coverage instead of as whole columns. Dimming
+// whole 1-pixel columns there made a grid half as fine as the pixels and
+// irregular (2,2,2,3), at 1/2 and 1/3 of each pixel by turns.
+#define GRID_OUT_MAX 480
+static uint8_t col_line[GRID_OUT_MAX];
+static uint8_t row_line[GRID_OUT_MAX];
+
+static void line_coverage(uint8_t *out, int n_out, int n_src) {
+	for (int x = 0; x < n_out; x++) {
+		int hits = 0;
+		for (int k = 0; k < 16; k++) {
+			// Position in Game Boy pixels, in 1/(3*n_out*32) units to stay integer.
+			long t = (long)(x * 32 + k * 2 + 1) * n_src; // (x + (2k+1)/32) * n_src, times 32
+			long period = (long)n_out * 32;				  // one Game Boy pixel
+			long frac3 = (t % period) * 3;				  // 3 * fractional part, times period
+			if (frac3 >= 2 * period) {
+				hits++;
+			}
+		}
+		out[x] = (uint8_t)hits;
+	}
+}
+
 int gearboy_screen_w(void) { return out_w; }
 int gearboy_screen_h(void) { return out_h; }
 
@@ -198,6 +244,9 @@ void gearboy_set_panel_width(int width) {
 	if (width < GB_WIDTH) {
 		width = GB_WIDTH;
 	}
+	if (width > GRID_OUT_MAX) {
+		width = GRID_OUT_MAX;
+	}
 	out_w = width & ~1; // even, so every row starts word-aligned
 	out_h = out_w * GB_HEIGHT / GB_WIDTH;
 	out_3x = false;
@@ -207,6 +256,8 @@ void gearboy_set_panel_width(int width) {
 	for (int i = 0; i < GB_HEIGHT; i++) {
 		row_span[i] = (uint8_t)((i + 1) * out_h / GB_HEIGHT - i * out_h / GB_HEIGHT);
 	}
+	line_coverage(col_line, out_w, GB_WIDTH);
+	line_coverage(row_line, out_h, GB_HEIGHT);
 }
 
 bool gearboy_present(void) {
@@ -375,54 +426,82 @@ static void blit3x_grid(const uint16_t *src, uint16_t *dst, int shader) {
 }
 
 // Any other scale (the AP80's 2.25x): each Game Boy pixel becomes a
-// col_span x row_span block. With a shader the block's last column and last
-// row are dimmed, as in blit3x_grid, so the LCD grid survives the odd scale.
+// col_span x row_span block, nearest neighbour.
+//
+// With a shader the grid is laid over by coverage (col_line/row_line): an
+// output pixel the line covers by c/16 is darkened by c/16 of the shader's
+// strength, so the grid keeps the 3x look -- thin, even, one line per Game Boy
+// pixel -- instead of whole dark columns in an uneven rhythm.
+//
+//   strength (in 1/32): GBC 8 (to 75%), both dot matrix 16 (to 50%); where row
+//   and column lines cross, GB Dot matrix takes a further 8 (to 25%).
+static inline uint16_t scale565(uint16_t p, int f32) {
+	uint32_t r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+	r = (r * (uint32_t)f32) >> 5;
+	g = (g * (uint32_t)f32) >> 5;
+	b = (b * (uint32_t)f32) >> 5;
+	return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
 static void blit_spans(const uint16_t *src, uint16_t *dst, int shader) {
 	const int dst_w = out_w;
 	const size_t row_bytes = (size_t)dst_w * 2;
-	const bool grid = shader != 0;
-	const bool strong = shader >= 2;
-	const bool corner = shader == 3;
 	uint16_t *row = dst;
 
-	for (int y = 0; y < GB_HEIGHT; y++) {
-		const uint16_t *s = src + (size_t)y * GB_WIDTH;
-		const int rows = row_span[y];
-
-		uint16_t *d = row;
-		for (int x = 0; x < GB_WIDTH; x++) {
-			uint16_t p = s[x];
-			int n = col_span[x];
-			if (grid) {
-				for (int k = 1; k < n; k++) {
-					*d++ = p;
-				}
-				*d++ = strong ? dim50(p) : dim75(p);
-			} else {
-				for (int k = 0; k < n; k++) {
-					*d++ = p;
-				}
-			}
-		}
-
-		int full_rows = grid ? rows - 1 : rows;
-		for (int r = 1; r < full_rows; r++) {
-			memcpy(row + (size_t)r * dst_w, row, row_bytes);
-		}
-
-		if (grid) {
-			uint16_t *e = row + (size_t)(rows - 1) * dst_w;
+	if (shader == 0) {
+		for (int y = 0; y < GB_HEIGHT; y++) {
+			const uint16_t *s = src + (size_t)y * GB_WIDTH;
+			uint16_t *d = row;
 			for (int x = 0; x < GB_WIDTH; x++) {
 				uint16_t p = s[x];
-				uint16_t dimmed = strong ? dim50(p) : dim75(p);
-				int n = col_span[x];
-				for (int k = 1; k < n; k++) {
-					*e++ = dimmed;
+				for (int k = col_span[x]; k > 0; k--) {
+					*d++ = p;
 				}
-				*e++ = corner ? dim25(p) : dimmed;
 			}
+			for (int r = 1; r < row_span[y]; r++) {
+				memcpy(row + (size_t)r * dst_w, row, row_bytes);
+			}
+			row += (size_t)row_span[y] * dst_w;
 		}
-		row += (size_t)rows * dst_w;
+		return;
+	}
+
+	const int strength = shader >= 2 ? 16 : 8;
+	const int cross = shader == 3 ? 8 : 0;
+
+	// The factor (in 1/32) of each column for a row with no line in it,
+	// worked out once per frame; rows touched by a line get their own.
+	uint8_t base_f[GRID_OUT_MAX];
+	uint8_t f[GRID_OUT_MAX];
+	for (int x = 0; x < dst_w; x++) {
+		base_f[x] = (uint8_t)(32 - strength * col_line[x] / 16);
+	}
+
+	int oy = 0;
+	for (int y = 0; y < GB_HEIGHT; y++) {
+		const uint16_t *s = src + (size_t)y * GB_WIDTH;
+		for (int r = 0; r < row_span[y]; r++, oy++) {
+			const int cy = row_line[oy];
+			const uint8_t *fac = base_f;
+			if (cy) {
+				for (int x = 0; x < dst_w; x++) {
+					int cx = col_line[x];
+					int u = cx + cy - cx * cy / 16; // union of the two lines, 0..16
+					int v = 32 - strength * u / 16 - cross * cx * cy / 256;
+					f[x] = (uint8_t)(v < 0 ? 0 : v);
+				}
+				fac = f;
+			}
+			uint16_t *d = row;
+			int ox = 0;
+			for (int x = 0; x < GB_WIDTH; x++) {
+				uint16_t p = s[x];
+				for (int k = col_span[x]; k > 0; k--, ox++) {
+					*d++ = fac[ox] == 32 ? p : scale565(p, fac[ox]);
+				}
+			}
+			row += dst_w;
+		}
 	}
 }
 
@@ -440,6 +519,34 @@ static void publish_frame(void) {
 // ---------------------------------------------------------------------------
 // the worker thread
 // ---------------------------------------------------------------------------
+
+static long mono_us(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long)ts.tv_sec * 1000000L + ts.tv_nsec / 1000;
+}
+
+// How long the core takes per frame, logged every ten seconds of play. A frame
+// has 16743 us; an average near that, or many frames over it, is what a gap in
+// the sound comes from, and this line tells that apart from anything else.
+static long speed_sum_us, speed_max_us;
+static int speed_frames, speed_slow;
+
+static void speed_account(long us) {
+	speed_sum_us += us;
+	if (us > speed_max_us) {
+		speed_max_us = us;
+	}
+	if (us > 16743) {
+		speed_slow++;
+	}
+	if (++speed_frames >= 600) {
+		printf("gearboy: core %ld us/frame on average, max %ld, %d of %d frames over 16.7 ms\n",
+			   speed_sum_us / speed_frames, speed_max_us, speed_slow, speed_frames);
+		speed_sum_us = speed_max_us = 0;
+		speed_frames = speed_slow = 0;
+	}
+}
 
 static void *emu_worker(void *unused) {
 	(void)unused;
@@ -494,7 +601,12 @@ static void *emu_worker(void *unused) {
 	// If the PCM does not open the game still runs, silently: a mute game beats
 	// a game that will not start. Without it there is no clock either, so the
 	// loop has to pace itself.
-	bool have_audio = audio_external_begin_latency(SAMPLE_RATE, 2, 16, AUDIO_BUFFER_MS);
+	if (setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), EMU_NICE) != 0) {
+		fprintf(stderr, "gearboy: emulator thread priority not raised (%s)\n", strerror(errno));
+	}
+
+	bool have_audio = audio_external_begin_latency(SAMPLE_RATE, 2, 16,
+												   gb_core_is_color(core) ? AUDIO_BUFFER_MS_CGB : AUDIO_BUFFER_MS);
 	if (!have_audio) {
 		fprintf(stderr, "gearboy: no audio; playing silently\n");
 	}
@@ -544,8 +656,10 @@ static void *emu_worker(void *unused) {
 		gb_core_set_keys(core, key_mask);
 
 		int samples = 0;
+		long t0 = mono_us();
 		gb_core_run_frame(core, gb_frames[gb_write_index], audio_buf, &samples);
 		publish_frame();
+		speed_account(mono_us() - t0);
 
 		if (have_audio && samples > 0) {
 			// samples counts interleaved values, two per audio frame, while the

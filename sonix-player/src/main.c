@@ -46,6 +46,7 @@
 #include "src/system/device/led.h"
 #include "src/system/audio/eq.h"
 #include "src/system/audio/pbe.h"
+#include "src/system/audio/tubesim.h"
 #include "src/gui/shell/iconpack.h"
 #include "src/system/audio/headset.h"
 #include "src/system/input/keymap.h"
@@ -2158,6 +2159,10 @@ static void test_screen_cb(lv_timer_t *t) {
 	if (getenv("SONIX_TEST_PRESET")) {
 		theme_set_preset(atoi(getenv("SONIX_TEST_PRESET")));
 	}
+	// SONIX_TEST_SCAN=<folder> indexes that folder first, as Scan would.
+	if (getenv("SONIX_TEST_SCAN")) {
+		library_scan_start(getenv("SONIX_TEST_SCAN"));
+	}
 	// SONIX_TEST_SCREEN=page:<name> opens any screen exported as <name>_screen
 	// (looked up in the program itself, so new pages need no hook here).
 	if (which && strncmp(which, "page:", 5) == 0) {
@@ -2384,6 +2389,7 @@ int main(int argc, char **argv) {
 	// The equalizer's bands and switch, before any playback can start.
 	eq_init();
 	pbe_init();
+	tubesim_init();
 	// Gapless playback, before anything can start: the engine reads this at
 	// the end of every track.
 	audio_set_gapless(config_get_int("audio", "gapless", 0) != 0);

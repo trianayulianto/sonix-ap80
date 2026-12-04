@@ -120,6 +120,7 @@ extern lv_image_dsc_t icon_peq_quick;
 extern lv_image_dsc_t icon_rockbox_dsp_quick;
 extern lv_image_dsc_t icon_bit_perfect_quick;
 extern lv_image_dsc_t icon_energy_saver_quick;
+extern lv_image_dsc_t icon_tube_sound_quick;
 extern lv_image_dsc_t icon_sonixlink_quick;
 extern lv_image_dsc_t icon_dlna_quick;
 extern lv_image_dsc_t icon_wifi_transfer_quick;

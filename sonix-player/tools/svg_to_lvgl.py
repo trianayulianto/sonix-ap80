@@ -207,6 +207,7 @@ ICONS = [
     ("bit-perfect.svg", "bit_perfect_quick", 46),
     # The control centre's Energy Saver switch (own drawing: a leaf).
     ("energy-saver.svg", "energy_saver_quick", 46),
+    ("tube-sound.svg", "tube_sound_quick", 46),
     ("sonixlink-status.svg", "sonixlink_quick", 46),
     # DLNA's menu tile is a coloured square, so the circle carries the line
     # drawing of the logo instead.
