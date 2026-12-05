@@ -200,7 +200,9 @@ static theme_palette_t tinted;
 static theme_palette_t *active = &palette_dark;
 
 // CpUnk accent presets from colors.toml: signal red (default), chrome steel,
-// yellow, bright red, magenta, industrial silver.
+// yellow, bright red, magenta, industrial silver. Then the extra ones, six to
+// a row as they are laid out on Appearance: pinks and purples, blues, greens,
+// yellows and oranges, earth tones and neutrals.
 static const lv_color_t ACCENT_COLORS[THEME_ACCENT_COUNT] = {
 	LV_COLOR_MAKE(248, 42, 42),   // #F82A2A signal red (default)
 	LV_COLOR_MAKE(170, 172, 172), // #aaacac chrome steel
@@ -208,6 +210,41 @@ static const lv_color_t ACCENT_COLORS[THEME_ACCENT_COUNT] = {
 	LV_COLOR_MAKE(255, 127, 127), // #ff7f7f bright red / coral
 	LV_COLOR_MAKE(247, 110, 120), // #f76e78 magenta
 	LV_COLOR_MAKE(209, 210, 209), // #D1D2D1 industrial silver
+
+	LV_COLOR_MAKE(198, 40, 40),   // #C62828 crimson
+	LV_COLOR_MAKE(255, 79, 129),  // #FF4F81 rose
+	LV_COLOR_MAKE(255, 45, 149),  // #FF2D95 hot pink
+	LV_COLOR_MAKE(244, 143, 177), // #F48FB1 pink
+	LV_COLOR_MAKE(224, 64, 251),  // #E040FB orchid
+	LV_COLOR_MAKE(171, 71, 188),  // #AB47BC plum
+
+	LV_COLOR_MAKE(124, 77, 255),  // #7C4DFF violet
+	LV_COLOR_MAKE(179, 157, 219), // #B39DDB lavender
+	LV_COLOR_MAKE(92, 107, 192),  // #5C6BC0 indigo
+	LV_COLOR_MAKE(61, 90, 254),   // #3D5AFE royal blue
+	LV_COLOR_MAKE(33, 150, 243),  // #2196F3 blue
+	LV_COLOR_MAKE(79, 195, 247),  // #4FC3F7 sky
+
+	LV_COLOR_MAKE(0, 188, 212),   // #00BCD4 cyan
+	LV_COLOR_MAKE(0, 150, 136),   // #009688 teal
+	LV_COLOR_MAKE(62, 230, 168),  // #3EE6A8 mint
+	LV_COLOR_MAKE(16, 185, 129),  // #10B981 emerald
+	LV_COLOR_MAKE(67, 160, 71),   // #43A047 green
+	LV_COLOR_MAKE(139, 195, 74),  // #8BC34A light green
+
+	LV_COLOR_MAKE(198, 226, 27),  // #C6E21B lime
+	LV_COLOR_MAKE(212, 175, 55),  // #D4AF37 gold
+	LV_COLOR_MAKE(255, 193, 7),   // #FFC107 amber
+	LV_COLOR_MAKE(255, 152, 0),   // #FF9800 orange
+	LV_COLOR_MAKE(255, 171, 118), // #FFAB76 peach
+	LV_COLOR_MAKE(255, 87, 34),   // #FF5722 deep orange
+
+	LV_COLOR_MAKE(192, 98, 58),   // #C0623A rust
+	LV_COLOR_MAKE(161, 136, 127), // #A1887F brown
+	LV_COLOR_MAKE(215, 185, 142), // #D7B98E sand
+	LV_COLOR_MAKE(158, 157, 36),  // #9E9D24 olive
+	LV_COLOR_MAKE(120, 144, 156), // #78909C slate
+	LV_COLOR_MAKE(245, 245, 245), // #F5F5F5 white
 };
 static int accent_index;
 
@@ -497,6 +534,10 @@ const char *theme_skin_name(int index) {
 }
 
 int theme_get_skin(void) { return skin_index; }
+
+bool theme_skin_owns_accent(void) {
+	return skin_index >= 0 && skin_index < skin_count && skins[skin_index].has_accent;
+}
 
 const theme_palette_t *theme_skin_palette(int index) {
 	static theme_palette_t preview;
