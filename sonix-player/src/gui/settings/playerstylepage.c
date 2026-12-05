@@ -9,7 +9,7 @@
 
 lv_obj_t *playerstylepage_screen;
 
-static lv_obj_t *layout_pill[3];
+static lv_obj_t *layout_pill[4];
 static lv_obj_t *backdrop_pill[3];
 static lv_obj_t *radius_pill[4];
 static lv_obj_t *border_pill[3];
@@ -25,6 +25,7 @@ static void refresh_pills(void) {
 	settingsrow_pill_active(layout_pill[0], layout == PLAYER_LAYOUT_STANDARD);
 	settingsrow_pill_active(layout_pill[1], layout == PLAYER_LAYOUT_COMPACT);
 	settingsrow_pill_active(layout_pill[2], layout == PLAYER_LAYOUT_CAROUSEL);
+	settingsrow_pill_active(layout_pill[3], layout == PLAYER_LAYOUT_POD);
 
 	player_backdrop_mode_t bm = player_backdrop_mode_get();
 	for (int i = 0; i < 3; i++) {
@@ -103,6 +104,7 @@ void playerstylepage_init(gui_config_t *cfg) {
 	layout_pill[0] = settingsrow_pill(layout_pills, "musicsettings_layout_standard", PLAYER_LAYOUT_STANDARD, layout_cb);
 	layout_pill[1] = settingsrow_pill(layout_pills, "Square", PLAYER_LAYOUT_COMPACT, layout_cb);
 	layout_pill[2] = settingsrow_pill(layout_pills, "Carousel", PLAYER_LAYOUT_CAROUSEL, layout_cb);
+	layout_pill[3] = settingsrow_pill(layout_pills, "musicsettings_layout_pod", PLAYER_LAYOUT_POD, layout_cb);
 
 	lv_obj_t *backdrop_pills;
 	settingsrow_pills(container, "Player backdrop", &backdrop_pills);

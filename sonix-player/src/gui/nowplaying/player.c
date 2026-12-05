@@ -45,6 +45,7 @@
 #include "src/system/library/library.h"
 #include "src/system/library/lrclib.h"
 #include "src/system/library/lyrics.h"
+#include "src/gui/nowplaying/podplayer.h"
 #include "src/system/device/led.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/audiobookshelf.h"
@@ -156,6 +157,11 @@ static lv_obj_t *ntp_lyrics_anchor(void);
 static void ntp_lyrics_changed(void);
 static void ntp_words_wanted(void);
 static bool ntp_page_on(void);
+
+// The glass card is up when it is the layout picked on the Player style page,
+// or when the Glass skin is worn with its glass player on. A skin that brings a
+// Now Playing page of its own (the text look, the turntable) covers it.
+static bool glass_page_wanted(void);
 static int bar_height; // the status bar's, from the config
 static void bar_over_player_update(void);
 static double progress_anchor_secs;
@@ -2205,6 +2211,8 @@ static void lyrics_find_make_room(lv_obj_t *col) {
 	lyrics_find_narrowed = col;
 }
 
+static lv_obj_t *panel_edge_obj;
+
 static void lyrics_find_sync(bool full) {
 	if (!lyrics_find_btn) {
 		return;
@@ -2213,7 +2221,7 @@ static void lyrics_find_sync(bool full) {
 	// with their own words and their own Aa: these two buttons belong to the
 	// words under that page and must not come up through it, where they would
 	// change words nobody sees.
-	bool show = full && lyrics_now && !tnp_on() && !ntp_page_on();
+	bool show = full && lyrics_now && !tnp_on() && !ntp_page_on() && !podplayer_is_active();
 	if (!show) {
 		lv_obj_set_hidden(lyrics_find_btn, true);
 		if (lyrics_opts_btn) {
@@ -3756,6 +3764,10 @@ static void apply_layout(void) {
 // on the way in, or the ordinary progress bar is left behind on top of the
 // waveform: the bar's parent, size and transparency are decided here and
 // nowhere else.
+static bool glass_page_wanted(void) {
+	return (layout_choice == PLAYER_LAYOUT_POD || theme_glass_player()) && !tnp_on() && !ntp_page_on();
+}
+
 static void update_layout(const device_state_t *state) {
 	// Studio only wants a picture and a name, and takes whatever is playing:
 	// a file, a cached Qobuz or Tidal track, a podcast, a book, a station.
@@ -3766,10 +3778,20 @@ static void update_layout(const device_state_t *state) {
 	bool alt = false;
 	bool compact = layout_choice == PLAYER_LAYOUT_COMPACT;
 	bool carousel = layout_choice == PLAYER_LAYOUT_CAROUSEL;
+	bool pod = glass_page_wanted();
+	bool full_backdrop = studio || pod;
+	podplayer_set_active(pod);
+	back_btn_hidden_in_player(podplayer_is_active());
+	if (panel_edge_obj && podplayer_is_active()) {
+		lv_obj_move_foreground(panel_edge_obj);
+	}
 
 	if (studio == layout_studio_now && alt == layout_alt_now && wave == layout_wave_now &&
 		compact == layout_compact_now && carousel == layout_carousel_now &&
 		lyrics == lyrics_allowed && alt_title_pill) {
+		if (full_backdrop != backdrop_is_studio && cover_shown_path[0]) {
+			reload_cover(cover_shown_path);
+		}
 		return;
 	}
 	layout_studio_now = studio;
@@ -3793,7 +3815,7 @@ static void update_layout(const device_state_t *state) {
 	// or out of Studio means the one on hand is the wrong shape and the picture
 	// is asked for again. Only on a change of arrangement, which is a setting
 	// the user has just touched.
-	if (studio != backdrop_is_studio && cover_shown_path[0]) {
+	if (full_backdrop != backdrop_is_studio && cover_shown_path[0]) {
 		reload_cover(cover_shown_path);
 	}
 }
@@ -3996,6 +4018,8 @@ static void reload_cover(const char *filepath) {
 	if (cover_release_cb) {
 		cover_release_cb();
 	}
+	podplayer_release_backdrop();
+	quickpanel_release_backdrop();
 
 	// Detach the old pixels before freeing them, so nothing can draw from a
 	// buffer that's already gone. The placeholder covers the gap while the
@@ -4029,7 +4053,7 @@ static void reload_cover(const char *filepath) {
 	lv_obj_invalidate(player_menu);
 
 	if (filepath && filepath[0]) {
-		backdrop_is_studio = layout_studio_now;
+		backdrop_is_studio = layout_studio_now || podplayer_is_active();
 		cover_set_backdrop_upright(backdrop_is_studio);
 
 		// The sleeve is asked for at the size the arrangement in force will
@@ -4356,6 +4380,13 @@ static void player_refresh_theme(void) {
 	}
 	tnp_ensure(); // the text look's own page, put up or taken down with the look
 	ntp_ensure(); // likewise the Nothing skin's turntable
+
+	// And the Glass skin's card, which update_layout() puts up or takes down.
+	if (podplayer_is_active() != glass_page_wanted()) {
+		device_state_t now;
+		device_state_get(&now);
+		update_layout(&now);
+	}
 }
 
 static void update_qobuz_badge(void);
@@ -4904,18 +4935,11 @@ static void speed_pick(void *user) {
 	update_speed_button();
 }
 
-static void speed_btn_event_cb(lv_event_t *e) {
+static void speed_menu_from(lv_obj_t *anchor) {
 	static const int CHOICES[] = {500, 750, 1000, 1250, 1500, 1750, 2000};
 	static const char *const LABELS[] = {"0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "1.75x", "2.0x"};
 	enum { CHOICE_COUNT = sizeof(CHOICES) / sizeof(CHOICES[0]) };
 
-	// Zeroed, not just filled field by field: popover_item_t also has
-	// `checked`, and stack garbage in it puts a tick on a random entry -- along
-	// with the different row layout a tick brings.
-	//
-	// The tick belongs here for the same reason it does in the Qobuz quality
-	// menu: this is a choice between alternatives, not a list of actions, so
-	// the current one has to be visible.
 	popover_item_t items[CHOICE_COUNT] = {0};
 	int current = speed_current_permille();
 	for (int i = 0; i < CHOICE_COUNT; i++) {
@@ -4924,8 +4948,14 @@ static void speed_btn_event_cb(lv_event_t *e) {
 		items[i].user = (void *)(intptr_t)CHOICES[i];
 		items[i].checked = CHOICES[i] == current;
 	}
-	popover_show(lv_event_get_current_target(e), items, CHOICE_COUNT);
+	popover_show(anchor, items, CHOICE_COUNT);
 }
+
+static void speed_btn_event_cb(lv_event_t *e) { speed_menu_from(lv_event_get_current_target(e)); }
+
+void player_open_speed_menu(lv_obj_t *anchor) { speed_menu_from(anchor); }
+
+int player_speed_permille(void) { return speed_current_permille(); }
 
 // Updates the repeat-mode button's icon and colour to reflect the active mode.
 // The icons are the white ARGB bitmaps generated from assets/icons/*.svg;
@@ -5030,6 +5060,12 @@ static void update_abs_sync(const device_state_t *state) {
 		return;
 	}
 	audiobookshelf_sync_status_t status = audiobookshelf_sync_status(state->current_file);
+	// A book that is not linked to a server has nothing to report, and the
+	// label would only sit over the artwork for the whole book.
+	if (status == ABS_SYNC_LOCAL) {
+		lv_obj_set_hidden(abs_sync_label, true);
+		return;
+	}
 	static const char *keys[] = {
 		"abs_sync_checking", "abs_sync_local", "abs_sync_setup", "abs_sync_linked",
 		"abs_sync_pending", "abs_sync_offline", "abs_sync_sending", "abs_sync_synced",
@@ -5565,7 +5601,7 @@ static void book_summary_action(void *user) {
 
 // The overflow button: the book's menu on a book, the episode queue on a
 // podcast, the track menu on anything else.
-static void more_btn_event_cb(lv_event_t *e) {
+static void more_menu_from(lv_obj_t *anchor) {
 	if (audiobook_mode) {
 		static const popover_item_t BOOK_ITEMS[] = {
 			{"chapters", book_chapters_action, NULL},
@@ -5573,7 +5609,7 @@ static void more_btn_event_cb(lv_event_t *e) {
 			{"bookmarks", book_bookmarks_action, NULL},
 			{"audiobook_summary", book_summary_action, NULL},
 		};
-		popover_show(lv_event_get_current_target(e), BOOK_ITEMS, (int)(sizeof(BOOK_ITEMS) / sizeof(BOOK_ITEMS[0])));
+		popover_show(anchor, BOOK_ITEMS, (int)(sizeof(BOOK_ITEMS) / sizeof(BOOK_ITEMS[0])));
 		return;
 	}
 	// A podcast has no chapters: it has episodes, and the episodes are already
@@ -5582,7 +5618,67 @@ static void more_btn_event_cb(lv_event_t *e) {
 		trackmenu_open_queue();
 		return;
 	}
-	trackmenu_open(lv_event_get_current_target(e));
+	trackmenu_open(anchor);
+}
+
+static void more_btn_event_cb(lv_event_t *e) { more_menu_from(lv_event_get_current_target(e)); }
+
+void player_open_more_menu(lv_obj_t *anchor) { more_menu_from(anchor); }
+
+player_kind_t player_kind(void) {
+	return audiobook_mode ? PLAYER_KIND_BOOK : podcast_mode ? PLAYER_KIND_PODCAST : PLAYER_KIND_MUSIC;
+}
+
+void player_skip_icons(const lv_image_dsc_t **prev, const lv_image_dsc_t **next) {
+	bool skips = audiobook_mode || podcast_mode;
+	int back = audiobook_skip_shown_back, forward = audiobook_skip_shown_forward;
+	*prev = !skips ? &icon_skip_back_large
+			: back == AUDIOBOOK_SKIP_HUGE ? &icon_prev_60
+			: back == AUDIOBOOK_SKIP_LONG ? &icon_prev_30
+										  : &icon_prev_10;
+	*next = !skips ? &icon_skip_forward_large
+			: forward == AUDIOBOOK_SKIP_HUGE ? &icon_next_60
+			: forward == AUDIOBOOK_SKIP_LONG ? &icon_next_30
+											 : &icon_next_10;
+}
+
+bool player_book_has_chapters(void) { return audiobook_mode && audiobook_has_chapters; }
+
+void player_book_chapters(void) { book_chapters_action(NULL); }
+
+void player_book_add_bookmark(void) { book_add_bookmark_action(NULL); }
+
+bool player_current_is_favourite(void) {
+	update_fav_button();
+	return fav_btn_icon && lv_image_get_src(fav_btn_icon) == &icon_star_filled;
+}
+
+void player_toggle_favourite(void) { fav_btn_event_cb(NULL); }
+
+void player_mode_changed(void) { update_repeat_button(); }
+
+const lyrics_t *player_current_lyrics(void) {
+	device_state_t state;
+	device_state_get(&state);
+	if (!lyrics_loaded || strcmp(state.current_file, lyrics_path) != 0) {
+		return NULL;
+	}
+	return &lyrics_cur;
+}
+
+void player_lyrics_search(void) { lyrics_search_start(); }
+
+bool player_cover_tone(uint32_t *tone) {
+	if (!current_cover.pixels) {
+		return false;
+	}
+	if (current_cover.has_tone) {
+		*tone = current_cover.tone;
+		return *tone != 0;
+	}
+	int luma = 0;
+	bool light = false;
+	return cover_page_tone(&current_cover, COVER_PAGE_LIGHT_FROM, tone, &luma, &light) && *tone != 0;
 }
 
 // Steps to the next playback mode: normal, loop the queue, loop the track,
@@ -7166,6 +7262,7 @@ void player_init(gui_config_t *cfg) {
 	// Last, so it is above the artwork: an invisible strip exactly where the
 	// status bar would be, owning the pull-down that opens the control centre.
 	lv_obj_t *panel_edge = lv_obj_create(player_screen);
+	panel_edge_obj = panel_edge;
 	lv_obj_remove_style_all(panel_edge);
 	lv_obj_set_size(panel_edge, cfg->screen_width, cfg->top_bar_height);
 	lv_obj_set_pos(panel_edge, 0, 0);
@@ -7191,6 +7288,7 @@ void player_init(gui_config_t *cfg) {
 	int saved = (int)config_get_int("screen", "player_layout_alt", 0);
 	layout_choice = (saved == (int)PLAYER_LAYOUT_COMPACT)	 ? PLAYER_LAYOUT_COMPACT
 					: (saved == (int)PLAYER_LAYOUT_CAROUSEL) ? PLAYER_LAYOUT_CAROUSEL
+					: (saved == (int)PLAYER_LAYOUT_POD)		 ? PLAYER_LAYOUT_POD
 															 : PLAYER_LAYOUT_STANDARD;
 	cover_accent = config_get_bool("screen", "cover_accent", false);
 
@@ -7214,6 +7312,12 @@ void player_init(gui_config_t *cfg) {
 	layout_carousel_now = (layout_choice == PLAYER_LAYOUT_CAROUSEL);
 	apply_layout();
 	apply_player_visual_style();
+	podplayer_init(player_screen, cfg);
+	podplayer_set_active(glass_page_wanted());
+	back_btn_hidden_in_player(podplayer_is_active());
+	if (panel_edge_obj && podplayer_is_active()) {
+		lv_obj_move_foreground(panel_edge_obj);
+	}
 
 	theme_register_refresh(player_refresh_theme);
 	tnp_ensure();

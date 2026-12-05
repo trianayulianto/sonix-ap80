@@ -1305,6 +1305,7 @@ static bool list_uses_sortkey(library_list_t kind) {
 
 static void next_mount_serial(void);
 static void links_check(void);
+static void card_names_fold(const char *db_path);
 
 // A database indexed by a build that did not tell same-named albums apart has
 // ALBUM_TABLE and nothing in ALBUM_GROUP_TABLE. A scan fills the new table as
@@ -1416,6 +1417,7 @@ bool library_open(const char *db_path) {
 	}
 
 	pthread_mutex_lock(&db_lock);
+	card_names_fold(db_path);
 	links_check();
 	bump_all_generations(); // a different card is a different set of row ids
 	pthread_mutex_unlock(&db_lock);
@@ -6036,6 +6038,165 @@ static void prune_names(void) {
 	exec("DELETE FROM ALBUM_TABLE WHERE NOT EXISTS (SELECT 1 FROM MEDIA_TABLE m WHERE m.album = ALBUM_TABLE.album)");
 	exec("DELETE FROM ALBUM_GROUP_TABLE WHERE NOT EXISTS (SELECT 1 FROM MEDIA_TABLE m WHERE m.album = "
 		 "ALBUM_GROUP_TABLE.album AND m.album_key = ALBUM_GROUP_TABLE.album_key)");
+}
+
+// The names the card's mount point goes by on these players (the same list as
+// SD_ROOT_CANDIDATES in system.c). On some they are symlinks to one directory,
+// on others separate directories of which one holds the card.
+static const char *const CARD_ROOT_NAMES[] = {"/mnt/sd_0", "/data/mnt/sd_0", "/usr/data/mnt/sd_0"};
+
+// One statement over the rows under another name of the card. In it {LOW} is
+// that name with a slash and {HIGH} the end of its range, {ROOT} the name the
+// card has now, and {AT} where the part after the old name starts.
+static bool card_names_step(const char *statement, const char *other, const char *root) {
+	char low[64], high[64], at[16], sql[1024];
+	snprintf(low, sizeof(low), "%s/", other);
+	snprintf(high, sizeof(high), "%s0", other);
+	snprintf(at, sizeof(at), "%d", (int)strlen(other) + 1);
+	const char *const marks[] = {"{LOW}", "{HIGH}", "{ROOT}", "{AT}"};
+	const char *const values[] = {low, high, root, at};
+	size_t used = 0;
+	for (const char *p = statement; *p;) {
+		size_t m = 0;
+		for (; m < 4 && strncmp(p, marks[m], strlen(marks[m])) != 0; m++) {
+		}
+		const char *piece = m < 4 ? values[m] : p;
+		size_t piece_len = m < 4 ? strlen(values[m]) : 1;
+		if (used + piece_len >= sizeof(sql)) {
+			return false;
+		}
+		memcpy(sql + used, piece, piece_len);
+		used += piece_len;
+		p += m < 4 ? strlen(marks[m]) : 1;
+	}
+	sql[used] = '\0';
+	return exec(sql);
+}
+
+// Folds what was filed under another name of the card's mount point into the
+// name it is open under. A card that was once mounted under a second name has
+// every track in the index twice, and the rows under the name that is not
+// there now neither play nor show a cover. A track filed under both names
+// keeps one row (and the length, if only the other row had it); one filed
+// only under the other name is renamed, and so are the paths the queue, the
+// history, the favourites and the play counts hold. With db_lock held.
+static void card_names_fold(const char *db_path) {
+	static const char TAIL[] = "/.local/library.db";
+	size_t len = db_path ? strlen(db_path) : 0;
+	if (!db || len <= sizeof(TAIL) - 1 || strcmp(db_path + len - (sizeof(TAIL) - 1), TAIL) != 0) {
+		return;
+	}
+	char root[64];
+	size_t root_len = len - (sizeof(TAIL) - 1);
+	if (root_len >= sizeof(root)) {
+		return;
+	}
+	memcpy(root, db_path, root_len);
+	root[root_len] = '\0';
+
+	const size_t names = sizeof(CARD_ROOT_NAMES) / sizeof(CARD_ROOT_NAMES[0]);
+	bool known = false;
+	for (size_t i = 0; i < names; i++) {
+		known |= strcmp(CARD_ROOT_NAMES[i], root) == 0;
+	}
+	if (!known) {
+		return; // a folder on a PC, or a mount point of the user's own
+	}
+
+	// Rows whose path is the key: moved where the new name is free, dropped
+	// where it is taken.
+	static const char *const KEYED[] = {"FAVOURITES", "PLAY_COUNTS", "LYRICS_OFFSETS"};
+	// Rows that only remember a path.
+	static const char *const HOLDING[] = {"PLAYBACK_STATE", "PLAYBACK_QUEUE", "PLAY_HISTORY",
+										  "ARTIST_LINK",	"ALBUM_ARTIST_LINK", "GENRE_LINK"};
+	// What the walk wrote down about folders, sheets and playlists: read again
+	// under the name the card has now.
+	static const char *const NOTED[] = {"FOLDER_TABLE", "CUE_STATE", "PLAYLIST_COUNTS"};
+
+	for (size_t i = 0; i < names; i++) {
+		const char *other = CARD_ROOT_NAMES[i];
+		if (strcmp(other, root) == 0) {
+			continue;
+		}
+		char sql[256];
+		snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM MEDIA_TABLE WHERE path >= '%s/' AND path < '%s0'", other, other);
+		int filed = count_rows(sql);
+		if (filed <= 0) {
+			continue;
+		}
+		int before = count_rows("SELECT COUNT(*) FROM MEDIA_TABLE");
+		if (!exec("BEGIN")) {
+			return;
+		}
+		// The other row's length where this one has none: the same file, by
+		// its place on the card and its size.
+		bool ok = card_names_step(
+			"UPDATE MEDIA_TABLE SET duration = (SELECT o.duration FROM MEDIA_TABLE o WHERE o.path = '{LOW}' ||"
+			" substr(MEDIA_TABLE.path, length('{ROOT}') + 2) AND o.cue_id = MEDIA_TABLE.cue_id"
+			" AND o.size = MEDIA_TABLE.size) WHERE duration IS NULL AND path >= '{ROOT}/' AND path < '{ROOT}0'",
+			other, root);
+		ok = ok && card_names_step("DELETE FROM MEDIA_TABLE WHERE path >= '{LOW}' AND path < '{HIGH}' AND EXISTS (SELECT 1"
+								   " FROM MEDIA_TABLE t WHERE t.path = '{ROOT}' || substr(MEDIA_TABLE.path, {AT})"
+								   " AND t.cue_id = MEDIA_TABLE.cue_id)",
+								   other, root);
+		ok = ok && card_names_step("UPDATE OR REPLACE MEDIA_TABLE SET path = '{ROOT}' || substr(path, {AT})"
+								   " WHERE path >= '{LOW}' AND path < '{HIGH}'",
+								   other, root);
+		static const char *const COLUMNS[] = {"album_pic_path", "lrc_path"};
+		for (size_t c = 0; ok && c < sizeof(COLUMNS) / sizeof(COLUMNS[0]); c++) {
+			char statement[256];
+			snprintf(statement, sizeof(statement),
+					 "UPDATE MEDIA_TABLE SET %s = '{ROOT}' || substr(%s, {AT}) WHERE %s >= '{LOW}' AND %s < '{HIGH}'",
+					 COLUMNS[c], COLUMNS[c], COLUMNS[c], COLUMNS[c]);
+			ok = card_names_step(statement, other, root);
+		}
+		for (size_t t = 0; ok && t < sizeof(KEYED) / sizeof(KEYED[0]); t++) {
+			char statement[256];
+			snprintf(statement, sizeof(statement),
+					 "UPDATE OR IGNORE %s SET path = '{ROOT}' || substr(path, {AT}) WHERE path >= '{LOW}' AND path < '{HIGH}'",
+					 KEYED[t]);
+			ok = card_names_step(statement, other, root);
+			snprintf(statement, sizeof(statement), "DELETE FROM %s WHERE path >= '{LOW}' AND path < '{HIGH}'", KEYED[t]);
+			ok = ok && card_names_step(statement, other, root);
+		}
+		for (size_t t = 0; ok && t < sizeof(HOLDING) / sizeof(HOLDING[0]); t++) {
+			char statement[256];
+			snprintf(statement, sizeof(statement),
+					 "UPDATE %s SET path = '{ROOT}' || substr(path, {AT}) WHERE path >= '{LOW}' AND path < '{HIGH}'",
+					 HOLDING[t]);
+			ok = card_names_step(statement, other, root);
+		}
+		for (size_t t = 0; ok && t < sizeof(NOTED) / sizeof(NOTED[0]); t++) {
+			char statement[256];
+			snprintf(statement, sizeof(statement), "DELETE FROM %s WHERE path = '%s' OR (path >= '{LOW}' AND path < '{HIGH}')",
+					 NOTED[t], other);
+			ok = card_names_step(statement, other, root);
+		}
+		if (ok) {
+			// A track that had link rows under both names has them twice now.
+			static const char *const LINKS[][2] = {
+				{"ARTIST_LINK", "artist"}, {"ALBUM_ARTIST_LINK", "album_artist"}, {"GENRE_LINK", "genre"}};
+			for (size_t t = 0; t < sizeof(LINKS) / sizeof(LINKS[0]); t++) {
+				snprintf(sql, sizeof(sql), "DELETE FROM %s WHERE rowid NOT IN (SELECT MIN(rowid) FROM %s GROUP BY path, %s)",
+						 LINKS[t][0], LINKS[t][0], LINKS[t][1]);
+				ok = ok && exec(sql);
+			}
+			prune_links();
+			prune_names();
+			exec("DELETE FROM COUNT_TABLE");
+			snprintf(sql, sizeof(sql), "INSERT INTO COUNT_TABLE(cn) VALUES(%d)",
+					 count_rows("SELECT COUNT(*) FROM MEDIA_TABLE"));
+			exec(sql);
+		}
+		if (!ok || !exec("COMMIT")) {
+			exec("ROLLBACK");
+			fprintf(stderr, "library: the tracks filed under %s could not be moved to %s\n", other, root);
+			continue;
+		}
+		int after = count_rows("SELECT COUNT(*) FROM MEDIA_TABLE");
+		printf("library: %d track(s) were filed under %s, another name of the card on %s; %d were there twice\n", filed,
+			   other, root, before - after);
+	}
 }
 
 // The file a row stands for: its own path, or for a track of a sheet the

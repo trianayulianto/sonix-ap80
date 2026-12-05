@@ -55,7 +55,9 @@ static const sysinfo_model_t MODELS[] = {
 		.cs43131 = false,
 		.tap_wake = false,
 		.one_flank = false,
-		.media_keys_swapped = false,
+		// The skip key beside the LED, the one pointing the same way as play,
+		// reports PREVIOUSSONG; it is next.
+		.media_keys_swapped = true,
 	},
 };
 

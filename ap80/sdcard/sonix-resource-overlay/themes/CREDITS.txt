@@ -9,6 +9,12 @@ Mosaic.theme, Mosaic-Light.theme
     "corners = square" give square cards and flat colour tiles while the
     Mosaic icon pack is on (Whole skin).
 
+Glass.theme, Glass-Light.theme
+    Made for this AP80 port: our own colours. With "Whole skin" on, the skin
+    brings the glass menu, the glass Now Playing page and the glass control
+    centre, and the icon pack "Glass" (the Lucide thin set, see its licence
+    file in the icons folder).
+
 All other .theme files
     From Compas player, https://github.com/Starnished66/compas-player
     by Starnished66 and the Compas contributors, licensed under the

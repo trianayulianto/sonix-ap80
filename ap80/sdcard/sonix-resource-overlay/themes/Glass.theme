@@ -1,0 +1,11 @@
+# Glass: frosted glass over soft colour. With the "Whole skin" switch on it
+# brings the glass menu, the glass Now Playing page and the glass control
+# centre (each has its own switch on the skin's options page) and the Glass
+# icon pack.
+name = Glass
+screen = 0x0A0C10
+card = 0x1A1D24
+list_row = 0x1F232B
+text_primary = 0xFFFFFF
+text_muted = 0x9AA0AA
+accent = 0x4DA3FF
