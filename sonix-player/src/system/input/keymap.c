@@ -78,6 +78,26 @@ void keymap_init(void) {
 	seek_step = seekpolicy_clamp_step((int)config_get_int("keys", "seek_step", 10));
 }
 
+void keymap_carry_over_swapped_media_keys(void) {
+	if (config_get_bool("keys", "media_keys_corrected", false)) {
+		return;
+	}
+	bool customised = config_get("keys", KEYS[KEYMAP_BTN_PREV], NULL) || config_get("keys", KEYS[KEYMAP_BTN_NEXT], NULL);
+	if (customised) {
+		keymap_action_t was_prev = actions[KEYMAP_BTN_PREV];
+		actions[KEYMAP_BTN_PREV] = actions[KEYMAP_BTN_NEXT];
+		actions[KEYMAP_BTN_NEXT] = was_prev;
+		config_set("keys", KEYS[KEYMAP_BTN_PREV], ACTION_KEYS[actions[KEYMAP_BTN_PREV]]);
+		config_set("keys", KEYS[KEYMAP_BTN_NEXT], ACTION_KEYS[actions[KEYMAP_BTN_NEXT]]);
+	}
+	if (double_button == KEYMAP_BTN_PREV || double_button == KEYMAP_BTN_NEXT) {
+		double_button = double_button == KEYMAP_BTN_PREV ? KEYMAP_BTN_NEXT : KEYMAP_BTN_PREV;
+		config_set("keys", "double_button", KEYS[double_button]);
+	}
+	config_set_bool("keys", "media_keys_corrected", true);
+	config_save();
+}
+
 keymap_button_t keymap_double_button(void) { return double_button; }
 keymap_action_t keymap_double_action(void) { return double_action; }
 

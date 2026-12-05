@@ -44,7 +44,9 @@ static void apply_tile_icon_mode(lv_obj_t *icon) {
 	const void *show = own;
 	bool tint = false;
 	// Flat tiles are their own plates: nothing to take off or tint.
-	if (theme_get_mono_grid_icons() && !theme_flat_tiles()) {
+	// On glass a tile's picture is always in the text colour: a pane of glass
+	// is told apart by its drawing, not by a colour of its own.
+	if ((theme_get_mono_grid_icons() || theme_glass_menu()) && !theme_flat_tiles()) {
 		switch (monotile_kind(own)) {
 		case MONOTILE_GLYPH:
 			tint = true;
@@ -117,7 +119,28 @@ static void refresh_grid_icons(void) {
 	text_fonts_retire(); // nothing is drawn with the faces of before any more
 }
 
+// The glass menu's field of colour behind a tiled page, put up or taken away
+// with the look. The page's own style gives it the theme's plain background
+// (or the wallpaper) otherwise.
+static void shape_backdrop(lv_obj_t *grid) {
+	lv_obj_t *screen = lv_obj_get_parent(grid);
+	const lv_image_dsc_t *backdrop = theme_glass_backdrop();
+	if (backdrop) {
+		lv_obj_set_style_bg_image_src(screen, backdrop, 0);
+	} else {
+		lv_obj_remove_local_style_prop(screen, LV_STYLE_BG_IMAGE_SRC, 0);
+	}
+}
+
 static void refresh_grid_icons_now(void) {
+	for (int g = 0; g < tracked_grid_count; g++) {
+		if (tracked_grids[g]) {
+			shape_backdrop(tracked_grids[g]);
+		}
+	}
+	if (!theme_glass_backdrop()) {
+		theme_glass_backdrop_release(); // no page shows it any more
+	}
 	for (int g = 0; g < tracked_grid_count; g++) {
 		lv_obj_t *grid = tracked_grids[g];
 		if (!grid) {
@@ -1427,6 +1450,25 @@ static void shape_tile(lv_obj_t *tile) {
 	lv_obj_add_style(tile, &theme_style_card_pressed, LV_STATE_PRESSED);
 	lv_obj_set_style_pad_all(tile, 8, 0);
 	lv_obj_remove_local_style_prop(tile, LV_STYLE_TEXT_COLOR, 0);
+	lv_obj_remove_local_style_prop(tile, LV_STYLE_BORDER_COLOR, 0);
+	lv_obj_remove_local_style_prop(tile, LV_STYLE_BORDER_OPA, 0);
+	lv_obj_remove_local_style_prop(tile, LV_STYLE_SHADOW_WIDTH, 0);
+	if (theme_glass_menu()) {
+		// A pane of frosted glass: a wash of white the field of colour shows
+		// through, a bright hairline for its edge, and more of the wash under
+		// the finger. On a light skin the pane is milkier, or it would not
+		// stand out from a pale field at all.
+		bool dark = theme()->dark;
+		lv_obj_set_style_bg_color(tile, lv_color_white(), 0);
+		lv_obj_set_style_bg_opa(tile, dark ? 30 : 120, 0);
+		lv_obj_set_style_bg_color(tile, lv_color_white(), pressed);
+		lv_obj_set_style_bg_opa(tile, dark ? 64 : 190, pressed);
+		lv_obj_set_style_radius(tile, 26, 0);
+		lv_obj_set_style_border_width(tile, 1, 0);
+		lv_obj_set_style_border_color(tile, lv_color_white(), 0);
+		lv_obj_set_style_border_opa(tile, dark ? 70 : 200, 0);
+		lv_obj_set_style_shadow_width(tile, 0, 0);
+	}
 
 	// A narrow panel (AP80 Pro Max, 360 px) leaves tiles too small for the
 	// artwork plus a wrapped caption: shrink the artwork into what is left
@@ -1594,6 +1636,7 @@ lv_obj_t *gridpage_build(lv_obj_t *screen, gui_config_t *cfg, const grid_entry_t
 		lv_obj_add_event_cb(screen, text_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, grid);
 	}
 
+	shape_backdrop(grid);
 	gridpage_set_entries(grid, cfg, entries, count, columns, rows, clear_corner_buttons);
 
 	// The player can be pulled in from any tiled page.

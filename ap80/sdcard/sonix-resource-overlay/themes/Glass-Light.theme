@@ -1,0 +1,8 @@
+# Glass Light: the Glass skin on a light background.
+name = Glass Light
+screen = 0xF2F3F7
+card = 0xFFFFFF
+list_row = 0xFFFFFF
+text_primary = 0x15171C
+text_muted = 0x6B7280
+accent = 0x0A7AFF

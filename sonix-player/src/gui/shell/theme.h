@@ -193,6 +193,26 @@ bool theme_cassette_wanted(void);
 bool theme_dot_panel_wanted(void);
 bool theme_dot_panel(void);
 void theme_set_dot_panel(bool on);
+
+// The Glass skin worn whole, and its two parts: the glass Now Playing page and
+// the glass control centre. The *_wanted pair is the stored choice.
+bool theme_glass_dressed(void);
+bool theme_glass_player_wanted(void);
+bool theme_glass_panel_wanted(void);
+bool theme_glass_player(void);
+bool theme_glass_panel(void);
+void theme_set_glass_player(bool on);
+void theme_set_glass_panel(bool on);
+
+// The Glass skin's third part: the tiled pages as frosted tiles on a soft field
+// of colour. The backdrop is one picture of the panel's size, made when first
+// asked for; NULL while the glass menu is off or a wallpaper is up instead.
+// theme_glass_backdrop_release() gives the memory back once no page shows it.
+bool theme_glass_menu_wanted(void);
+bool theme_glass_menu(void);
+void theme_set_glass_menu(bool on);
+const lv_image_dsc_t *theme_glass_backdrop(void);
+void theme_glass_backdrop_release(void);
 // The icon pack changed: the shape a skin gives may have come or gone.
 void theme_look_changed(void);
 void theme_set_card_radius(int px);

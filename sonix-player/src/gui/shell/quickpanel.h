@@ -98,4 +98,7 @@ quickpanel_button_t quickpanel_hidden_at(int position);
 void quickpanel_move_in_use(quickpanel_button_t button, int position);
 void quickpanel_move_hidden(quickpanel_button_t button, int position);
 
+// Drops the borrowed blurred artwork image before player.c frees it.
+void quickpanel_release_backdrop(void);
+
 #endif // QUICKPANEL_H

@@ -2410,6 +2410,14 @@ int main(int argc, char **argv) {
 	// device the framebuffer answers that question itself and this is read for
 	// the update file's name, the converter's name and the serial number.
 	sysinfo_load();
+	// The AP80 Pro Max's skip keys were read the wrong way round before: keep
+	// what users had set them to on the buttons they set it on.
+	{
+		const sysinfo_model_t *model = sysinfo_model();
+		if (model && model->media_keys_swapped && strcmp(model->update_stem, "ap80max") == 0) {
+			keymap_carry_over_swapped_media_keys();
+		}
+	}
 
 	// The streaming services' application keys, and Qobuz with them. Before
 	// the GUI builds its pages, because the Qobuz page is drawn one way or

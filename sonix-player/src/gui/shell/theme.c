@@ -1,5 +1,6 @@
 #include "theme.h"
 
+#include "lvgl/src/misc/cache/instance/lv_image_cache.h"
 #include "src/gui/shell/gui.h"
 #include "src/gui/shell/iconpack.h"
 #include "src/system/device/bootlogo.h"
@@ -960,6 +961,208 @@ void theme_set_text_menu(bool on) {
 	}
 	text_menu = on ? 1 : 0;
 	config_set_bool("ui", "text_menu", on);
+	config_save();
+	theme_look_changed();
+}
+
+// The Glass skin: frosted cards over the blurred sleeve. It has no icon pack
+// or font of its own, so it is worn whole on the Whole skin switch alone
+// ([ui] whole_skin, on until the switch has been touched). Its two parts each
+// have a switch on the skin's options page: the Now Playing page ([ui]
+// glass_player) and the control centre ([ui] glass_panel), both on at first.
+static bool skin_is_glass(void) {
+	if (skin_index < 0 || skin_index >= skin_count) {
+		return false;
+	}
+	const char *name = skins[skin_index].name;
+	return strcmp(name, "Glass") == 0 || strcmp(name, "Glass Light") == 0;
+}
+
+bool theme_glass_dressed(void) { return skin_is_glass() && config_get_int("ui", "whole_skin", 1) != 0; }
+
+static int glass_player = -1;
+static int glass_panel = -1;
+
+bool theme_glass_player_wanted(void) {
+	if (glass_player < 0) {
+		glass_player = config_get_bool("ui", "glass_player", true) ? 1 : 0;
+	}
+	return glass_player == 1;
+}
+
+bool theme_glass_panel_wanted(void) {
+	if (glass_panel < 0) {
+		glass_panel = config_get_bool("ui", "glass_panel", true) ? 1 : 0;
+	}
+	return glass_panel == 1;
+}
+
+static int glass_menu = -1;
+
+bool theme_glass_menu_wanted(void) {
+	if (glass_menu < 0) {
+		glass_menu = config_get_bool("ui", "glass_menu", true) ? 1 : 0;
+	}
+	return glass_menu == 1;
+}
+
+bool theme_glass_menu(void) { return theme_glass_dressed() && theme_glass_menu_wanted(); }
+
+void theme_set_glass_menu(bool on) {
+	if (theme_glass_menu_wanted() == on) {
+		return;
+	}
+	glass_menu = on ? 1 : 0;
+	config_set_bool("ui", "glass_menu", on);
+	config_save();
+	theme_look_changed();
+}
+
+// What the glass menu's tiles lie on: a soft field of colour, drawn here and
+// not read from a file. A few wide blots of colour are laid on the skin's
+// screen colour on a coarse grid, the grid is stretched over the panel, and
+// the result is dithered down to the panel's 16 bits -- without that, so slow
+// a gradient shows as bands. One buffer of the panel's size, made when first
+// asked for and given back by theme_glass_backdrop_release().
+static lv_image_dsc_t glass_backdrop_dsc;
+static uint16_t *glass_backdrop_pixels;
+static int glass_backdrop_w, glass_backdrop_h;
+static bool glass_backdrop_dark;
+
+#define GLASS_CELL 8 // panel pixels per cell of the coarse grid
+
+static bool glass_backdrop_build(int w, int h, bool dark) {
+	// Where each blot sits (in thousandths of the panel), how far it reaches
+	// (of the panel's height) and its colour.
+	static const struct {
+		int x, y, reach;
+		uint8_t dark[3], light[3];
+	} BLOTS[] = {
+		{150, 120, 520, {0x1F, 0x4F, 0xD8}, {0x9C, 0xC8, 0xFF}},
+		{900, 300, 480, {0x7B, 0x2F, 0xC9}, {0xD6, 0xBC, 0xFF}},
+		{250, 720, 500, {0x0E, 0x8F, 0x9A}, {0xA6, 0xEE, 0xDD}},
+		{850, 900, 420, {0xC2, 0x3A, 0x78}, {0xFF, 0xC6, 0xD9}},
+	};
+	const int gw = w / GLASS_CELL + 2, gh = h / GLASS_CELL + 2;
+	uint8_t *grid = malloc((size_t)gw * gh * 3);
+	uint16_t *pixels = malloc((size_t)w * h * sizeof(uint16_t));
+	if (!grid || !pixels) {
+		free(grid);
+		free(pixels);
+		return false;
+	}
+	const float base[3] = {dark ? 0x0B : 0xEE, dark ? 0x0E : 0xF1, dark ? 0x1A : 0xF8};
+	const float strength = dark ? 0.62f : 0.85f;
+	for (int gy = 0; gy < gh; gy++) {
+		for (int gx = 0; gx < gw; gx++) {
+			float px = (float)(gx * GLASS_CELL), py = (float)(gy * GLASS_CELL);
+			float c[3] = {base[0], base[1], base[2]};
+			for (size_t b = 0; b < sizeof(BLOTS) / sizeof(BLOTS[0]); b++) {
+				float dx = px - (float)w * BLOTS[b].x / 1000.0f, dy = py - (float)h * BLOTS[b].y / 1000.0f;
+				float reach = (float)h * BLOTS[b].reach / 1000.0f;
+				float d = (dx * dx + dy * dy) / (reach * reach);
+				// A bell without exp(): 1 at the centre, gone at the reach.
+				float t = d >= 1.0f ? 0.0f : (1.0f - d) * (1.0f - d);
+				const uint8_t *colour = dark ? BLOTS[b].dark : BLOTS[b].light;
+				for (int k = 0; k < 3; k++) {
+					c[k] += ((float)colour[k] - c[k]) * t * strength;
+				}
+			}
+			uint8_t *cell = grid + ((size_t)gy * gw + gx) * 3;
+			for (int k = 0; k < 3; k++) {
+				cell[k] = (uint8_t)(c[k] < 0.0f ? 0.0f : c[k] > 255.0f ? 255.0f : c[k]);
+			}
+		}
+	}
+	// 4x4 ordered dither, in sixteenths of a step of the channel.
+	static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+	for (int y = 0; y < h; y++) {
+		int gy = y / GLASS_CELL, fy = y % GLASS_CELL;
+		for (int x = 0; x < w; x++) {
+			int gx = x / GLASS_CELL, fx = x % GLASS_CELL;
+			const uint8_t *a = grid + ((size_t)gy * gw + gx) * 3, *b = a + 3;
+			const uint8_t *c = a + (size_t)gw * 3, *d = c + 3;
+			int v[3];
+			for (int k = 0; k < 3; k++) {
+				int top = a[k] * (GLASS_CELL - fx) + b[k] * fx;
+				int bottom = c[k] * (GLASS_CELL - fx) + d[k] * fx;
+				// 8.6 fixed point: the cell's two weights are sixty-fourths.
+				v[k] = (top * (GLASS_CELL - fy) + bottom * fy);
+			}
+			int t = BAYER[y & 3][x & 3];
+			// Red and blue keep 5 bits (a step is 8), green 6 (a step is 4).
+			int r = (v[0] + t * 32) >> 9, g = (v[1] + t * 16) >> 8, bl = (v[2] + t * 32) >> 9;
+			r = r > 31 ? 31 : r;
+			g = g > 63 ? 63 : g;
+			bl = bl > 31 ? 31 : bl;
+			pixels[(size_t)y * w + x] = (uint16_t)((r << 11) | (g << 5) | bl);
+		}
+	}
+	free(grid);
+	free(glass_backdrop_pixels);
+	glass_backdrop_pixels = pixels;
+	glass_backdrop_w = w;
+	glass_backdrop_h = h;
+	glass_backdrop_dark = dark;
+	memset(&glass_backdrop_dsc, 0, sizeof(glass_backdrop_dsc));
+	glass_backdrop_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+	glass_backdrop_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+	glass_backdrop_dsc.header.w = (uint32_t)w;
+	glass_backdrop_dsc.header.h = (uint32_t)h;
+	glass_backdrop_dsc.header.stride = (uint32_t)w * 2;
+	glass_backdrop_dsc.data_size = (uint32_t)((size_t)w * h * sizeof(uint16_t));
+	glass_backdrop_dsc.data = (const uint8_t *)pixels;
+	return true;
+}
+
+const lv_image_dsc_t *theme_glass_backdrop(void) {
+	// A wallpaper of the user's own is already behind every page: the glass
+	// lies on that.
+	if (!theme_glass_menu() || (active->dark && wallpaper_ready && wallpaper_opa > 0)) {
+		return NULL;
+	}
+	int w = theme_panel_w(), h = theme_panel_h();
+	if (glass_backdrop_pixels && glass_backdrop_w == w && glass_backdrop_h == h &&
+		glass_backdrop_dark == active->dark) {
+		return &glass_backdrop_dsc;
+	}
+	// The picture a page is showing is about to be drawn over or replaced:
+	// nothing may be drawn from the cache of the old one.
+	if (glass_backdrop_pixels) {
+		lv_image_cache_drop(&glass_backdrop_dsc);
+	}
+	return glass_backdrop_build(w, h, active->dark) ? &glass_backdrop_dsc : NULL;
+}
+
+void theme_glass_backdrop_release(void) {
+	if (!glass_backdrop_pixels) {
+		return;
+	}
+	lv_image_cache_drop(&glass_backdrop_dsc);
+	free(glass_backdrop_pixels);
+	glass_backdrop_pixels = NULL;
+}
+
+bool theme_glass_player(void) { return theme_glass_dressed() && theme_glass_player_wanted(); }
+
+bool theme_glass_panel(void) { return theme_glass_dressed() && theme_glass_panel_wanted(); }
+
+void theme_set_glass_player(bool on) {
+	if (theme_glass_player_wanted() == on) {
+		return;
+	}
+	glass_player = on ? 1 : 0;
+	config_set_bool("ui", "glass_player", on);
+	config_save();
+	theme_look_changed();
+}
+
+void theme_set_glass_panel(bool on) {
+	if (theme_glass_panel_wanted() == on) {
+		return;
+	}
+	glass_panel = on ? 1 : 0;
+	config_set_bool("ui", "glass_panel", on);
 	config_save();
 	theme_look_changed();
 }

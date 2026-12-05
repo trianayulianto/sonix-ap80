@@ -152,9 +152,10 @@ original [README](README.sonix.md). On top of that:
   add it in *Settings > Control centre*.
 - **Skins.** Colour skins in the simple `.theme` format used by
   [Compas player](https://github.com/Starnished66/compas-player), with an
-  optional accent colour. 25 are included: Mosaic, Mosaic Light, Not a Thing and
-  Not a Thing Light made for this port, and 21 from Compas player (Arctic Glass, Game Boy, Terminal...).
-- **Fonts and icon packs.** 14 fonts and 7 icon packs to choose from, with previews.
+  optional accent colour. 27 are included: Mosaic, Mosaic Light, Not a Thing,
+  Not a Thing Light, Glass and Glass Light made for this port, and 21 from
+  Compas player (Arctic Glass, Game Boy, Terminal...).
+- **Fonts and icon packs.** 14 fonts and 8 icon packs to choose from, with previews.
 - **YouTube Music.** Search, albums, artists, playlists and playback, with no
   account: Wi-Fi is all it needs. The catalogue follows the language you pick in
   Sonix (English: US). Signing in (likes, your playlists) needs your own Google
@@ -316,6 +317,46 @@ New in 2.0.3:
   restarted. It happened when the player missed the moment a seek button on
   a headphone cable remote was let go.
 
+New in 2.0.4:
+
+- **Fix**: the previous and next buttons were the wrong way round. The
+  button by the LED is now next (hold to fast-forward) and the one under the
+  volume wheel is previous (hold to rewind). If you had already swapped them
+  yourself in *Settings > Buttons*, your setting is kept as it is.
+- **Easier screenshots**: hold previous + next together. Volume up + power
+  still works too. Screenshots must be turned on in *Settings > Buttons*.
+
+New in 2.0.5:
+
+- **Fix: USB DAC mode stayed silent with a Windows computer.** The player
+  showed up as a sound output, but its page kept waiting for the computer and
+  nothing played. It plays now.
+- **Fix: every track listed twice, and "next" stopping the music.** This could
+  happen after the SD card was taken away from Sonix and given back while it
+  was running (for example around USB DAC mode). It no longer happens, and a
+  library that already has the doubles repairs itself the first time the
+  update starts. Favourites, play counts and the queue are kept.
+- **Fix: audiobooks and podcasts** no longer crossfade like music, and the
+  "Local book: not linked" label no longer sits over the cover.
+- **Equaliser in USB DAC mode.** A switch on the USB DAC page applies the
+  equaliser, PEQ and MSEB to what the computer plays, with buttons that open
+  the equaliser and the PEQ. Not for DSD.
+- **Auto power-off after 12, 24 or 48 hours**, next to the shorter times.
+  *Settings > Power.*
+- **Glass and Glass Light, two new skins.** Worn as a whole skin they bring a
+  frosted glass Now Playing screen, a glass menu with thin line icons on a
+  soft colour backdrop, and a glass control centre that shows all 16 buttons
+  at once. Each of the three can be switched off in *Settings > Appearance >
+  Whole skin options.*
+- **Glass player with any skin.** *Settings > Music > Player style* has a
+  fourth layout, Glass, that works with every theme.
+
+New in 2.0.6:
+
+- **Fix**: on the glass player and the glass control centre, a radio station
+  that sends no track title showed the text "radio_title". It now reads
+  "Radio", in your language.
+
 ## How it works
 
 ```
@@ -411,6 +452,8 @@ This fork stands on other people's work. Thank you.
 | Crossfade, A-Z index, hold-to-seek, stop after track, hidden Wi-Fi, browser memory, lock screen date, duplicate prompt, MSEB fix, Navidrome / Subsonic | [CookieCaptainD/sonix-player](https://github.com/CookieCaptainD/sonix-player) | CookieCaptainD | GPL v3 |
 | Theme presets, accent hue and saturation, wallpapers, player and menu style pages | [SonixOS HUE](https://github.com/Xkalin1990/SonixOS-HUE) | Xkalin1990 | GPL v3 |
 | Audiobookshelf | [Sonix Audiobooks](https://github.com/yetisoldier/sonix-audiobooks) | yetisoldier | GPL v3 |
+| Equaliser and PEQ in USB DAC mode, auto power-off after 12 / 24 / 48 hours | Sonix Player pull requests 141 and 167 | CookieCaptainD | GPL v3 |
+| Glass Now Playing screen and glass control centre (fitted here to the AP80's screen and turned into a skin) | Sonix Player pull requests 159 and 160 | David Charles | GPL v3 |
 | Album grid | [jgancedo/sonix-player](https://github.com/jgancedo/sonix-player) (`feature/album-grid`) | Jaime Gancedo | GPL v3 |
 | Playlists from the card's Playlists folder | [cbec-dev/sonix-player](https://github.com/cbec-dev/sonix-player) (`sd-playlists`) | cbec-dev | GPL v3 |
 | Last.fm QR sign-in, auto sleep timer | [CookieCaptainD/sonix-player](https://github.com/CookieCaptainD/sonix-player) (`feat/lastfm-token-auth`, `feat/issue-41-auto-sleep`) | CookieCaptainD | GPL v3 |

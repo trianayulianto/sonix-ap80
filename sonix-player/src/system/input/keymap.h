@@ -54,6 +54,13 @@ typedef enum {
 // Reads the configuration. Call once at startup, before the key threads start.
 void keymap_init(void);
 
+// For a model whose two skip keys used to be read the wrong way round: once,
+// any choice saved for those two keys (their actions, and a double click set
+// on one of them) moves to the other key, so each physical button keeps doing
+// what its owner set it to. Defaults are left alone and so follow the
+// corrected reading. Call after keymap_init(), before the key threads start.
+void keymap_carry_over_swapped_media_keys(void);
+
 keymap_action_t keymap_get(keymap_button_t button);
 
 // Applies and saves. The change takes effect from the next press: the threads

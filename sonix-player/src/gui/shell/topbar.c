@@ -146,7 +146,9 @@ static void apply_bar_bg_opa(void) {
 	if (!top_bar || over_art || tint_active) {
 		return;
 	}
-	if (bar_transparent) {
+	// Over the glass menu's field of colour a bar of its own colour would be
+	// a strip cut out of it.
+	if (bar_transparent || theme_glass_menu()) {
 		lv_obj_set_style_bg_opa(top_bar, LV_OPA_TRANSP, 0);
 	} else {
 		lv_obj_remove_local_style_prop(top_bar, LV_STYLE_BG_OPA, 0);
@@ -776,6 +778,7 @@ void topbar_set_clock_position(int pos) {
 // hand, which has a light and a dark variant and would otherwise keep the one
 // from before the switch until the next poll.
 static void topbar_refresh_theme(void) {
+	apply_bar_bg_opa();
 	last_battery_percent = -2;
 	last_battery_charging = -1;
 	if (jack_timer) {
