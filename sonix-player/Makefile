@@ -438,7 +438,8 @@ clean:
 TEST_CFLAGS = -O2 -g -Wall -Wextra -I.
 TEST_BINS = build_tests/test_seekpolicy build_tests/test_keymap build_tests/test_hookclicks \
 			build_tests/test_streamsync build_tests/test_streamcache_store \
-			build_tests/test_xmltext
+			build_tests/test_xmltext build_tests/test_streampage_queue \
+			build_tests/test_streampage_prefetch
 
 test: $(TEST_BINS)
 	./build_tests/test_seekpolicy
@@ -447,6 +448,8 @@ test: $(TEST_BINS)
 	./build_tests/test_streamsync
 	./build_tests/test_streamcache_store
 	./build_tests/test_xmltext
+	./build_tests/test_streampage_queue
+	./build_tests/test_streampage_prefetch
 	python3 ../scripts/check_languages.py
 
 # The headers are prerequisites so that editing one rebuilds the test, but they
@@ -478,6 +481,18 @@ build_tests/test_xmltext: tests/test_xmltext.c src/system/streaming/xmltext.c \
 						 src/system/streaming/xmltext.h
 	@mkdir -p build_tests
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
+
+build_tests/test_streampage_queue: tests/test_streampage_queue.c \
+								 src/gui/streaming/streampage_queue.c \
+								 src/gui/streaming/streampage_queue.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
+
+build_tests/test_streampage_prefetch: tests/test_streampage_prefetch.c \
+								   src/gui/streaming/streampage_prefetch.c \
+								   src/gui/streaming/streampage_prefetch.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -pthread -o $@ $(filter %.c,$^)
 
 build_tests/test_streamcache_store: tests/test_streamcache_store.c \
 								 src/system/streaming/streamcache_store.c \

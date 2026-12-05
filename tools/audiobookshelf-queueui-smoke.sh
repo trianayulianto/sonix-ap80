@@ -31,6 +31,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PLAYER="$ROOT/sonix-player"
+. "$ROOT/tools/lib/host-smoke.sh"
 WORK="${SONIX_ABS_QUEUEUI_DIR:-$ROOT/build/audiobookshelf-queueui}"
 RUN="$WORK/run"
 SD="$WORK/sd"
@@ -124,8 +125,7 @@ mkdir -p "$RUN/usr/resource" "$WORK/media" "$SD"
 
 if [[ ${SONIX_SMOKE_SKIP_BUILD:-0} != 1 ]]; then make -C "$PLAYER" host -j2; fi
 [[ -x "$PLAYER/sonix_player_host" ]] || fail "host binary is missing"
-cp "$PLAYER/sonix_player_host" "$RUN/"
-cp -a "$ROOT/sonix-packer/assets/R1/usr/resource/." "$RUN/usr/resource/"
+host_smoke_copy_player "$ROOT" "$PLAYER" "$RUN"
 
 # §14.6: this queue flow is pinned to the legacy real-media fixture (the
 # "mock-book" item serves the real part1/part2 bytes, host-smoke shape). The
@@ -146,16 +146,6 @@ cleanup() {
 	done
 }
 trap cleanup EXIT INT TERM
-
-wait_for() {
-	local description=$1 attempts=$2
-	shift 2
-	for ((i = 0; i < attempts; i++)); do
-		if "$@"; then return 0; fi
-		sleep 0.1
-	done
-	fail "timed out waiting for $description"
-}
 
 click() {
 	xdotool mousemove --window "$WINDOW" "$1" "$2" click 1
@@ -179,7 +169,7 @@ libraries_requests() {
 enter_abs_libraries() {
 	local base
 	base=$(libraries_requests)
-	click 124 660 0.4                   # the Audiobookshelf tile from the Streaming grid
+	click 354 668 0.4                   # the Audiobookshelf tile from the Streaming grid
 	for ((i = 0; i < 100; i++)); do
 		[[ "$(libraries_requests)" -gt "$base" ]] && break
 		sleep 0.1
@@ -285,11 +275,7 @@ pcm.!default { type null }
 ctl.!default { type hw card 0 }
 EOF
 
-Xvfb -nolisten unix -listen tcp -ac -displayfd 3 -screen 0 600x900x24 \
-	>"$WORK/xvfb.stdout" 2>"$WORK/xvfb.log" 3>"$WORK/x-display" &
-XVFB_PID=$!
-wait_for "Xvfb" 50 test -s "$WORK/x-display"
-export DISPLAY="localhost:$(cat "$WORK/x-display")"
+host_smoke_start_xvfb "$WORK" "$WORK/x-display"
 
 (
 	cd "$RUN"
@@ -299,13 +285,9 @@ export DISPLAY="localhost:$(cat "$WORK/x-display")"
 		./sonix_player_host >"$WORK/player.stdout" 2>&1
 ) &
 PLAYER_PID=$!
-for ((i = 0; i < 100; i++)); do
-	WINDOW=$(xdotool search --onlyvisible --pid "$PLAYER_PID" 2>/dev/null | head -n 1 || true)
-	[[ -n "$WINDOW" ]] && break
-	sleep 0.1
-done
+WINDOW=$(host_smoke_wait_window "$PLAYER_PID")
 [[ -n "$WINDOW" ]] || fail "the simulator window did not appear"
-sleep 1
+host_smoke_wait_home "$WORK/player.log"
 
 # ------------- P0: the Downloads row opens an empty queue ---------------
 click 356 160 1                     # Home -> Streaming

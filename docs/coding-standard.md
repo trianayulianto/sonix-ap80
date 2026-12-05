@@ -20,9 +20,11 @@ The conventions the player already follows, plus the rules the
 - Target: **750 lines per hand-written C file**.
 - Exceptions are limited to generated or vendored code (`icons.c`,
   `sqlite3*`, `dr_*`, `stb_*`, `lvgl/`, `gb/core/`) and the entries recorded in
-  `tmp/refactor-noble-ridge-22/plan.md`.
+  `tmp/refactor-noble-ridge-22/plan.md` and
+  `tmp/refactor-crisp-wave-48/plan.md`.
 - A file that grows past the target is split by responsibility, not by line
-  number: store, fetch, DASH, sidecar, rows, search, login, settings.
+  number: store, fetch, DASH, sidecar, rows, search, queue watch, prefetch,
+  login, settings.
 - Do not split a file into include fragments (`*_partN.h`) just to satisfy the
   750-line limit. Split by responsibility behind a real interface; if the
   boundary needs an ops rewrite, do the rewrite or record the file as an
@@ -30,7 +32,8 @@ The conventions the player already follows, plus the rules the
 
 ## Sharing code between providers
 
-When Qobuz, Tidal, YouTube Music or podcasts repeat the same body:
+When Qobuz, Tidal, YouTube Music or podcasts repeat the same body (the rule of
+three, not the rule of two):
 
 1. Put the shared mechanism in a module with a small `*_ops_t` (function
    pointers + a label) and a per-provider instance.
@@ -42,6 +45,17 @@ When Qobuz, Tidal, YouTube Music or podcasts repeat the same body:
    struct layout beyond the ops it was given.
 4. Behavior is part of the contract: byte-identical downloads, identical cache
    paths and sidecars, identical translation keys and toasts.
+
+The landed provider boundaries:
+
+- `streampage_search` — field, clear button, keyboard, open/clear/focus. The
+  page keeps its title key, job enum, kind mapping and pill geometry.
+- `streampage_queue` — one queue-watchdog tick. The page supplies playlist and
+  cache ops; protection and the requested track are separate questions.
+- `streampage_prefetch` — lazy worker start, wake, retry and completion. The
+  page keeps typed lookup/copy, URL/manifest resolution and its own cache.
+- Art, busy and rows stay in `streampage_art`, `streampage_busy` and
+  `streampage_rows`.
 
 ## Tests
 

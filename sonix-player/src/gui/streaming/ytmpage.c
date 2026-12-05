@@ -3,6 +3,9 @@
 #include "streampage_art.h"
 #include "streampage_rows.h"
 #include "streampage_busy.h"
+#include "streampage_search.h"
+#include "streampage_queue.h"
+#include "streampage_prefetch.h"
 #include "src/gui/shell/scrolltext.h"
 
 #include <errno.h>
@@ -68,7 +71,6 @@
 static lv_obj_t *login_screen;
 lv_obj_t *ytm_list_screen;
 #define list_screen ytm_list_screen
-static lv_obj_t *search_screen;
 
 // Global rather than behind a function: the Streaming grid wants the address
 // of the variable (grid_entry_t.target), as for every other page.
@@ -688,11 +690,6 @@ static void job_done_cb(void *user) {
 // note.
 // ---------------------------------------------------------------------------
 
-// How many tracks to prefetch. Two and not four: a hi-res track runs to about
-// a hundred and ninety megabytes, and four ahead fills the cache (and the
-// card) for a queue nobody may listen to.
-#define PREFETCH_AHEAD 2
-
 // The network is slower than the track and a chunk has to arrive before
 // playback starts; say so instead of leaving the screen frozen. A transient
 // popup, not a blocking veil.
@@ -900,51 +897,114 @@ static void play_started_async(void *user) {
 // fetching is still wanted.
 // ---------------------------------------------------------------------------
 
-static pthread_mutex_t prefetch_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t prefetch_ready = PTHREAD_COND_INITIALIZER;
-
-// Which queued track to download now, as a YouTube Music track id; 0 = nothing to do.
-// Written by the queue watchdog on the GUI thread, the only one that knows
-// where playback is and which files already exist.
-//
-// An id, not a position: with shuffle on the play queue has its own order, and
-// position N of the queue is not position N of the list it came from. An id
-// always names the same track in any order.
-static long prefetch_want_id;
-static bool prefetch_started;
-
-// The last track that failed to download and when it was tried: wait a moment
-// before going at the same id again.
-static long prefetch_failed_id;
-static uint32_t prefetch_failed_ms;
-#define PREFETCH_RETRY_MS 4000
-
-static void *prefetch_main(void *arg);
+static streampage_prefetch_t prefetch;
 
 // Whether a download is still worth doing is decided by looking the track up in
 // queued_tracks, not by comparing job serials: the serial is bumped by every job
 // on this page, browsing included, so it says nothing about what is playing.
-
-static void prefetch_submit(int index) {
-	(void)index;
-	pthread_mutex_lock(&prefetch_lock);
-
-	if (!prefetch_started) {
-		pthread_t thread;
-		if (pthread_create(&thread, NULL, prefetch_main, NULL) == 0) {
-			pthread_detach(thread);
-			prefetch_started = true;
-		}
-	}
-	pthread_cond_broadcast(&prefetch_ready);
-	pthread_mutex_unlock(&prefetch_lock);
-}
 
 // The whole queued list: used by the prefetch thread, and used for on-demand
 // fetches -- when playback reaches a track that has not downloaded yet, this
 // is where to find what to ask YouTube Music for.
 static ytm_track_t queued_tracks[YTM_MAX_HELD];
 static int queued_count;
+
+// The row copied for the prefetch worker before it waits for the download slot.
+static ytm_track_t prefetch_track;
+
+static bool prepare_track(const ytm_track_t *track, char *path, size_t size);
+
+static bool pf_take(void *user, long id) {
+	(void)user;
+	int index = -1;
+	for (int i = 0; i < queued_count && index < 0; i++) {
+		if (queued_tracks[i].id == id) {
+			index = i;
+		}
+	}
+	if (index < 0) {
+		return false;
+	}
+	prefetch_track = queued_tracks[index];
+	return true;
+}
+
+static void pf_wait_idle(void *user) {
+	(void)user;
+	ytmcache_wait_idle();
+}
+
+static streampage_prefetch_result_t pf_prepare(void *user, long id) {
+	(void)user;
+	(void)id;
+	char path[512];
+	return prepare_track(&prefetch_track, path, sizeof(path)) ? STREAMPAGE_PREFETCH_OK : STREAMPAGE_PREFETCH_FAILED;
+}
+
+static bool pf_downloading(void *user, long id) {
+	(void)user;
+	return ytmcache_downloading_id() == id;
+}
+
+static void pf_abandon(void *user) {
+	(void)user;
+	ytmcache_abandon_all();
+}
+
+static void pf_post_resume(void *user) {
+	(void)user;
+	gui_post(resume_if_waiting_async, NULL);
+}
+
+static void pf_log_not_found(void *user, long id) {
+	(void)user;
+	fprintf(stderr, "ytm: %ld is not in the list we know, not downloading it\n", id);
+}
+
+static void pf_log_failed(void *user, long id) {
+	(void)user;
+	fprintf(stderr, "ytm: %ld does not download: %s\n", id, ytmcache_last_error());
+}
+
+static void pf_log_stale(void *user, long id) {
+	(void)user;
+	fprintf(stderr, "ytm: %ld had started but is no longer needed, dropping it\n", id);
+}
+
+static void pf_begin(void *user) {
+	(void)user;
+	thread_be_background("ytm prefetch");
+}
+
+static uint32_t pf_tick(void *user) {
+	(void)user;
+	return lv_tick_get();
+}
+
+static void pf_retry_pause(void *user) {
+	(void)user;
+	usleep(300 * 1000);
+}
+
+static const streampage_prefetch_ops_t PREFETCH_OPS = {
+	.take = pf_take,
+	.wait_idle = pf_wait_idle,
+	.prepare = pf_prepare,
+	.downloading = pf_downloading,
+	.abandon = pf_abandon,
+	.post_resume = pf_post_resume,
+	.log_not_found = pf_log_not_found,
+	.log_failed = pf_log_failed,
+	.log_stale = pf_log_stale,
+	.begin = pf_begin,
+	.tick = pf_tick,
+	.retry_pause = pf_retry_pause,
+};
+
+static void prefetch_submit(int index) {
+	(void)index;
+	streampage_prefetch_submit(&prefetch);
+}
 
 // The track needed right now -- prev was pressed, or the queue reached one
 // that was never prefetched.
@@ -984,10 +1044,8 @@ static void prefetch_urgent(const char *wanted_path) {
 
 	ytmcache_set_network_wanted(true);
 
-	pthread_mutex_lock(&prefetch_lock);
-	prefetch_want_id = wanted;
-	pthread_cond_broadcast(&prefetch_ready);
-	pthread_mutex_unlock(&prefetch_lock);
+	streampage_prefetch_want(&prefetch, wanted);
+	streampage_prefetch_wake(&prefetch);
 }
 
 // Prefetch of one list track while another plays: manifest, download, and the
@@ -1013,9 +1071,7 @@ static bool prepare_track(const ytm_track_t *track, char *path, size_t size) {
 	// track. A download that starts after that abandon can no longer be
 	// stopped: it holds the single slot for a whole file, and the track the
 	// user is looking at waits its turn.
-	pthread_mutex_lock(&prefetch_lock);
-	bool superseded = prefetch_want_id != 0 && prefetch_want_id != track->id;
-	pthread_mutex_unlock(&prefetch_lock);
+	bool superseded = streampage_prefetch_superseded(&prefetch, track->id);
 	if (superseded) {
 		fprintf(stderr, "ytm: %ld no longer needed, not even starting it\n", track->id);
 		free(stream);
@@ -1189,204 +1245,104 @@ static void do_play(int index) { do_play_list(result_tracks, result_count, index
 
 // ---------------------------------------------------------------------------
 
-// The queue watchdog, once a second on the GUI thread.
-//
-// It does two things, both of which need to know where playback is -- which
-// cannot be asked from another thread, because the queue belongs to the GUI.
-//
-//   1. tells the cache which files it must not discard (the ones still to
-//      play): a fully downloaded track is no longer protected by growfile, and
-//      deleting it while queued stops playback halfway through an album;
-//   2. tells the prefetch thread which track to download now: the first
-//      missing one between the playing track and the two after it.
-static void queue_watch_cb(lv_timer_t *timer) {
-	(void)timer;
-	// A queue that is a library list holds no cache files, and walking it here
-	// would be a database read per entry, once a second, for nothing. The
-	// bookkeeping below still has to run: something was very likely being
-	// waited for when the user started that list, and the flag keeping Wi-Fi
-	// awake is only ever lowered here.
-	bool library_queue = playlist_is_library_backed();
-	if (library_queue) {
-		ytmcache_set_protected(NULL, 0);
-		waiting_for_track = false;
-	}
+// ---------------------------------------------------------------------------
+// the queue watchdog
+// ---------------------------------------------------------------------------
 
-	// Nothing further is asked of the network while the Wi-Fi transfer is on:
-	// the track would land on a card a server outside this process is writing,
-	// and the wait it feeds is a wait to start playing, which is what
-	// switching the transfer on put a stop to. The queued files stay protected
-	// below either way -- they are still the queue.
-	bool transfer_on = wifitransfer_get_enabled();
-	if (transfer_on) {
-		waiting_for_track = false;
-	}
-
-	int count = playlist_count();
-	int current = playlist_current_index();
-
-	static char queued[YTMCACHE_PROTECTED_MAX][512];
-	static const char *queued_ptr[YTMCACHE_PROTECTED_MAX];
-	int protect = 0;
-	for (int i = current; !library_queue && i >= 0 && i < count && protect < YTMCACHE_PROTECTED_MAX; i++) {
-		if (playlist_path_at(i, queued[protect], sizeof(queued[0]))) {
-			queued_ptr[protect] = queued[protect];
-			protect++;
-		}
-	}
-	if (!library_queue) {
-		ytmcache_set_protected(queued_ptr, protect);
-	}
-
-	// The first missing one in the window, `current` included: if that is the
-	// missing one, it is what playback is waiting for.
-	//
-	// The id is read from the path the queue gives for that position -- the
-	// queue is what knows its own order, shuffle included. `queued_tracks[i]`
-	// for the same `i` can be an entirely different track.
-	long want_id = 0;
-	if (!library_queue && !transfer_on && current >= 0 && queued_count > 0) {
-		for (int i = current; i <= current + PREFETCH_AHEAD && i < count && want_id == 0; i++) {
-			char path[512];
-			if (!playlist_path_at(i, path, sizeof(path)) || !ytmcache_owns(path)) {
-				continue;
-			}
-			long id = ytmcache_track_id(path);
-			if (id != 0 && !ytmcache_find(id, NULL, 0)) {
-				want_id = id;
-			}
-		}
-	}
-
-	pthread_mutex_lock(&prefetch_lock);
-	if (want_id != prefetch_want_id) {
-		prefetch_want_id = want_id;
-		pthread_cond_broadcast(&prefetch_ready);
-	}
-	pthread_mutex_unlock(&prefetch_lock);
-
-	// The flag that keeps the Wi-Fi awake is recomputed here, the only place
-	// that reconsiders it in full. Whoever raises it (prefetch_urgent,
-	// ytmpage_prepare_track) does so immediately to avoid a gap; lowering it
-	// is this pass's job.
-	//
-	// The waiting flag only holds while the track the queue waits for is a
-	// YouTube Music one. Once the queue moves to another file -- a local track, or a
-	// Qobuz one -- "waiting" describes nothing: left raised it keeps the radio
-	// awake forever and, when a YouTube Music download finishes, restarts a track
-	// nobody is listening to any more.
-	//
-	// The queue is what is asked, not device_state_get().current_file:
-	// audio_stop() leaves the previous track's path in current_file, so right
-	// after device_state_stop() -- exactly when the wait begins -- current_file
-	// still names the earlier file. The queue already points at the new track.
-	if (waiting_for_track) {
-		int index = playlist_current_index();
-		char wanted[512];
-		if (index >= 0 && playlist_path_at(index, wanted, sizeof(wanted)) && !ytmcache_owns(wanted)) {
-			waiting_for_track = false;
-		}
-	}
-
-	ytmcache_set_network_wanted(want_id != 0 || waiting_for_track);
+static bool qwatch_library_backed(void *user) {
+	(void)user;
+	return playlist_is_library_backed();
 }
 
-static void *prefetch_main(void *arg) {
-	(void)arg;
-	thread_be_background("ytm prefetch");
+static int qwatch_count(void *user) {
+	(void)user;
+	return playlist_count();
+}
 
-	for (;;) {
-		pthread_mutex_lock(&prefetch_lock);
-		while (prefetch_want_id == 0) {
-			pthread_cond_wait(&prefetch_ready, &prefetch_lock);
-		}
-		long id = prefetch_want_id;
-		pthread_mutex_unlock(&prefetch_lock);
+static int qwatch_current(void *user) {
+	(void)user;
+	return playlist_current_index();
+}
 
-		// A track that just failed is not retried at once: the watchdog would
-		// requeue it every second, hammering YouTube Music sixty times a minute for the
-		// same answer.
-		if (id == prefetch_failed_id && lv_tick_get() - prefetch_failed_ms < PREFETCH_RETRY_MS) {
-			usleep(300 * 1000);
-			continue;
-		}
+static bool qwatch_path_at(void *user, int index, char *out, size_t size) {
+	(void)user;
+	return playlist_path_at(index, out, size);
+}
 
-		// From id to track: the data (title, duration, cover) is looked up by
-		// searching the queued list, never by trusting a position.
-		int index = -1;
-		for (int i = 0; i < queued_count && index < 0; i++) {
-			if (queued_tracks[i].id == id) {
-				index = i;
-			}
-		}
+static bool qwatch_transfer_on(void *user) {
+	(void)user;
+	return wifitransfer_get_enabled();
+}
 
-		if (index < 0) {
-			// Not in the queue being played: wait for the watchdog to
-			// recompute rather than download for the previous queue.
-			fprintf(stderr, "ytm: %ld is not in the list we know, not downloading it\n", id);
-			prefetch_failed_id = id;
-			prefetch_failed_ms = lv_tick_get();
-			pthread_mutex_lock(&prefetch_lock);
-			if (prefetch_want_id == id) {
-				prefetch_want_id = 0;
-			}
-			pthread_mutex_unlock(&prefetch_lock);
-			continue;
-		}
+static bool qwatch_have_tracks(void *user) {
+	(void)user;
+	return queued_count > 0;
+}
 
-		ytm_track_t track = queued_tracks[index];
-		ytmcache_wait_idle();
+static void qwatch_set_protected(void *user, const char *const *paths, int count) {
+	(void)user;
+	ytmcache_set_protected(paths, count);
+}
 
-		// The request may have changed while waiting for a turn: prev is
-		// pressed and another track is needed. Without this check the one
-		// chosen before the wait would download, and whoever pressed would wait
-		// a whole extra track.
-		pthread_mutex_lock(&prefetch_lock);
-		bool moved_on = prefetch_want_id != id;
-		pthread_mutex_unlock(&prefetch_lock);
-		if (moved_on) {
-			continue;
-		}
+static bool qwatch_owns(void *user, const char *path) {
+	(void)user;
+	return ytmcache_owns(path);
+}
 
-		char next_path[512];
-		bool ok = prepare_track(&track, next_path, sizeof(next_path));
-		if (!ok) {
-			fprintf(stderr, "ytm: %ld does not download: %s\n", track.id, ytmcache_last_error());
-			prefetch_failed_id = id;
-			prefetch_failed_ms = lv_tick_get();
-		} else if (prefetch_failed_id == id) {
-			prefetch_failed_id = 0;
-		}
+static long qwatch_track_id(void *user, const char *path) {
+	(void)user;
+	return ytmcache_track_id(path);
+}
 
-		// Either way this request is done: the watchdog recomputes on its next
-		// pass. Without this, a track that will not download would keep the
-		// thread retrying the same one forever.
-		pthread_mutex_lock(&prefetch_lock);
-		if (prefetch_want_id == id) {
-			prefetch_want_id = 0;
-		}
-		bool superseded = prefetch_want_id != 0 && prefetch_want_id != id;
-		pthread_mutex_unlock(&prefetch_lock);
+static bool qwatch_cached(void *user, long id) {
+	(void)user;
+	return ytmcache_find(id, NULL, 0);
+}
 
-		// Belt and braces: if the request changed while the download was
-		// already starting (the abandon passed an instant earlier and missed
-		// it), what was just started is a zombie nobody else will stop. It is
-		// stopped here, the only place that knows it exists.
-		if (ok && superseded && ytmcache_downloading_id() == id) {
-			fprintf(stderr, "ytm: %ld had started but is no longer needed, dropping it\n", id);
-			// Only YouTube Music's, not everyone's: this is not a user request but
-			// cleanup of a YouTube Music download that started and is no longer
-			// needed. Abandoning everything here would also discard the
-			// track another service is downloading to play right now.
-			ytmcache_abandon_all();
-		}
+static bool qwatch_waiting(void *user) {
+	(void)user;
+	return waiting_for_track;
+}
 
-		if (ok && !superseded) {
-			// If playback was waiting for exactly this, it can resume now.
-			gui_post(resume_if_waiting_async, NULL);
-		}
-	}
-	return NULL;
+static void qwatch_set_waiting(void *user, bool waiting) {
+	(void)user;
+	waiting_for_track = waiting;
+}
+
+static void qwatch_set_want_id(void *user, long id) {
+	(void)user;
+	streampage_prefetch_want(&prefetch, id);
+}
+
+static void qwatch_set_network_wanted(void *user, bool wanted) {
+	(void)user;
+	ytmcache_set_network_wanted(wanted);
+}
+
+static const streampage_queue_ops_t QUEUE_OPS = {
+	.library_backed = qwatch_library_backed,
+	.count = qwatch_count,
+	.current = qwatch_current,
+	.path_at = qwatch_path_at,
+	.transfer_on = qwatch_transfer_on,
+	.have_tracks = qwatch_have_tracks,
+	.set_protected = qwatch_set_protected,
+	.owns = qwatch_owns,
+	.track_id = qwatch_track_id,
+	.cached = qwatch_cached,
+	.waiting = qwatch_waiting,
+	.set_waiting = qwatch_set_waiting,
+	.set_want_id = qwatch_set_want_id,
+	.set_network_wanted = qwatch_set_network_wanted,
+};
+
+static streampage_queue_t queue;
+
+// See streampage_queue.h for what the tick decides; the ops above are this
+// page's playlist and cache.
+static void queue_watch_cb(lv_timer_t *timer) {
+	(void)timer;
+	streampage_queue_tick(&queue);
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,62 +1810,53 @@ static void row_clicked_cb(lv_event_t *e) {
 // search
 // ---------------------------------------------------------------------------
 
-static lv_obj_t *search_field;
-static lv_obj_t *search_clear_btn; // the x that empties it
-static keyboard_t *search_keyboard;
-static int search_kind_index; // 0 tracks, 1 albums, 2 artists, 3 playlists
-static lv_obj_t *search_pills[4];
+static streampage_search_t search;
 
-static void paint_search_pills(void) {
-	for (int i = 0; i < 4; i++) {
-		bool on = i == search_kind_index;
-		lv_obj_set_style_bg_color(search_pills[i], on ? theme()->accent : theme()->surface_pressed, 0);
-		lv_obj_set_style_text_color(lv_obj_get_child(search_pills[i], 0), on ? lv_color_white() : theme()->text_primary,
-									0);
-	}
-}
+static void search_theme_refresh(void) { streampage_search_paint_pills(&search); }
 
 static void search_pill_cb(lv_event_t *e) {
-	search_kind_index = (int)(intptr_t)lv_event_get_user_data(e);
-	paint_search_pills();
+	streampage_search_choose_kind(&search, (int)(intptr_t)lv_event_get_user_data(e));
 }
 
-// The x is only visible when there is something to clear.
-static void refresh_search_clear(void) {
-	if (!search_clear_btn) {
-		return;
+static void build_search_pills(streampage_search_t *s, gui_config_t *cfg, int top) {
+	// Four pills in one row, as wide as the panel allows: 140 px each where
+	// there is room (a 480 px panel), a quarter of the width where there is not
+	// (the AP80's 360 px), so the page never has anything to scroll sideways
+	// to. A name too long for its pill scrolls inside it.
+	static const char *const KINDS[] = {"search_tracks_2", "albums", "artists", "playlists"};
+	const int pill_gap = 8;
+	int pill_w = (cfg->screen_width - 2 * cfg->padding - 3 * pill_gap) / 4;
+	if (pill_w > 140) {
+		pill_w = 140;
 	}
-	const char *text = lv_textarea_get_text(search_field);
-	if (text && text[0]) {
-		lv_obj_set_hidden(search_clear_btn, false);
-	} else {
-		lv_obj_set_hidden(search_clear_btn, true);
+	const lv_font_t *pill_font = pill_w < 130 ? &font_ui_18 : &font_ui_20;
+	for (int i = 0; i < 4; i++) {
+		lv_obj_t *pill = lv_btn_create(s->screen);
+		lv_obj_set_size(pill, pill_w, 52);
+		lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
+		lv_obj_set_style_shadow_width(pill, 0, 0);
+		lv_obj_set_style_border_width(pill, 0, 0);
+		lv_obj_set_style_pad_hor(pill, 10, 0);
+		lv_obj_align(pill, LV_ALIGN_TOP_LEFT, cfg->padding + i * (pill_w + pill_gap), top + 78);
+		lv_obj_add_event_cb(pill, search_pill_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+		lv_obj_t *label = lv_label_create(pill);
+		lv_label_set_text(label, tr(KINDS[i]));
+		lv_obj_set_style_text_font(label, pill_font, 0);
+		lv_obj_set_width(label, pill_w - 20);
+		lv_obj_set_height(label, lv_font_get_line_height(pill_font));
+		lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+		scrolltext_auto(label);
+		lv_obj_center(label);
+		s->pills[i] = pill;
 	}
+	lv_obj_set_scroll_dir(s->screen, LV_DIR_VER);
 }
 
-static void search_field_changed_cb(lv_event_t *e) {
-	(void)e;
-	refresh_search_clear();
-}
-
-static void search_clear_cb(lv_event_t *e) {
-	(void)e;
-	lv_textarea_set_text(search_field, "");
-	keyboard_reset(search_keyboard);
-	lv_obj_add_state(search_field, LV_STATE_FOCUSED);
-	lv_obj_send_event(search_field, LV_EVENT_FOCUSED, NULL);
-	refresh_search_clear();
-}
-
-static void search_accept_cb(lv_event_t *e) {
-	(void)e;
-	const char *text = lv_textarea_get_text(search_field);
-	if (!text || !*text) {
-		return;
-	}
-
+static void search_submit(void *user, int kind, const char *text) {
+	(void)user;
 	job_t job = {0};
-	switch (search_kind_index) {
+	switch (kind) {
 	case 1:
 		job.kind = JOB_SEARCH_ALBUMS;
 		break;
@@ -1927,97 +1874,21 @@ static void search_accept_cb(lv_event_t *e) {
 	run(&job, "searching");
 }
 
+static const streampage_search_ops_t SEARCH_OPS = {
+	.title_key = "ytm_search_ytm",
+	.kind_count = 4,
+	.build_pills = build_search_pills,
+	.submit = search_submit,
+	.theme_refresh = search_theme_refresh,
+};
+
 static void open_search_cb(lv_event_t *e) {
 	(void)e;
-	lv_textarea_set_text(search_field, "");
-	keyboard_reset(search_keyboard);
-	lv_obj_add_state(search_field, LV_STATE_FOCUSED);
-	lv_obj_send_event(search_field, LV_EVENT_FOCUSED, NULL);
-	refresh_search_clear();
-	switch_screen(search_screen);
+	streampage_search_open(&search);
 }
 
 static void build_search_page(gui_config_t *cfg) {
-	search_screen = lv_obj_create(NULL);
-	lv_obj_add_style(search_screen, &theme_style_screen, 0);
-
-	settingsrow_title(search_screen, cfg, "ytm_search_ytm");
-	int top = settingsrow_content_top(cfg);
-
-	search_field = lv_textarea_create(search_screen);
-	lv_textarea_set_one_line(search_field, true);
-	lv_textarea_set_placeholder_text(search_field, tr("artist_album_or_track"));
-	lv_obj_set_size(search_field, cfg->screen_width - 2 * cfg->padding, 62);
-	lv_obj_set_scrollbar_mode(search_field, LV_SCROLLBAR_MODE_OFF);
-	lv_obj_align(search_field, LV_ALIGN_TOP_LEFT, cfg->padding, top);
-	lv_obj_add_style(search_field, &theme_style_card, 0);
-	lv_obj_set_style_radius(search_field, 12, 0);
-	lv_obj_set_style_border_width(search_field, 0, 0);
-	lv_obj_set_style_shadow_width(search_field, 0, 0);
-	lv_obj_set_style_pad_all(search_field, 14, 0);
-	lv_obj_set_style_text_font(search_field, &font_ui_24, 0);
-	keyboard_style_caret(search_field);
-	lv_obj_add_event_cb(search_field, search_field_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
-
-	// The x on the right edge of the field, as in local search: clears the
-	// query with one tap. Hidden while the field is empty.
-	search_clear_btn = lv_btn_create(search_screen);
-	lv_obj_set_size(search_clear_btn, 56, 56);
-	lv_obj_align(search_clear_btn, LV_ALIGN_TOP_RIGHT, -cfg->padding - 4, top + (62 - 56) / 2);
-	lv_obj_set_style_bg_opa(search_clear_btn, LV_OPA_TRANSP, 0);
-	lv_obj_set_style_shadow_width(search_clear_btn, 0, 0);
-	lv_obj_set_style_border_width(search_clear_btn, 0, 0);
-	lv_obj_set_style_pad_all(search_clear_btn, 0, 0);
-	lv_obj_set_hidden(search_clear_btn, true);
-	lv_obj_add_event_cb(search_clear_btn, search_clear_cb, LV_EVENT_CLICKED, NULL);
-
-	lv_obj_t *search_clear_icon = lv_image_create(search_clear_btn);
-	lv_image_set_src(search_clear_icon, &icon_clear);
-	lv_obj_add_style(search_clear_icon, &theme_style_icon, 0);
-	lv_obj_set_style_image_opa(search_clear_icon, LV_OPA_70, 0);
-	lv_obj_center(search_clear_icon);
-
-	// Room for it, so a long query does not run underneath.
-	lv_obj_set_style_pad_right(search_field, 60, 0);
-
-	// Four pills in one row, as wide as the panel allows: 140 px each where
-	// there is room (a 480 px panel), a quarter of the width where there is not
-	// (the AP80's 360 px), so the page never has anything to scroll sideways
-	// to. A name too long for its pill scrolls inside it.
-	static const char *const KINDS[] = {"search_tracks_2", "albums", "artists", "playlists"};
-	const int pill_gap = 8;
-	int pill_w = (cfg->screen_width - 2 * cfg->padding - 3 * pill_gap) / 4;
-	if (pill_w > 140) {
-		pill_w = 140;
-	}
-	const lv_font_t *pill_font = pill_w < 130 ? &font_ui_18 : &font_ui_20;
-	for (int i = 0; i < 4; i++) {
-		lv_obj_t *pill = lv_btn_create(search_screen);
-		lv_obj_set_size(pill, pill_w, 52);
-		lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
-		lv_obj_set_style_shadow_width(pill, 0, 0);
-		lv_obj_set_style_border_width(pill, 0, 0);
-		lv_obj_set_style_pad_hor(pill, 10, 0);
-		lv_obj_align(pill, LV_ALIGN_TOP_LEFT, cfg->padding + i * (pill_w + pill_gap), top + 78);
-		lv_obj_add_event_cb(pill, search_pill_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-
-		lv_obj_t *label = lv_label_create(pill);
-		lv_label_set_text(label, tr(KINDS[i]));
-		lv_obj_set_style_text_font(label, pill_font, 0);
-		lv_obj_set_width(label, pill_w - 20);
-		lv_obj_set_height(label, lv_font_get_line_height(pill_font));
-		lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
-		scrolltext_auto(label);
-		lv_obj_center(label);
-		search_pills[i] = pill;
-	}
-	lv_obj_set_scroll_dir(search_screen, LV_DIR_VER);
-	paint_search_pills();
-
-	search_keyboard = keyboard_create(search_screen, cfg->screen_width, 316, search_field, NULL, "ok",
-									  search_accept_cb, NULL);
-	switcher_attach_back_gesture(search_screen);
-	theme_register_refresh(paint_search_pills);
+	streampage_search_build(&search, cfg, &SEARCH_OPS);
 }
 
 // ---------------------------------------------------------------------------
@@ -2746,6 +2617,8 @@ void ytmpage_init(gui_config_t *cfg) {
 
 	// The queue watchdog: tells the prefetch thread how far the ready tracks
 	// reach. One second is enough -- these are tracks, not frames.
+	streampage_prefetch_init(&prefetch, &PREFETCH_OPS);
+	streampage_queue_init(&queue, &QUEUE_OPS);
 	lv_timer_create(queue_watch_cb, 1000, NULL);
 	streampage_art_init(&art);
 	qobuzart_set_root(storage_sd_root());

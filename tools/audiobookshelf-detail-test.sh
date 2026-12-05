@@ -61,8 +61,11 @@ done
 	fail "§9.4: the authenticated cover unit is missing"
 # §9.4 ownership rows for wave 2: slot 108 exists for the detail and the slot
 # table grew to 109.
-grep -q "COVERLOADER_SLOTS 109" "$PLAYER/src/gui/nowplaying/coverloader.h" ||
-	fail "§9.4: the detail slot never raised COVERLOADER_SLOTS to 109"
+# Later waves added more slots, so check the pool is still large enough for the
+# detail's slot rather than pinning the total to the number it had in wave 2.
+SLOTS=$(sed -n 's/^#define COVERLOADER_SLOTS \([0-9][0-9]*\)$/\1/p' "$PLAYER/src/gui/nowplaying/coverloader.h")
+[[ -n "$SLOTS" && "$SLOTS" -ge 109 ]] ||
+	fail "§9.4: the detail slot never raised COVERLOADER_SLOTS to at least 109"
 grep -q "define COVERLOADER_ABS_DETAIL 108" "$PLAYER/src/gui/nowplaying/coverloader.h" ||
 	fail "§9.4: the detail slot number is missing from coverloader.h"
 # qobuzart stays unauthenticated, per §9.4: no ABS integration, no token/ABS

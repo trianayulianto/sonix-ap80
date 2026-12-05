@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PLAYER="$ROOT/sonix-player"
+. "$ROOT/tools/lib/host-smoke.sh"
 WORK="${SONIX_ABS_SMOKE_DIR:-$ROOT/build/audiobookshelf-host-smoke}"
 RUN="$WORK/run"
 SD="$WORK/sd"
@@ -47,16 +48,6 @@ cleanup() {
 	done
 }
 trap cleanup EXIT INT TERM
-
-wait_for() {
-	local description=$1 attempts=$2
-	shift 2
-	for ((i = 0; i < attempts; i++)); do
-		if "$@"; then return 0; fi
-		sleep 0.1
-	done
-	fail "timed out waiting for $description"
-}
 
 resume_ready() {
 	[[ -f "$DB" ]] || return 1
@@ -128,8 +119,7 @@ mkdir -p "$RUN/usr/resource" "$WORK/media" "$SD"
 
 if [[ ${SONIX_SMOKE_SKIP_BUILD:-0} != 1 ]]; then make -C "$PLAYER" host -j2; fi
 [[ -x "$PLAYER/sonix_player_host" ]] || fail "host binary is missing"
-cp "$PLAYER/sonix_player_host" "$RUN/"
-cp -a "$ROOT/sonix-packer/assets/R1/usr/resource/." "$RUN/usr/resource/"
+host_smoke_copy_player "$ROOT" "$PLAYER" "$RUN"
 
 ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=10" -ac 1 -b:a 64k "$WORK/media/part1.mp3"
 ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=550:duration=10" -ac 1 -b:a 64k "$WORK/media/part2.mp3"
@@ -199,11 +189,7 @@ ctl.!default { type hw card 0 }
 EOF
 
 DISPLAY_FILE="$WORK/x-display"
-Xvfb -nolisten unix -listen tcp -ac -displayfd 3 -screen 0 600x900x24 \
-	>"$WORK/xvfb.stdout" 2>"$WORK/xvfb.log" 3>"$DISPLAY_FILE" &
-XVFB_PID=$!
-wait_for "Xvfb" 50 test -s "$DISPLAY_FILE"
-export DISPLAY="localhost:$(cat "$DISPLAY_FILE")"
+host_smoke_start_xvfb "$WORK" "$DISPLAY_FILE"
 
 (
 	cd "$RUN"
@@ -212,13 +198,9 @@ export DISPLAY="localhost:$(cat "$DISPLAY_FILE")"
 		./sonix_player_host >"$WORK/player.stdout" 2>&1
 ) &
 PLAYER_PID=$!
-for ((i = 0; i < 100; i++)); do
-	WINDOW=$(xdotool search --onlyvisible --pid "$PLAYER_PID" 2>/dev/null | head -n 1 || true)
-	[[ -n "$WINDOW" ]] && break
-	sleep 0.1
-done
+WINDOW=$(host_smoke_wait_window "$PLAYER_PID")
 [[ -n "$WINDOW" ]] || fail "the simulator window did not appear"
-sleep 1
+host_smoke_wait_home "$WORK/player.log"
 
 # §14.3: the layout stays the R1 panel shape in both text modes, and the fonts
 # module runs the mode the config asked for -- large text re-points the whole
@@ -257,7 +239,7 @@ if [[ "$EXISTING" == 1 ]]; then
 fi
 
 click 356 160 1       # Home -> Streaming (upstream 1.3.0 home layout)
-click 124 704 2       # Streaming -> Audiobookshelf (fifth tile, bottom left)
+click 354 668 2       # Streaming -> Audiobookshelf (bottom-right tile)
 click 280 419 2       # library (one row below the new Downloads row)
 # §10.2 toolbar: Search / Sort / Filter. Authors and Series live inside the
 # Filter page now; the group values keep their rows (first row centre y=200).

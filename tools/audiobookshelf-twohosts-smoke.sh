@@ -24,6 +24,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PLAYER="$ROOT/sonix-player"
+. "$ROOT/tools/lib/host-smoke.sh"
 WORK="${SONIX_ABS_TWOHOST_DIR:-$ROOT/build/audiobookshelf-twohosts-smoke}"
 RUN="$WORK/run"
 SD="$WORK/sd"
@@ -56,16 +57,6 @@ cleanup() {
 	done
 }
 trap cleanup EXIT INT TERM
-
-wait_for() {
-	local description=$1 attempts=$2
-	shift 2
-	for ((i = 0; i < attempts; i++)); do
-		if "$@"; then return 0; fi
-		sleep 0.1
-	done
-	fail "timed out waiting for $description"
-}
 
 click() {
 	xdotool mousemove --window "$WINDOW" "$1" "$2" click 1
@@ -124,13 +115,9 @@ open_book_detail() { # $1 = the active server's <progress-file>.requests
 			./sonix_player_host >"$WORK/$name.stdout" 2>&1
 	) &
 	PLAYER_PID=$!
-	for ((i = 0; i < 100; i++)); do
-		WINDOW=$(xdotool search --onlyvisible --pid "$PLAYER_PID" 2>/dev/null | head -n 1 || true)
-		[[ -n "$WINDOW" ]] && break
-		sleep 0.1
-	done
+	WINDOW=$(host_smoke_wait_window "$PLAYER_PID")
 	[[ -n "$WINDOW" ]] || fail "$name: the simulator window did not appear; see $WORK/$name.stdout"
-	sleep 1
+	host_smoke_wait_home "$WORK/$name.log"
 }
 
 stop_player() {
@@ -185,8 +172,7 @@ ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=0x3584e4:s=64x64" -fram
 
 if [[ ${SONIX_SMOKE_SKIP_BUILD:-0} != 1 ]]; then make -C "$PLAYER" host -j2 >/dev/null; fi
 [[ -x "$PLAYER/sonix_player_host" ]] || fail "host binary is missing"
-cp "$PLAYER/sonix_player_host" "$RUN/"
-cp -a "$ROOT/sonix-packer/assets/R1/usr/resource/." "$RUN/usr/resource/"
+host_smoke_copy_player "$ROOT" "$PLAYER" "$RUN"
 
 # Two independent mock servers serving the same fixture with different tokens:
 # identical libraries, authors, titles, item IDs, and bytes; only origin and
@@ -241,11 +227,7 @@ ctl.!default { type hw card 0 }
 EOF
 
 DISPLAY_FILE="$WORK/x-display"
-Xvfb -nolisten unix -listen tcp -ac -displayfd 3 -screen 0 600x900x24 \
-	>"$WORK/xvfb.stdout" 2>"$WORK/xvfb.log" 3>"$DISPLAY_FILE" &
-XVFB_PID=$!
-wait_for "Xvfb" 50 test -s "$DISPLAY_FILE"
-export DISPLAY="localhost:$(cat "$DISPLAY_FILE")"
+host_smoke_start_xvfb "$WORK" "$DISPLAY_FILE"
 
 # ---------------------------------------------------------------------------
 # Phase A: download the book under the profile-A identity.
@@ -253,7 +235,7 @@ export DISPLAY="localhost:$(cat "$DISPLAY_FILE")"
 start_player player-a
 
 click 356 160 1       # Home -> Streaming
-click 124 704 2       # Streaming -> Audiobookshelf (bottom-left tile)
+click 354 668 2       # Streaming -> Audiobookshelf (bottom-right tile)
 click 280 419 2       # library (one row below the Downloads row)
 click 390 180 2       # Filter toolbar (§10.2: authors live under Filter now)
 click 240 200 2       # Authors kind
@@ -285,7 +267,7 @@ wait_for "phase-B local row" 100 abs_row_indexed
 # item must NOT resume the local server-A copy. The link question opens
 # instead; no "play requested" line may reference the A directory at all.
 click 356 160 1       # Home -> Streaming
-click 124 704 2       # Streaming -> Audiobookshelf
+click 354 668 2       # Streaming -> Audiobookshelf
 click 280 419 2       # library (one row below the Downloads row)
 click 390 180 2       # Filter toolbar (§10.2: authors live under Filter now)
 click 240 200 2       # Authors kind
