@@ -76,9 +76,11 @@ bool theme_is_dark(void);
 void theme_toggle(void);
 
 // The accent colour, chosen from a fixed set of presets (Appearance > Accent
-// colour): 0 blue (default), 1 orange, 2 yellow, 3 green, 4 purple, 5 pink.
-// Applies to both dark and light palettes, persists in the config.
-#define THEME_ACCENT_COUNT 6
+// colour). The first THEME_ACCENT_ROW are the circles always on show; the
+// rest open under them on request. Applies to both dark and light palettes,
+// persists in the config as the preset's index.
+#define THEME_ACCENT_ROW 6
+#define THEME_ACCENT_COUNT 36
 lv_color_t theme_accent_preset(int index);
 int theme_get_accent(void);
 bool theme_has_custom_accent(void);
@@ -120,6 +122,9 @@ const char *theme_skin_name(int index);
 // none), for a picker's preview. NULL when there is no such skin.
 const theme_palette_t *theme_skin_palette(int index);
 int theme_get_skin(void);
+// Whether the skin in use brings an accent of its own, which then wins over
+// the one chosen on Appearance.
+bool theme_skin_owns_accent(void);
 void theme_set_skin(int index);
 // Menu wallpaper support (480x800 for HiBy R1, rendered at configurable opacity,
 // scale, and X/Y pan offset).

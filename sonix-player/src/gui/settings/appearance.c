@@ -30,6 +30,11 @@
 lv_obj_t *appearance_screen;
 
 static lv_obj_t *btn_accent[THEME_ACCENT_COUNT]; // the coloured circles
+static lv_obj_t *accent_more_grid;               // the extra circles, hidden until opened
+static lv_obj_t *accent_more_label;
+static lv_obj_t *accent_more_icon;
+static lv_obj_t *accent_card_obj;  // the whole accent card, faded under a skin with its own accent
+static lv_obj_t *accent_skin_note; // says why
 static lv_obj_t *tint_toggle;
 static lv_obj_t *hue_slider;
 static lv_obj_t *hue_val_label;
@@ -509,18 +514,40 @@ static void refresh_accent_buttons(void) {
 	bool has_override = theme_has_custom_accent();
 	bool has_hue = theme_has_custom_hue();
 	int active_accent = theme_get_accent();
+	bool owned = theme_skin_owns_accent();
 	for (int i = 0; i < THEME_ACCENT_COUNT; i++) {
 		if (!btn_accent[i]) {
 			continue;
 		}
 		lv_obj_set_style_bg_color(btn_accent[i], theme_accent_preset(i), 0);
-		if (has_override && !has_hue && i == active_accent) {
+		if (has_override && !has_hue && !owned && i == active_accent) {
 			lv_obj_set_style_border_width(btn_accent[i], 3, 0);
 			lv_obj_set_style_border_color(btn_accent[i], theme()->text_primary, 0);
 			lv_obj_set_style_border_opa(btn_accent[i], LV_OPA_COVER, 0);
 		} else {
 			lv_obj_set_style_border_width(btn_accent[i], 0, 0);
 		}
+	}
+
+	// A skin with an accent of its own ignores this choice: the card fades and
+	// its circles and sliders stop taking taps.
+	if (accent_card_obj) {
+		lv_obj_set_style_opa(accent_card_obj, owned ? LV_OPA_50 : LV_OPA_COVER, 0);
+	}
+	lv_obj_t *const sliders[] = {hue_slider, sat_slider};
+	for (int i = 0; i < THEME_ACCENT_COUNT + 2; i++) {
+		lv_obj_t *o = i < THEME_ACCENT_COUNT ? btn_accent[i] : sliders[i - THEME_ACCENT_COUNT];
+		if (!o) {
+			continue;
+		}
+		if (owned) {
+			lv_obj_add_state(o, LV_STATE_DISABLED);
+		} else {
+			lv_obj_remove_state(o, LV_STATE_DISABLED);
+		}
+	}
+	if (accent_skin_note) {
+		lv_obj_set_hidden(accent_skin_note, !owned);
 	}
 
 	int h = 0, s = 85;
@@ -553,13 +580,77 @@ static void accent_pick_cb(lv_event_t *e) {
 
 static lv_obj_t *make_accent_circle(lv_obj_t *parent, int index) {
 	lv_obj_t *btn = lv_btn_create(parent);
-	lv_obj_set_size(btn, 48, 48);
+	lv_obj_set_size(btn, 40, 40);
 	lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
 	lv_obj_set_style_shadow_width(btn, 0, 0);
 	lv_obj_set_style_bg_color(btn, theme_accent_preset(index), 0);
 	lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
 	lv_obj_add_event_cb(btn, accent_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
 	return btn;
+}
+
+// The extra circles open and close under the first row; the button under
+// them says which way it goes.
+static void accent_more_show(bool open) {
+	if (!accent_more_grid) {
+		return;
+	}
+	lv_obj_set_hidden(accent_more_grid, !open);
+	lv_label_set_text(accent_more_label, tr(open ? "appearance_fewer_colours" : "appearance_more_colours"));
+	lv_image_set_src(accent_more_icon, open ? &icon_chevron_up : &icon_chevron_down);
+}
+
+static void accent_more_cb(lv_event_t *e) {
+	(void)e;
+	accent_more_show(lv_obj_is_hidden(accent_more_grid));
+}
+
+static void make_accent_more(lv_obj_t *card) {
+	accent_more_grid = lv_obj_create(card);
+	lv_obj_set_size(accent_more_grid, lv_pct(100), LV_SIZE_CONTENT);
+	lv_obj_set_style_bg_opa(accent_more_grid, 0, 0);
+	lv_obj_set_style_border_width(accent_more_grid, 0, 0);
+	lv_obj_set_style_pad_all(accent_more_grid, 0, 0);
+	lv_obj_set_style_pad_row(accent_more_grid, 14, 0);
+	lv_obj_set_event_bubble(accent_more_grid, true);
+	lv_obj_set_scrollable(accent_more_grid, false);
+	lv_obj_set_flex_flow(accent_more_grid, LV_FLEX_FLOW_COLUMN);
+	// Rows of the same width as the first one, so the circles line up under it.
+	lv_obj_t *row = NULL;
+	for (int i = THEME_ACCENT_ROW; i < THEME_ACCENT_COUNT; i++) {
+		if ((i - THEME_ACCENT_ROW) % THEME_ACCENT_ROW == 0) {
+			row = lv_obj_create(accent_more_grid);
+			lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
+			lv_obj_set_style_bg_opa(row, 0, 0);
+			lv_obj_set_style_border_width(row, 0, 0);
+			lv_obj_set_style_pad_all(row, 0, 0);
+			lv_obj_set_scrollable(row, false);
+			lv_obj_set_event_bubble(row, true);
+			lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+			lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+		}
+		btn_accent[i] = make_accent_circle(row, i);
+	}
+
+	lv_obj_t *btn = lv_btn_create(card);
+	lv_obj_set_size(btn, lv_pct(100), 48);
+	lv_obj_set_style_radius(btn, 24, 0);
+	lv_obj_set_style_shadow_width(btn, 0, 0);
+	lv_obj_set_style_border_width(btn, 0, 0);
+	lv_obj_add_style(btn, &theme_style_card_pressed, 0);
+	lv_obj_set_flex_flow(btn, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_column(btn, 8, 0);
+	lv_obj_add_event_cb(btn, accent_more_cb, LV_EVENT_CLICKED, NULL);
+	accent_more_label = lv_label_create(btn);
+	lv_obj_add_style(accent_more_label, &theme_style_text, 0);
+	lv_obj_set_style_text_font(accent_more_label, &font_ui_20, 0);
+	accent_more_icon = lv_image_create(btn);
+	lv_obj_add_style(accent_more_icon, &theme_style_icon, 0);
+
+	// Open from the start when the colour in use is one of the extra ones.
+	accent_more_show(theme_has_custom_accent() && !theme_has_custom_hue() &&
+					 theme_get_accent() >= THEME_ACCENT_ROW);
 }
 
 static void hue_slider_cb(lv_event_t *e) {
@@ -802,18 +893,24 @@ void appearance_init(gui_config_t *cfg) {
 	add_note(container, cz ? "Motiv zm\xC4\x9Bn\xC3\xAD i p\xC3\xADsmo a ikony, ne jen barvy."
 						   : "A theme also changes the font and icons, not just the colours.");
 
-	// The accent colour, as a row of coloured circles, and any colour at all
-	// under it: hue and saturation (from SonixOS HUE).
+	// The accent colour, as a row of coloured circles with more of them a tap
+	// away, and any colour at all under them: hue and saturation (from
+	// SonixOS HUE).
 	lv_obj_t *accent_card;
 	lv_obj_t *accent_row = make_choice_card(container, "appearance_accent_colour", 14, LV_FLEX_FLOW_ROW,
 											LV_FLEX_ALIGN_SPACE_BETWEEN, &accent_card);
-	for (int i = 0; i < THEME_ACCENT_COUNT; i++) {
+	for (int i = 0; i < THEME_ACCENT_ROW; i++) {
 		btn_accent[i] = make_accent_circle(accent_row, i);
 	}
+	make_accent_more(accent_card);
+	accent_card_obj = accent_card;
 	hue_slider = make_hs_slider(accent_card, cz ? "Vlastní odstín" : "Custom hue", 0, 359, &hue_val_label,
 								hue_slider_cb);
 	sat_slider = make_hs_slider(accent_card, cz ? "Vlastní sytost" : "Custom saturation", 0, 100, &sat_val_label,
 								sat_slider_cb);
+
+	accent_skin_note = add_note(container, tr("appearance_accent_skin_owns"));
+	refresh_accent_buttons();
 
 	// Straight under the accent, because it is what the tint is made from: the
 	// same hue carried across the backgrounds, the cards and the status bar.

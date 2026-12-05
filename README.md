@@ -357,6 +357,16 @@ New in 2.0.6:
   that sends no track title showed the text "radio_title". It now reads
   "Radio", in your language.
 
+New in 2.0.7:
+
+- **36 ready-made accent colours.** *Settings > Appearance > Accent colour*
+  now has a **More colours** button under the six circles. It opens 30 more
+  colours (pinks, purples, blues, greens, yellows, oranges, earth tones and
+  neutrals), so you can pick one with a single tap. The hue and saturation
+  sliders are still there for any other colour.
+- The Glass, Mosaic and Not a Thing skins have their own accent colour. While
+  one of them is on, the accent colour card is faded and a short note says why.
+
 ## How it works
 
 ```
