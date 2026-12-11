@@ -49,6 +49,7 @@
 // tr() calls live here rather than in thirty call sites. A name that is not a
 // known key (a user-typed preset, an SSID) comes back from tr() unchanged.
 static void fit_title(lv_obj_t *label, int width);
+static void head_dress(lv_obj_t *head);
 
 // Every heading built here, so a change of text size can fit them again: the
 // step each one settled on was chosen at the old size. Its width is the
@@ -84,10 +85,55 @@ static void title_deleted_cb(lv_event_t *e) {
 	}
 }
 
+// The text look's big heading, opened at the panel's own scale: 72 px was
+// picked on a 480 px wide screen, a fifth of it and the look's statement;
+// on the AP80's 360 px it swallowed the page, so there it settles at 48 px,
+// growing to 72 with the width between. From the font in force -- a skin's
+// when one is worn whole, the default otherwise. One face at a time: the
+// panel does not change size, and a font change re-opens it through
+// refit_titles().
+static lv_font_t *head_font;
+static int head_font_px;
+
 static void refit_titles(void) {
+	if (head_font) {
+		fonts_preview_close(head_font); // the font in force may be another one
+		head_font = NULL;
+		head_font_px = 0;
+	}
 	for (int i = 0; i < title_count; i++) {
 		fit_title(titles[i], lv_obj_get_style_width(titles[i], LV_PART_MAIN));
+		if (heads[i]) {
+			head_dress(heads[i]);
+		}
 	}
+}
+
+static const lv_font_t *big_head_font(lv_obj_t *screen) {
+	int w = lv_display_get_horizontal_resolution(lv_obj_get_display(screen));
+	int px = 48 + (w - 360) * 24 / 120; // 48 at 360, 72 at 480
+	if (px < 48) {
+		px = 48;
+	}
+	if (px > 72) {
+		px = 72;
+	}
+	if (!head_font || head_font_px != px) {
+		lv_font_t *f = fonts_preview_open(fonts_get_custom(), px);
+		if (!f) {
+			return &font_ui_72; // no face at that size: the old statement
+		}
+		if (head_font) {
+			fonts_preview_close(head_font);
+		}
+		head_font = f;
+		head_font_px = px;
+	}
+	return head_font;
+}
+
+const lv_font_t *settingsrow_head_font(void) {
+	return head_font ? head_font : &font_ui_72;
 }
 
 lv_obj_t *settingsrow_title(lv_obj_t *screen, gui_config_t *cfg, const char *text) {
@@ -186,8 +232,32 @@ void settingsrow_title_corner_below(lv_obj_t *title, bool below) {
 static void head_place_at(lv_obj_t *head, lv_obj_t *title, lv_obj_t *screen, int room) {
 	int32_t left = lv_obj_get_x(title) > 0 ? lv_obj_get_x(title) - 8 : 70;
 	int32_t sw = lv_obj_get_width(screen) > 0 ? lv_obj_get_width(screen) : 360;
-	lv_obj_set_size(head, sw - left - room, lv_font_get_line_height(&font_ui_72));
-	lv_obj_set_pos(head, left, title_top - 6);
+	int32_t hh = lv_font_get_line_height(big_head_font(screen));
+	lv_obj_set_size(head, sw - left - room, hh);
+	// Visually centred on the row the back chevron stands in. Centring the
+	// line box instead let lower-case headings sit low: the box counts the
+	// ascender room and the descender room alike, while the eye centres the
+	// x-height band -- where "settings" and friends actually live. The row's
+	// centre is the corner button's (56 px) under the status bar; a font
+	// without metrics falls back to the box centre of the page title.
+	int32_t top;
+	const lv_font_t *hf = big_head_font(screen);
+	lv_font_glyph_dsc_t gx;
+	if (lv_font_get_glyph_dsc(hf, &gx, 'x', 0) && gx.box_h) {
+		// The x glyph's band: its top sits (line_height - base_line) - box_h -
+		// ofs_y under the label's top and its foot is the baseline, so the
+		// band's centre is that far under the label's top too.
+		top = title_top + corner_pad + 28 - (hf->line_height - hf->base_line) + (gx.box_h + gx.ofs_y) / 2;
+	} else {
+		int32_t ty = lv_obj_get_y(title);
+		int32_t th = lv_obj_get_height(title);
+		if (th <= 0) {
+			th = lv_font_get_line_height(&font_ui_32);
+			ty = title_top + corner_pad + 10;
+		}
+		top = ty + (th - hh) / 2;
+	}
+	lv_obj_set_pos(head, left, top);
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +324,7 @@ static int tools_line(int i, lv_obj_t *screen) {
 	bool lower = false;
 	if (theme_text_menu() && heads[i] && shown > 0 && content) {
 		lv_point_t size;
-		lv_text_get_size(&size, lv_label_get_text(heads[i]), &font_ui_72, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+		lv_text_get_size(&size, lv_label_get_text(heads[i]), big_head_font(screen), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
 		int32_t left = lv_obj_get_x(titles[i]) > 0 ? lv_obj_get_x(titles[i]) - 8 : 70;
 		int32_t sw = lv_obj_get_width(screen) > 0 ? lv_obj_get_width(screen) : 360;
 		lower = left + size.x > sw - room;
@@ -289,7 +359,7 @@ static void head_place(int i, lv_obj_t *screen) {
 
 static void head_dress(lv_obj_t *head) {
 	const theme_palette_t *p = theme();
-	lv_obj_set_style_text_font(head, &font_ui_72, 0);
+	lv_obj_set_style_text_font(head, big_head_font(lv_obj_get_parent(head)), 0);
 	// A shade of the page behind the words on it; on a light page it takes
 	// more of the ink to read as writing and not as a watermark.
 	lv_obj_set_style_text_color(head, lv_color_mix(p->text_primary, p->screen_bg, p->dark ? 96 : 136), 0);
