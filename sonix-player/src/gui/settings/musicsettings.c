@@ -46,8 +46,11 @@
 lv_obj_t *musicsettings_screen;
 
 // ---------------------------------------------------------------------------
-// Filters: the CS43198's four digital filters, the same set the stock player
-// exposes (ALSA "Digital Filter" 0..3, decompile FUN_004803e0).
+// Filters: the DAC's digital filter menu. The CS boards offer the chip's
+// four interpolation filters (ALSA "Digital Filter" 0..3, decompile
+// FUN_004803e0); the AP80 Pro Max's ES9219 offers the stock three, labelled
+// as its play_settings.ini labels them. The values, the mapping and when a
+// write is needed live in dacfilter.c; alsa-controls.c owns the instance.
 // ---------------------------------------------------------------------------
 
 static lv_obj_t *dacfilter_screen;
@@ -60,9 +63,18 @@ static const char *const FILTER_NAMES[4] = {
 	"musicsettings_slow_roll_off_phase_compensated",
 };
 
+// The ES9219's three, in the stock dialog's order (sharp, slow,
+// minimum_phase).
+static const char *const FILTER_NAMES_ES9219[3] = {
+	"musicsettings_apodizing_fast_roll_off",
+	"musicsettings_linear_phase_fast_roll_off",
+	"musicsettings_minimum_phase",
+};
+
 static void refresh_filter_checks(void) {
-	int active = (int)config_get_int("audio", "dac_filter", 0);
-	for (int i = 0; i < 4; i++) {
+	int active = alsa_dac_filter_sanitize((int)config_get_int("audio", "dac_filter", 0));
+	int count = alsa_dac_filter_count();
+	for (int i = 0; i < count; i++) {
 		if (filter_checks[i]) {
 			lv_label_set_text(filter_checks[i], i == active ? "\xE2\x9C\x93" : "");
 			lv_obj_set_style_text_color(filter_checks[i], theme()->accent, 0);
@@ -83,8 +95,10 @@ static void build_filter_page(gui_config_t *cfg) {
 	dacfilter_screen = lv_obj_create(NULL);
 	lv_obj_t *container = settingsrow_page(dacfilter_screen, cfg, "musicsettings_filters");
 
-	for (int i = 0; i < 4; i++) {
-		settingsrow_add(container, FILTER_NAMES[i], &filter_checks[i], filter_row_cb, (void *)(intptr_t)i);
+	int count = alsa_dac_filter_count();
+	const char *const *names = alsa_board_is_es9219() ? FILTER_NAMES_ES9219 : FILTER_NAMES;
+	for (int i = 0; i < count; i++) {
+		settingsrow_add(container, names[i], &filter_checks[i], filter_row_cb, (void *)(intptr_t)i);
 		lv_obj_set_style_text_font(filter_checks[i], &font_ui_26, 0);
 	}
 
@@ -94,7 +108,10 @@ static void build_filter_page(gui_config_t *cfg) {
 	lv_obj_set_width(note, lv_pct(100));
 	lv_obj_add_style(note, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(note, &font_ui_22, 0);
-	lv_label_set_text(note, tr(alsa_board_is_cs43131() ? "musicsettings_filter_note_cs43131" : "musicsettings_filter_note"));
+	const char *note_key = alsa_board_is_cs43131()   ? "musicsettings_filter_note_cs43131"
+						   : alsa_board_is_es9219() ? "musicsettings_filter_note_es9219"
+													: "musicsettings_filter_note";
+	lv_label_set_text(note, tr(note_key));
 
 	refresh_filter_checks();
 	switcher_attach_back_gesture(dacfilter_screen);
@@ -2410,15 +2427,18 @@ void musicsettings_init(gui_config_t *cfg) {
 	build_filter_page(cfg);
 	settingsrow_add(container, "musicsettings_filters", NULL, switch_screen_cb, dacfilter_screen);
 
-	// Non-oversampling off and dynamic-range enhancement on by default, like the
-	// stock player. The R1's CS43131 has no DRE: no row there, and
-	// alsa-controls.c keeps it off.
-	settingsrow_toggle(container, "musicsettings_nos", &nos_switch, nos_toggle_cb);
-	if (config_get_int("audio", "dac_nos", 0)) {
-		lv_obj_add_state(nos_switch, LV_STATE_CHECKED);
+	// Non-oversampling off and dynamic-range enhancement on by default, like
+	// the stock player. Neither control exists on every board: the R1's
+	// CS43131 has no DRE, and the AP80's ES9219 card has neither -- no row
+	// there, and alsa-controls.c keeps both off and never writes them.
+	if (!alsa_board_is_es9219()) {
+		settingsrow_toggle(container, "musicsettings_nos", &nos_switch, nos_toggle_cb);
+		if (config_get_int("audio", "dac_nos", 0)) {
+			lv_obj_add_state(nos_switch, LV_STATE_CHECKED);
+		}
 	}
 
-	if (!alsa_board_is_cs43131()) {
+	if (!alsa_board_is_cs43131() && !alsa_board_is_es9219()) {
 		settingsrow_toggle(container, "musicsettings_dac_dre", &dre_switch, dre_toggle_cb);
 		if (config_get_int("audio", "dac_dre", 1)) {
 			lv_obj_add_state(dre_switch, LV_STATE_CHECKED);
@@ -2437,7 +2457,9 @@ void musicsettings_init(gui_config_t *cfg) {
 	// keep the two consistent.
 	fade_apply_setting();
 
-	set_dac_filter((int)config_get_int("audio", "dac_filter", 0));
+	// A stored index from another board's menu (3 on the ES9219) lands on
+	// the default instead of being rejected; the file is not rewritten here.
+	set_dac_filter(alsa_dac_filter_sanitize((int)config_get_int("audio", "dac_filter", 0)));
 	set_dac_dre((int)config_get_int("audio", "dac_dre", 1));
 	set_dac_nos((int)config_get_int("audio", "dac_nos", 0));
 	set_high_gain((int)config_get_int("audio", "high_gain", 0));

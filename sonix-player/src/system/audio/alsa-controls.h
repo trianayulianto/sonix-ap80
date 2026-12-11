@@ -17,6 +17,10 @@ int detect_output(void); // the "Output Port Switch" value for what is plugged i
 // goes to the chip by another way. See alsa-controls.c.
 bool alsa_board_is_cs43131(void);
 
+// True on the AP80 Pro Max's board: dual ES9219, the stock three-option
+// filter menu (dacfilter.h) and a card with neither "NOS_EN" nor "DRE_EN".
+bool alsa_board_is_es9219(void);
+
 // The route on the OTHER physical socket, where the route is parked before a
 // suspend. Routes 1 and 2 are the two faces of the 3.5 mm one and the driver
 // runs nothing between them, so a partner picked by "any different number"
@@ -53,17 +57,27 @@ void alsa_output_reinit_leave_thread(void);
 void alsa_wait_output_reinit(void);
 void set_volume(long volume);
 
-// The DAC's digital filter (0..3, see alsa-controls.c). Written only when
-// it changes.
+// The DAC's digital filter: the user's choice in this board's menu -- three
+// options on the ES9219, four elsewhere (alsa_dac_filter_count) -- which
+// dacfilter.c maps to the ALSA "Digital Filter" value. Written only when the
+// choice or the value behind it changes; a refused write is logged and
+// retried by the next attempt.
 void set_dac_filter(int filter);
 int get_dac_filter(void);
+// The menu's row count on this board.
+int alsa_dac_filter_count(void);
+// A stored preference turned into a valid choice on this board; unset or
+// invalid becomes 0. Never writes the config.
+int alsa_dac_filter_sanitize(int stored);
 
 // The DAC's Dynamic Range Enhancement ("DRE_EN", 0/1). Written only when it
-// changes; the stock player has it on.
+// changes; the stock player has it on. The control exists on the CS43198
+// board only -- off and never written on the R1 and the AP80.
 void set_dac_dre(int enabled);
 int get_dac_dre(void);
 
-// The DAC's non-oversampling mode ("NOS_EN", 0/1), off by default.
+// The DAC's non-oversampling mode ("NOS_EN", 0/1), off by default. No
+// "NOS_EN" on the AP80's card: off and never written there.
 void set_dac_nos(int enabled);
 int get_dac_nos(void);
 
