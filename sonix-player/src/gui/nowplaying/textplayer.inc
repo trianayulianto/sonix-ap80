@@ -1652,7 +1652,7 @@ static void tnp_build(void) {
 	int next_y = title_y + lv_font_get_line_height(f_title) + T(1);
 	int pitch = lv_font_get_line_height(&font_ui_16) - T(1);
 	for (int i = 0; i < TNP_NEXT; i++) {
-		l = tnp_line_make(TP_NEXT0 + i, T(75), next_y + i * pitch, &font_ui_16, 153);
+		l = tnp_line_make(TP_NEXT0 + i, x, next_y + i * pitch, &font_ui_16, 153);
 		lv_obj_set_clickable(l, true);
 		lv_obj_set_ext_click_area(l, T(4));
 		lv_obj_add_event_cb(l, tnp_next_cb, LV_EVENT_CLICKED, NULL);
