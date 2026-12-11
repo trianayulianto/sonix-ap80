@@ -4470,7 +4470,6 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 
 	// Filter widget
 	listfilter_create(&p->listfilter, p->screen, width, 48);
-	lv_obj_align(p->listfilter.container, LV_ALIGN_TOP_LEFT, cfg->padding, content_top + 4);
 	p->listfilter.on_change = filter_on_change_cb;
 	p->listfilter.user = p;
 	p->filter_query[0] = 0;
@@ -4802,6 +4801,10 @@ static void page_paint(panel_t *p) {
 // stands level with the chevron.
 static void list_place(panel_t *p, bool under_status_bar_only) {
 	int top = under_status_bar_only ? (int)p->cfg->top_bar_height : settingsrow_content_top(p->cfg) + p->pivot_h;
+	if (!under_status_bar_only && !lv_obj_is_hidden(p->listfilter.container)) {
+		lv_obj_align(p->listfilter.container, LV_ALIGN_TOP_LEFT, p->cfg->padding, top + 4);
+		top += lv_obj_get_style_height(p->listfilter.container, LV_PART_MAIN) + 8;
+	}
 	lv_obj_set_size(p->list, p->cfg->screen_width, p->cfg->screen_height - top);
 	lv_obj_align(p->list, LV_ALIGN_TOP_LEFT, 0, top);
 	if (p->index_bar && !under_status_bar_only) {
@@ -6308,18 +6311,8 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 	// short and ordered on purpose, and keep their room.
 	bool show_filter = !p->from_paths && kind != LIBRARY_LIST_PLAYLIST &&
 					   !(kind == LIBRARY_LIST_TRACKS && filter != LIBRARY_FILTER_NONE);
-	{
-		int ct = settingsrow_content_top(p->cfg);
-		if (show_filter) {
-			lv_obj_set_hidden(p->listfilter.container, false);
-			lv_obj_set_y(p->list, ct + 56);
-			lv_obj_set_height(p->list, p->cfg->screen_height - (ct + 56));
-		} else {
-			lv_obj_set_hidden(p->listfilter.container, true);
-			lv_obj_set_y(p->list, ct);
-			lv_obj_set_height(p->list, p->cfg->screen_height - ct);
-		}
-	}
+	lv_obj_set_hidden(p->listfilter.container, !show_filter);
+	list_place(p, false);
 
 	show_corner(p->reorder_btn, want_reorder);
 	show_corner(p->album_btn, want_album);
@@ -6463,6 +6456,8 @@ void medialist_open_paths(const char *title, const char *const *paths, const cha
 	p->kind = LIBRARY_LIST_TRACKS;
 	p->filter = LIBRARY_FILTER_NONE;
 	p->from_paths = true;
+	lv_obj_set_hidden(p->listfilter.container, true);
+	list_place(p, false);
 	snprintf(p->playlist, sizeof(p->playlist), "%s", playlist ? playlist : "");
 
 	// Never "the same list" as a database one: the contents can change under
