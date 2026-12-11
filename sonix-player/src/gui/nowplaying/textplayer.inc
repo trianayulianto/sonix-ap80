@@ -398,6 +398,16 @@ static void tnp_title_of(const char *path, char *out, size_t cap) {
 	if (library_track_title(path, out, cap) && out[0]) {
 		return;
 	}
+	// A streaming track is kept out of the library on purpose: its title is in
+	// the .tags sidecar beside it, written for the whole queue when it was
+	// built. Without it the line shows the cache file name, which for YouTube
+	// Music is the track id.
+	song_metadata_t meta;
+	metadata_read(path, &meta);
+	if (meta.title[0]) {
+		snprintf(out, cap, "%.*s", (int)cap - 1, meta.title);
+		return;
+	}
 	const char *slash = strrchr(path, '/');
 	snprintf(out, cap, "%.*s", (int)cap - 1, slash ? slash + 1 : path);
 	char *dot = strrchr(out, '.');
