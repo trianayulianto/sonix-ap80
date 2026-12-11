@@ -1,5 +1,7 @@
 #include "alsa-controls.h"
 
+#include "dacfilter.h"
+
 #include "src/system/audio/audio.h"
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/core/config.h"
@@ -151,8 +153,7 @@ bool alsa_board_is_cs43131(void) {
 //
 // "Digital Filter" takes 0..6, but its put handler passes 6 through and turns
 // every other value into 0 before writing the filter-shape bits: the chip is
-// given only two shapes. The stock player does the same: "fast rolloff
-// (default)" writes 0, "slow rolloff" and "minimum phase" both write 6.
+// given only two shapes for the three stock menu choices (see dacfilter.h).
 // ---------------------------------------------------------------------------
 
 // The codec module's sysfs entry names the board when sysinfo does not.
@@ -166,8 +167,6 @@ bool alsa_board_is_es9219(void) {
 	}
 	return answer != 0;
 }
-
-int alsa_dac_filter_count(void) { return alsa_board_is_es9219() ? 2 : 4; }
 
 static bool lineout_on;
 static int lineout_saved_percent = -1;
@@ -366,40 +365,84 @@ static bool want_balance_lineout(void) { return lineout_on && detect_output() ==
 // would leave the stream on the old configuration until the next track.
 int alsa_output_key(void) { return detect_output() * 2 + (want_balance_lineout() ? 1 : 0); }
 
-// The DAC's digital interpolation filters, the ALSA "Digital Filter" control
-// the stock player writes. On the CS43198 and the CS43131 the value is the
-// filter (0..3):
-//   0 fast roll-off, low latency      1 fast roll-off, phase compensated
-//   2 slow roll-off, low latency      3 slow roll-off, phase compensated
-// On the ES9219 there are two. Its datasheet defines only two values of
-// FILTER_SHAPE (register 7, bits 7:5): 000 linear phase fast roll-off and 110
-// hybrid fast roll-off; the rest are reserved. The driver passes 6 through and
-// turns anything else into 0, so index 0 writes 0 and index 1 writes 6.
-static int current_filter = -1;
+// ---------------------------------------------------------------------------
+// The DAC's digital filter menu
+//
+// The decisions -- which options the board offers, which "Digital Filter"
+// value each writes, when a write is actually needed -- live in dacfilter.c
+// and are host-tested there. This file owns the instance and mixer write.
+// The ES9219's three stock choices write 0/6/6: the first selects linear phase
+// fast roll-off (FILTER_SHAPE 0), the other two hybrid fast roll-off (6).
+// The CS boards use the menu index directly (0..3).
+// ---------------------------------------------------------------------------
+static dacfilter_t dac_filter;
+static bool dac_filter_started;
 
-void set_dac_filter(int filter) {
-	if (filter < 0 || filter >= alsa_dac_filter_count()) {
-		return;
-	}
-	if (filter == current_filter) {
-		return; // same reasoning as the output switch: never poke it idly
-	}
-	current_filter = filter;
-	int value = alsa_board_is_es9219() ? (filter == 1 ? 6 : 0) : filter;
-	alsa_set_control("Digital Filter", value);
-	printf("set dac filter to %d (control value %d)\n", filter, value);
+static int dacfilter_write_mixer(void *user, long value) {
+	(void)user;
+	return alsa_set_control("Digital Filter", value);
 }
 
-int get_dac_filter(void) { return current_filter < 0 ? 0 : current_filter; }
+static const dacfilter_ops_t DACFILTER_MIXER_OPS = {.write = dacfilter_write_mixer};
+
+static void dacfilter_start(void) {
+	if (dac_filter_started) {
+		return;
+	}
+	dac_filter_started = true;
+	if (alsa_board_is_es9219()) {
+		dacfilter_init(&dac_filter, &DACFILTER_MIXER_OPS, DACFILTER_ES9219_CHOICES, dacfilter_es9219_alsa);
+	} else {
+		dacfilter_init(&dac_filter, &DACFILTER_MIXER_OPS, DACFILTER_CS_CHOICES, dacfilter_cs_alsa);
+	}
+}
+
+void set_dac_filter(int filter) {
+	dacfilter_start();
+	int err = dacfilter_set(&dac_filter, filter);
+	if (err == 1) {
+		return; // out of range: never a caller's intent, and never written
+	}
+	if (err < 0) {
+		// stderr because printf is block-buffered into the log file, and a
+		// refused write has to reach the log when it happens. The choice is
+		// not remembered, so the next attempt for it writes again.
+		fprintf(stderr, "alsa: Digital Filter write refused (%d), choice %d not applied\n", err, filter);
+		return;
+	}
+	printf("set dac filter to %d\n", filter);
+}
+
+int get_dac_filter(void) {
+	dacfilter_start();
+	return dacfilter_get(&dac_filter);
+}
+
+// The menu's row count on this board, for the settings page to build.
+int alsa_dac_filter_count(void) { return alsa_board_is_es9219() ? DACFILTER_ES9219_CHOICES : DACFILTER_CS_CHOICES; }
+
+// A stored filter index turned into a valid choice on this board: an
+// index from another board's menu (3 on the ES9219, anything past 3 on the
+// CS boards) or one never set becomes 0. The config file is not rewritten.
+int alsa_dac_filter_sanitize(int stored) {
+	dacfilter_start();
+	return dacfilter_sanitize(&dac_filter, stored);
+}
 
 // The DAC's Dynamic Range Enhancement, the ALSA "DRE_EN" switch the stock
 // player writes (decompile FUN_00482120). Cached for the same reason as the
 // filter and the output route: never poke the codec idly mid-stream.
+//
+// The control exists on the CS43198 board only: the R1's CS43131 driver has
+// no DRE_EN, and neither does the AP80's ES9219 card. On those boards the
+// setter keeps it off and never writes, so a stored "audio.dac_dre"
+// preference is ignored there without being deleted.
 static int current_dre = -1;
 
-// DRE does not exist on the CS43131 board or on the ES9219: it stays off there
-// and nothing is written.
+// Which boards the two switches exist on. The ES9219 card publishes neither
+// "NOS_EN" nor "DRE_EN"; writing them there would fail on every attempt.
 static bool board_has_dre(void) { return !alsa_board_is_cs43131() && !alsa_board_is_es9219(); }
+static bool board_has_nos(void) { return !alsa_board_is_es9219(); }
 
 void set_dac_dre(int enabled) {
 	enabled = enabled && board_has_dre() ? 1 : 0;
@@ -422,24 +465,29 @@ int get_dac_dre(void) {
 }
 
 // The DAC's non-oversampling mode, the ALSA "NOS_EN" switch the stock player
-// writes (decompile FUN_004820e0, settings case 0x7e). Same cached contract.
-// The ES9219 has no such mode: it stays off there and nothing is written.
+// writes (decompile FUN_004820e0, settings case 0x7e). Same cached contract,
+// and the same absence on the ES9219 card as DRE has there.
 static int current_nos = -1;
 
 void set_dac_nos(int enabled) {
-	enabled = enabled && !alsa_board_is_es9219() ? 1 : 0;
+	enabled = enabled && board_has_nos() ? 1 : 0;
 	if (enabled == current_nos) {
 		return;
 	}
 	current_nos = enabled;
-	if (alsa_board_is_es9219()) {
+	if (!board_has_nos()) {
 		return;
 	}
 	alsa_set_control("NOS_EN", enabled);
 	printf("set dac NOS to %d\n", enabled);
 }
 
-int get_dac_nos(void) { return current_nos < 0 ? 0 : current_nos; }
+int get_dac_nos(void) {
+	if (!board_has_nos()) {
+		return 0;
+	}
+	return current_nos < 0 ? 0 : current_nos;
+}
 
 // ---------------------------------------------------------------------------
 // DoP
@@ -630,7 +678,7 @@ void alsa_controls_reapply(void) {
 
 	current_output = -1; // force the route to be written again
 	current_balance_lineout = -1; // and the line-out flag with it
-	current_filter = -1;
+	dacfilter_reset(&dac_filter);
 	current_dre = -1;
 	current_nos = -1;
 	// DoP is not re-applied here -- a resume restarts the track, and the play

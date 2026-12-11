@@ -439,7 +439,8 @@ TEST_CFLAGS = -O2 -g -Wall -Wextra -I.
 TEST_BINS = build_tests/test_seekpolicy build_tests/test_keymap build_tests/test_hookclicks \
 			build_tests/test_streamsync build_tests/test_streamcache_store \
 			build_tests/test_xmltext build_tests/test_streampage_queue \
-			build_tests/test_streampage_prefetch build_tests/test_tubesim
+			build_tests/test_streampage_prefetch build_tests/test_tubesim \
+			build_tests/test_dacfilter
 
 test: $(TEST_BINS)
 	./build_tests/test_seekpolicy
@@ -451,6 +452,7 @@ test: $(TEST_BINS)
 	./build_tests/test_streampage_queue
 	./build_tests/test_streampage_prefetch
 	./build_tests/test_tubesim
+	./build_tests/test_dacfilter
 	python3 ../scripts/check_languages.py
 
 # The headers are prerequisites so that editing one rebuilds the test, but they
@@ -461,6 +463,11 @@ build_tests/test_tubesim: tests/test_tubesim.c src/system/audio/tubesim.c src/sy
 						 src/system/audio/tubesim.h src/system/core/config.h
 	@mkdir -p build_tests
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^) -lm
+
+build_tests/test_dacfilter: tests/test_dacfilter.c src/system/audio/dacfilter.c \
+							src/system/audio/dacfilter.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
 
 build_tests/test_seekpolicy: tests/test_seekpolicy.c src/system/input/seekpolicy.c src/system/input/seekpolicy.h
 	@mkdir -p build_tests
