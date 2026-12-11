@@ -6,6 +6,7 @@
 #include "src/system/decode/mp4.h"
 #include "src/system/decode/apedec.h"
 #include "src/system/library/oggtags.h"
+#include "src/system/library/tagfix.h"
 #include "src/system/image/miniz/miniz_tinfl.h"
 #include "src/system/core/config.h"
 #include "src/system/core/utils.h"
@@ -2450,6 +2451,7 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 
 	if (read_cue_metadata(filepath, out)) {
 		clean_fields(out);
+		tagfix_apply(filepath, out);
 		return;
 	}
 
@@ -2505,6 +2507,8 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 	read_sidecar_tags(filepath, out);
 	read_sidecar_description(filepath);
 	clean_fields(out);
+	// Corrections the player keeps for this file win over its own tags.
+	tagfix_apply(filepath, out);
 }
 
 char *metadata_read_lyrics(const char *filepath) {

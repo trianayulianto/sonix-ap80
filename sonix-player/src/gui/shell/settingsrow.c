@@ -786,6 +786,7 @@ static void make_ticks(lv_obj_t *parent, lv_obj_t *slider, int steps, int y) {
 lv_obj_t *settingsrow_slider(lv_obj_t *parent, const char *name, int steps, lv_obj_t **value_out,
 							 lv_obj_t **slider_out, lv_event_cb_t cb) {
 	lv_obj_t *card = make_card(parent, name, value_out, 140);
+	lv_obj_set_overflow_visible(card, true);
 
 	lv_obj_t *slider = make_slider(card, steps, cb);
 	lv_obj_align(slider, LV_ALIGN_BOTTOM_MID, 0, -18);
@@ -920,9 +921,14 @@ lv_obj_t *settingsrow_toggle_slider(lv_obj_t *parent, const char *name, int step
 	// value sits under the name rather than beside it, because the switch
 	// already owns the top right corner.
 	lv_obj_t *card = make_card(parent, name, NULL, TOGGLE_SLIDER_OPEN_H);
+	lv_obj_set_overflow_visible(card, true);
 
 	lv_obj_t *name_label = lv_obj_get_child(card, 0);
 	lv_obj_align(name_label, LV_ALIGN_TOP_LEFT, 0, 0);
+	lv_label_set_long_mode(name_label, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(name_label, lv_pct(100));
+	lv_obj_set_style_max_width(name_label, lv_pct(100), 0);
+	lv_obj_set_style_pad_right(name_label, TOGGLE_RESERVED, 0);
 
 	lv_obj_t *toggle = settingsrow_switch(card, toggle_cb);
 	lv_obj_align(toggle, LV_ALIGN_TOP_RIGHT, 0, -4);

@@ -199,6 +199,11 @@ bool library_is_open(void);
 // True from the moment a scan starts until its thread has finished.
 bool library_scan_running(void);
 
+// Reads `count` files again on the scan thread and files them under the tags
+// they have now, corrections included (tagfix.h). False when a scan is already
+// running or there is no index; library_scan_running() is true until it is done.
+bool library_retag_files(const char *const *paths, int count);
+
 // Tracks written to the index so far -- what the progress page counts up.
 int library_scan_found(void);
 
@@ -474,12 +479,15 @@ int library_collate_listorder(void *unused, int len_a, const void *a, int len_b,
 // Whether that leading article is skipped at all. On by default. Switched off,
 // "The Beatles" files under T.
 //
-// It reaches the music lists through the stored sort key, which is written at
-// scan time: changing it only shows up after the next scan. That is deliberate
-// rather than a shortcut -- reordering the lists without rewriting the keys
-// would leave the A-Z strip counting one order while the rows are in another.
+// It reaches the music lists through the stored sort key. Changing it takes
+// effect at once for comparisons, and library_sortkeys_regenerate() rebuilds the
+// stored keys in the background so the indexed order catches up.
 void library_set_skip_articles(bool on);
 bool library_skip_articles(void);
+
+// Drops the stored sort keys and rebuilds them in the background. Used when the
+// key format or the settings that shape it change.
+void library_sortkeys_regenerate(void);
 
 // The letter a name is filed under in an A-Z index: 'A' to 'Z' for a Latin
 // name, '#' for the empty names, the punctuation and the digits that the
@@ -500,6 +508,9 @@ char library_index_letter(const char *name);
 // stop sorting too.
 #define LIBRARY_SORT_KEY_MAX 512
 void library_sort_key(const char *name, char *out, size_t out_size);
+
+// Natural (digit-aware) case-insensitive compare: "Mega Man 2" before "Mega Man 10".
+int library_natural_compare(const char *a, const char *b);
 
 // The letter of the strip a key stands for: library_index_letter() answered
 // from the key instead of the name, which the key already carries.
@@ -532,6 +543,8 @@ typedef struct library_index library_index_t;
 // Builds a handle over the same list library_for_each_ordered() would stream.
 // `desc` reads the list backwards without asking the database for a second
 // sort. NULL when the list cannot be built.
+library_index_t *library_index_open_filtered(library_list_t kind, library_filter_t filter, const char *value,
+											 const char *query, library_order_t order, bool desc);
 library_index_t *library_index_open(library_list_t kind, library_filter_t filter, const char *value,
 									library_order_t order, bool desc);
 void library_index_close(library_index_t *ix);

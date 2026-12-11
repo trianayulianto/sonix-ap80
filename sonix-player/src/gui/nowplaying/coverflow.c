@@ -1834,7 +1834,12 @@ static void edge_drag_cb(lv_event_t *e) {
 	if (code == LV_EVENT_PRESSED) {
 		page_release();
 		lv_indev_get_point(indev, &start);
-		tracking = coverflow_enabled() && !sheet_open && start.y >= band;
+		// Only once the page has nothing more below: on a page that still
+		// scrolls, a swipe up from the bottom is a scroll, and the carousel
+		// waits until the end of it has been reached.
+		lv_obj_t *page = lv_event_get_current_target(e);
+		bool at_end = !lv_obj_is_scrollable(page) || lv_obj_get_scroll_bottom(page) <= 4;
+		tracking = coverflow_enabled() && !sheet_open && start.y >= band && at_end;
 		armed = false;
 		if (tracking) {
 			page_hold(lv_event_get_current_target(e));

@@ -304,6 +304,19 @@ void device_state_get(device_state_t *out) {
 	out->volume = get_volume_percent();
 }
 
+void device_state_reread_tags(void) {
+	if (!current_metadata_file[0] || radio_is_active()) {
+		return;
+	}
+	song_metadata_t *fresh = malloc(sizeof(*fresh));
+	if (!fresh) {
+		return;
+	}
+	metadata_read(current_metadata_file, fresh);
+	current_metadata = *fresh;
+	free(fresh);
+}
+
 const song_metadata_t *device_state_loaded_metadata(const char **file_out) {
 	if (file_out) {
 		*file_out = current_metadata_file;

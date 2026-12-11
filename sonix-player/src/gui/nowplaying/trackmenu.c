@@ -12,6 +12,7 @@
 #include "src/gui/shell/icons.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/nowplaying/tagsearch.h"
 #include "src/gui/library/playlistpage.h"
 #include "src/gui/streaming/qobuzpage.h"
 #include "src/gui/streaming/tidalpage.h"
@@ -1833,6 +1834,11 @@ static void open_album_cb(void *user) {
 	}
 }
 
+static void find_tags_cb(void *user) {
+	(void)user;
+	tagsearch_start();
+}
+
 static void open_settings_cb(void *user) {
 	(void)user;
 	player_sheet_close(false);
@@ -1867,6 +1873,7 @@ void trackmenu_open(lv_obj_t *anchor) {
 		{"add_to_playlist", add_to_playlist_cb, NULL},
 		{"show_album", open_album_cb, NULL},
 		{"details", open_details_cb, NULL},
+		{"tags_find", find_tags_cb, NULL},
 		{"settings", open_settings_cb, NULL},
 	};
 	static const popover_item_t ITEMS_PODCAST[] = {
@@ -1874,6 +1881,7 @@ void trackmenu_open(lv_obj_t *anchor) {
 		{"add_to_playlist", add_to_playlist_cb, NULL},
 		{"trackmenu_show_podcast", open_album_cb, NULL},
 		{"details", open_details_cb, NULL},
+		{"tags_find", find_tags_cb, NULL},
 		{"settings", open_settings_cb, NULL},
 	};
 
@@ -1892,6 +1900,10 @@ void trackmenu_open(lv_obj_t *anchor) {
 	int n = 0;
 	for (int i = 0; i < source_count; i++) {
 		if (source[i].action == add_to_playlist_cb && playlists_card_folder_mode() && !streamed) {
+			continue;
+		}
+		// Only a file on the card has tags to correct.
+		if (source[i].action == find_tags_cb && !player_playing_local_file()) {
 			continue;
 		}
 		items[n++] = source[i];

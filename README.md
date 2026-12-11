@@ -5,7 +5,8 @@ https://github.com/user-attachments/assets/0696cef4-4f2b-4466-b268-2802ee65116c
 A port of [Sonix Player](https://github.com/Tartarus6/sonix-player), the modern
 open-source music player, to the **Hidizs AP80 Pro Max**. It is fitted to the
 player's 360x640 screen and adds Rockbox DSP effects, PEQdB targets for AutoEq,
-skins, fonts and icon packs, YouTube Music, Navidrome and Audiobookshelf.
+skins (Mosaic, Not a Thing, Glass and more), fonts and icon packs, YouTube Music,
+Navidrome, Audiobookshelf, a Game Boy emulator and a working USB DAC mode.
 
 Sonix runs from the SD card and the original HiBy OS stays on the player:
 when you switch it on, a small menu lets you pick Sonix or HiBy OS (or
@@ -24,13 +25,17 @@ when you switch it on, a small menu lets you pick Sonix or HiBy OS (or
 
 | Home | Rockbox DSP | AutoEQ targets | YouTube Music |
 |:---:|:---:|:---:|:---:|
-| ![Home screen](ap80/screenshots/home.png) | ![Rockbox DSP](ap80/screenshots/rockbox-dsp.png) | ![AutoEQ target list, 20 targets from AutoEq and PEQdB](ap80/screenshots/autoeq-targets.png) | ![YouTube Music](ap80/screenshots/ytm.png) |
+| ![Home screen](ap80/screenshots/home.png) | ![Rockbox DSP](ap80/screenshots/rockbox-dsp.png) | ![AutoEQ target list, targets from AutoEq and PEQdB](ap80/screenshots/autoeq-targets.png) | ![YouTube Music](ap80/screenshots/ytm.png) |
 
-| Not a Thing skin | Not a Thing Light skin | Icon packs and fonts | Whole skin |
+| Not a Thing skin | Not a Thing Light skin | Glass skin | Mosaic skin |
 |:---:|:---:|:---:|:---:|
-| ![Not a Thing skin](ap80/screenshots/nothing-home.png) | ![Not a Thing Light skin](ap80/screenshots/nothing-light.png) | ![Phosphor icons, Comfortaa font](ap80/screenshots/phosphor.png) | ![Appearance with the Whole skin switch](ap80/screenshots/nothing-appearance.png) |
+| ![Not a Thing skin](ap80/screenshots/nothing-home.png) | ![Not a Thing Light skin](ap80/screenshots/nothing-light.png) | ![Glass skin](ap80/screenshots/glass-home.png) | ![Mosaic skin with flat square tiles](ap80/screenshots/mosaic-tiles.png) |
 
-Screenshots come from the PC simulator at the AP80's resolution (360x640).
+| Icon packs and fonts | Whole skin | More accent colours |
+|:---:|:---:|:---:|
+| ![Phosphor icons, Comfortaa font](ap80/screenshots/phosphor.png) | ![Appearance page with the Not a Thing theme and the Whole skin switch](ap80/screenshots/whole-skin.png) | ![Accent colour card with all 36 colours](ap80/screenshots/more-colours.png) |
+
+Screenshots come from the PC simulator at the AP80's resolution (360x640), version 2.0.7.
 
 ## Install
 
@@ -154,7 +159,12 @@ original [README](README.sonix.md). On top of that:
   [Compas player](https://github.com/Starnished66/compas-player), with an
   optional accent colour. 27 are included: Mosaic, Mosaic Light, Not a Thing,
   Not a Thing Light, Glass and Glass Light made for this port, and 21 from
-  Compas player (Arctic Glass, Game Boy, Terminal...).
+  Compas player (Arctic Glass, Game Boy, Terminal...). With the *Whole skin*
+  switch on, Mosaic, Not a Thing and Glass change more than the colours: icons,
+  font, Now Playing screen or control centre, depending on the skin.
+  *Settings > Appearance.*
+- **Accent colours.** 36 ready-made colours, plus hue and saturation sliders
+  for any other. *Settings > Appearance > Accent colour.*
 - **Fonts and icon packs.** 14 fonts and 8 icon packs to choose from, with previews.
 - **YouTube Music.** Search, albums, artists, playlists and playback, with no
   account: Wi-Fi is all it needs. The catalogue follows the language you pick in
@@ -162,6 +172,15 @@ original [README](README.sonix.md). On top of that:
   OAuth client, see [ap80/BUILD.md](ap80/BUILD.md#streaming-keys); without one
   there is no sign-in button.
 - **Small fixes for the narrow screen**: scrolling labels, Flappy Bird, the top bar.
+- **USB DAC mode** that plays from a Windows computer, with the equaliser and
+  PEQ applied if you want.
+- **Game Boy emulator** (Gearboy) that fills the 360-pixel screen.
+- **Energy Saver**, smooth page animations, synced lyrics on every Now Playing
+  screen, auto sleep timer, Last.fm and ListenBrainz scrobbling.
+
+## What changed in each version
+
+The newest version is at the bottom.
 
 New in 1.6, taken from other Sonix forks (see Credits):
 
@@ -233,7 +252,7 @@ New in 1.9:
 Also in 1.9, more from other Sonix forks (see Credits):
 
 - **Album grid.** Albums, artists and playlists as a grid of covers, two, three
-  or four to a line. *Music > gear icon > Library > Album grid.*
+  or four to a line. *Settings > Music > Library > Cover grid* (since 2.0.1).
 
   | Two to a line | Three to a line |
   |:---:|:---:|
@@ -367,6 +386,43 @@ New in 2.0.7:
 - The Glass, Mosaic and Not a Thing skins have their own accent colour. While
   one of them is on, the accent colour card is faded and a short note says why.
 
+New in 2.0.8:
+
+- **Original player layouts are back.** *Settings > Music > Player style*
+  offers Waveform and Alternative again, next to Standard, Square, Carousel
+  and Glass.
+- **Multi-disc albums are one album.** Albums named like "Album (CD1)" and
+  "Album (CD2)", or kept in CD01 / CD02 folders, now show as one album with a
+  heading for each disc. Your library is re-sorted once by itself, no rescan.
+- **Find tags online.** On an album page tap the magnifier in the corner, or
+  choose *Find tags online* in a track's menu. Sonix searches MusicBrainz,
+  shows the albums it found and the new titles, and *Apply* fixes them. The
+  fixes are kept in Sonix's library (`sonix/tag_fixes.txt`), so your music
+  files are never changed; *Original tags* at the top of the results undoes
+  them. Needs Wi-Fi.
+- **Filter field in the lists.** Albums, artists and the other library lists
+  have a field at the top: type a few letters to keep only the matching rows.
+- **Natural sort**: "Track 2" now comes before "Track 10".
+- **Standby time on a slider**, from 1 minute to 12 hours, plus a *Custom*
+  field. *Settings > Power.*
+- **YouTube Music plays sooner and more reliably.** A track starts while the
+  rest is still downloading, tracks are no longer cut short or skipped, and
+  Opus tracks no longer stop early. New: *Start mix* on a song (a radio of
+  similar songs), and search finds official playlists.
+- **Screensaver visualizer.** With the album cover as the screensaver you can
+  add a moving spectrum, Neon or LED. *Settings > Screen > Screensaver >
+  Visualizer.*
+- **Bigger volume steps**: one press of a volume key can now change the
+  volume by up to 10 percent (*Volume steps*).
+- **Fix**: on the Music tiles page, swiping on the bottom strip scrolls the
+  page first and opens Cover Flow only at the end of the page.
+- **Screenshots only with the screen on**, so keys pressed together in a
+  pocket no longer save black pictures to the card.
+
+The YouTube Music, list filter, natural sort, standby slider and visualizer
+work comes from other Sonix forks, by Triana Yulianto, CookieCaptainD and
+mr-f0xx (see Credits). Your sign-ins, keys and settings are kept by the update.
+
 ## How it works
 
 ```
@@ -468,6 +524,9 @@ This fork stands on other people's work. Thank you.
 | Playlists from the card's Playlists folder | [cbec-dev/sonix-player](https://github.com/cbec-dev/sonix-player) (`sd-playlists`) | cbec-dev | GPL v3 |
 | Last.fm QR sign-in, auto sleep timer | [CookieCaptainD/sonix-player](https://github.com/CookieCaptainD/sonix-player) (`feat/lastfm-token-auth`, `feat/issue-41-auto-sleep`) | CookieCaptainD | GPL v3 |
 | Lyrics text size and per-track timing (idea, table, offset handling; rewritten here) | [mr-f0xx/sonix-player-tempotec-v1](https://github.com/mr-f0xx/sonix-player-tempotec-v1) | mr-f0xx | GPL v3 |
+| YouTube Music: playback starts from a prebuffer while the rest downloads, tracks no longer cut short or skipped, Opus early-stop fix, Start mix and official playlist search | [trianayulianto/sonix-ap80](https://github.com/trianayulianto/sonix-ap80) (fork of this port) | Triana Yulianto | GPL v3 |
+| Search inside album and artist lists, natural sort ("Track 2" before "Track 10"), standby time on a slider (1 to 720 minutes) | [CookieCaptainD/sonix-player](https://github.com/CookieCaptainD/sonix-player) (`feat/search-filter-clean`, `feat/natural-sort-keys`, `fix/standby-custom-time-rebased`) | CookieCaptainD | GPL v3 |
+| Screensaver spectrum visualizer (Neon and LED), larger volume key step | [mr-f0xx/sonix-player-tempotec-v1](https://github.com/mr-f0xx/sonix-player-tempotec-v1) | mr-f0xx | GPL v3 |
 | `.m4b` files that showed 0:00 | [chrsgrhm/sonix-player](https://github.com/chrsgrhm/sonix-player) | Chris Graham | GPL v3 |
 | Target curves for AutoEq (Diamond β, HiFiEndgame, PEQdB Ultra and the others in the list) | [PEQdB](https://peqdb.com/) studio; the curves' own authors are named there (Diamond: S. Chala, *An Optimized Headphone Target Response Curve*) | PEQdB and the authors of each curve | curve values only, as differences from AutoEq's target |
 | AutoEq targets the differences are taken from | [AutoEq](https://github.com/jaakkopasanen/AutoEq) `targets/` | Jaakko Pasanen | curve values only |

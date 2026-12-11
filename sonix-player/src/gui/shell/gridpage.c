@@ -1634,6 +1634,12 @@ void gridpage_set_scrolling(lv_obj_t *grid) {
 	lv_obj_set_scrollable(grid, true);
 	lv_obj_set_scroll_dir(grid, LV_DIR_VER);
 	lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_ACTIVE);
+	// The text menu remembers whether the page scrolled before it took over,
+	// and may have looked before this call: it has to know it does now.
+	text_grid_t *tg = text_info(grid);
+	if (tg) {
+		tg->scrolls = true;
+	}
 	// No give past either end, so the page does not bounce under a pull from
 	// the bottom edge, which belongs to the album carousel
 	// (coverflow_attach_edge).
