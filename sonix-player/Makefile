@@ -439,7 +439,7 @@ TEST_CFLAGS = -O2 -g -Wall -Wextra -I.
 TEST_BINS = build_tests/test_seekpolicy build_tests/test_keymap build_tests/test_hookclicks \
 			build_tests/test_streamsync build_tests/test_streamcache_store \
 			build_tests/test_xmltext build_tests/test_streampage_queue \
-			build_tests/test_streampage_prefetch
+			build_tests/test_streampage_prefetch build_tests/test_tubesim
 
 test: $(TEST_BINS)
 	./build_tests/test_seekpolicy
@@ -450,11 +450,17 @@ test: $(TEST_BINS)
 	./build_tests/test_xmltext
 	./build_tests/test_streampage_queue
 	./build_tests/test_streampage_prefetch
+	./build_tests/test_tubesim
 	python3 ../scripts/check_languages.py
 
 # The headers are prerequisites so that editing one rebuilds the test, but they
 # stay out of the compiler command: clang would build a precompiled header from
 # a .h on the command line, and with -o naming the test binary that fails.
+
+build_tests/test_tubesim: tests/test_tubesim.c src/system/audio/tubesim.c src/system/core/config.c \
+						 src/system/audio/tubesim.h src/system/core/config.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^) -lm
 
 build_tests/test_seekpolicy: tests/test_seekpolicy.c src/system/input/seekpolicy.c src/system/input/seekpolicy.h
 	@mkdir -p build_tests

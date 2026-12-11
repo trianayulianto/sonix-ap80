@@ -272,6 +272,7 @@ static void refresh(void) {
 
 static void mode_cb(lv_event_t *e) {
 	tubesim_set_mode((int)(intptr_t)lv_event_get_user_data(e));
+	config_save();
 	refresh();
 }
 

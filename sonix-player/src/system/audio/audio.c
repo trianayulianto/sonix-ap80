@@ -919,6 +919,7 @@ static bool pure_now(void) { return bit_perfect && !output_is_bluetooth(); }
 
 void audio_set_bit_perfect(bool on) {
 	bit_perfect = on;
+	tubesim_set_bypass(on);
 	printf("audio: bit-perfect %s\n", on ? "on" : "off");
 }
 

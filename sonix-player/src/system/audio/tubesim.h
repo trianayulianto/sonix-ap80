@@ -17,7 +17,7 @@
 //         mains hum (50 Hz with its 100 and 150 Hz harmonics, same in both
 //         channels), each with its own level. Only heard while music plays.
 //
-// Settings live in [sound] tube_mode, tube_drive, tube_tone, tube_hiss and
+// Settings live in [sound] sound_character_mode, tube_drive, tube_tone, tube_hiss and
 // tube_hum. All levels are 0..100.
 
 enum {
@@ -27,13 +27,12 @@ enum {
 	TUBESIM_MODES
 };
 
-// Whether "Sound character" is offered at all. 0 while the voicings are
-// still being tuned: the row in Music, the control-centre button and the
-// processing itself are all gone, whatever the settings file says, so a card
-// that had it on plays clean. The settings stay in the file for later.
-#define TUBESIM_AVAILABLE 0
+// Gates the Music row, control-centre button and audio processing together.
+#define TUBESIM_AVAILABLE 1
 
 void tubesim_init(void);
+// Bit-perfect skips the effect without changing the listener's saved mode.
+void tubesim_set_bypass(bool on);
 
 // Which valve the Tube mode models (Koren's published constants): 0 12AX7 /
 // ECC83, 1 12AT7 / ECC81, 2 12AU7 / ECC82, 3 6DJ8 / ECC88 / 6922. Saved as

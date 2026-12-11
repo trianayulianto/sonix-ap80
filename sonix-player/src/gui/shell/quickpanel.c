@@ -1237,9 +1237,7 @@ static void order_load(void) {
 		}
 	}
 
-	// Sound character is not offered in this build (tubesim.h): its button
-	// leaves the grid -- its place stays empty rather than moving the others --
-	// and the list of unused ones.
+	// In builds without Sound character, omit its button without moving the others.
 	if (!TUBESIM_AVAILABLE) {
 		for (int i = 0; i < QP_SLOT_COUNT; i++) {
 			if (slots[i] == QP_BTN_TUBE) {

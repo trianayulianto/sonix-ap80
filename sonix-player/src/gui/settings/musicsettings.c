@@ -2382,7 +2382,7 @@ void musicsettings_init(gui_config_t *cfg) {
 	settingsrow_heading(container, "musicsettings_section_effects");
 	tubepage_init(cfg);
 	tube_row = settingsrow_add(container, "tube_title", NULL, switch_screen_cb, tubepage_screen());
-	lv_obj_set_hidden(tube_row, !TUBESIM_AVAILABLE); // not offered yet: see tubesim.h
+	lv_obj_set_hidden(tube_row, !TUBESIM_AVAILABLE);
 
 	build_soundfield_page(cfg);
 	soundfield_row = settingsrow_add(container, "musicsettings_soundfield", NULL, switch_screen_cb, soundfield_screen);

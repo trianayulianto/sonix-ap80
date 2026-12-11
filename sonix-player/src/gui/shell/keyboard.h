@@ -25,6 +25,7 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 							void *user);
 
 // The tray object itself (for aligning, moving to the foreground...).
+lv_obj_t *keyboard_obj(keyboard_t *kb);
 
 void keyboard_set_visible(keyboard_t *kb, bool visible);
 bool keyboard_is_visible(keyboard_t *kb);
