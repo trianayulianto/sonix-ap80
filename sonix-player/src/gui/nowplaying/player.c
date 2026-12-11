@@ -3572,7 +3572,9 @@ static void apply_custom_art_layout(void) {
 	lv_obj_set_hidden(carousel_next_frame, true);
 
 	if (!custom) {
-		lv_obj_set_style_bg_opa(cover_panel, LV_OPA_COVER, 0);
+		// Alternative keeps the panel see-through: its blurred sleeve fills the
+		// whole screen behind it.
+		lv_obj_set_style_bg_opa(cover_panel, studio_up ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
 		lv_obj_set_style_bg_color(cover_panel, theme()->cover_bg, 0);
 		lv_obj_set_parent(cover_img, cover_panel);
 		lv_image_set_scale(cover_img, LV_SCALE_NONE);
@@ -3773,12 +3775,14 @@ static void update_layout(const device_state_t *state) {
 	// a file, a cached Qobuz or Tidal track, a podcast, a book, a station.
 	bool local = playing_local_file(state);
 	bool lyrics = lyrics_wanted && local;
-	bool studio = false;
-	bool wave = false;
-	bool alt = false;
+	// The glass card, when the Glass skin puts it up, covers the whole page,
+	// so Waveform and Alternative stand aside under it.
+	bool pod = glass_page_wanted();
+	bool studio = !pod && layout_choice == PLAYER_LAYOUT_STUDIO;
+	bool wave = !pod && layout_choice == PLAYER_LAYOUT_ALTERNATIVE && local;
+	bool alt = wave;
 	bool compact = layout_choice == PLAYER_LAYOUT_COMPACT;
 	bool carousel = layout_choice == PLAYER_LAYOUT_CAROUSEL;
-	bool pod = glass_page_wanted();
 	bool full_backdrop = studio || pod;
 	podplayer_set_active(pod);
 	back_btn_hidden_in_player(podplayer_is_active());
@@ -5668,6 +5672,12 @@ const lyrics_t *player_current_lyrics(void) {
 
 void player_lyrics_search(void) { lyrics_search_start(); }
 
+bool player_playing_local_file(void) {
+	device_state_t state;
+	device_state_get(&state);
+	return playing_local_file(&state);
+}
+
 bool player_cover_tone(uint32_t *tone) {
 	if (!current_cover.pixels) {
 		return false;
@@ -7286,10 +7296,8 @@ void player_init(gui_config_t *cfg) {
 	// Whichever arrangement was left selected, now that every widget it moves
 	// exists.
 	int saved = (int)config_get_int("screen", "player_layout_alt", 0);
-	layout_choice = (saved == (int)PLAYER_LAYOUT_COMPACT)	 ? PLAYER_LAYOUT_COMPACT
-					: (saved == (int)PLAYER_LAYOUT_CAROUSEL) ? PLAYER_LAYOUT_CAROUSEL
-					: (saved == (int)PLAYER_LAYOUT_POD)		 ? PLAYER_LAYOUT_POD
-															 : PLAYER_LAYOUT_STANDARD;
+	layout_choice = (saved >= (int)PLAYER_LAYOUT_STANDARD && saved <= (int)PLAYER_LAYOUT_POD) ? (player_layout_t)saved
+																						   : PLAYER_LAYOUT_STANDARD;
 	cover_accent = config_get_bool("screen", "cover_accent", false);
 
 	int bm = (int)config_get_int("screen", "player_backdrop_mode", PLAYER_BACKDROP_BLUR);

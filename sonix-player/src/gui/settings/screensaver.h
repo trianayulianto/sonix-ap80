@@ -38,6 +38,19 @@ typedef enum {
 screensaver_source_t screensaver_source(void);
 void screensaver_set_source(screensaver_source_t source);
 
+// A spectrum of what is playing, in place of the album artwork (the card's
+// pictures are never replaced). Off by default; "screen"/"screensaver_visualizer".
+// Neon: eight bars in the accent colour. LED: sixteen bars with peak caps on
+// a dark red field, like a hi-fi spectrum analyser.
+typedef enum {
+	SCREENSAVER_VIZ_OFF = 0,
+	SCREENSAVER_VIZ_NEON,
+	SCREENSAVER_VIZ_LED,
+} screensaver_visualizer_t;
+
+screensaver_visualizer_t screensaver_visualizer(void);
+void screensaver_set_visualizer(screensaver_visualizer_t style);
+
 // Where the card is mounted, for the Screensaver folder below. Called at
 // startup and again whenever a card is attached, like every other module that
 // keeps a path on the card (see card_databases_attach).

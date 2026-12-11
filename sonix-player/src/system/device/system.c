@@ -1443,8 +1443,10 @@ static bool combo_press(int code) {
 	}
 
 	// Read outside the lock: they read the configuration and the screen state,
-	// and neither changes a thousand times a second.
-	bool screenshot = screenshot_enabled();
+	// and neither changes a thousand times a second. A screenshot needs the
+	// screen on: with it off the picture would be black, and keys squeezed in
+	// a pocket would fill the card with them.
+	bool screenshot = screenshot_enabled() && power_screen_is_on();
 	bool lock = key_lock_gesture_armed();
 
 	bool fire_screenshot = false;

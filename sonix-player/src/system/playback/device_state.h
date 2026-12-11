@@ -44,6 +44,9 @@ void device_state_get(device_state_t *out);
 // and no sysfs: cheap enough to call every second. GUI thread only.
 const song_metadata_t *device_state_loaded_metadata(const char **file_out);
 
+// Reads the loaded track's tags again, after its tag corrections changed.
+void device_state_reread_tags(void);
+
 // Loads and starts playing a new file: reads its metadata (cached for
 // subsequent device_state_get() calls) and starts playback. Also (re)builds
 // the folder playback queue from the file's directory, so playback can

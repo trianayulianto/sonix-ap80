@@ -74,6 +74,8 @@ static lv_obj_t *screensaver_album_pill;
 static lv_obj_t *screensaver_images_pill;
 static lv_obj_t *screensaver_show_date_row;
 static lv_obj_t *screensaver_show_date_switch;
+static lv_obj_t *screensaver_viz_card;
+static lv_obj_t *screensaver_viz_pills[3];
 
 static void doubletap_toggle_cb(lv_event_t *e) {
 	(void)e;
@@ -107,6 +109,14 @@ static void screensaver_refresh(void) {
 	screensaver_source_t source = screensaver_source();
 	settingsrow_pill_active(screensaver_album_pill, source == SCREENSAVER_SOURCE_ALBUM);
 	settingsrow_pill_active(screensaver_images_pill, source == SCREENSAVER_SOURCE_IMAGES);
+	// The visualizer takes the album artwork's place, so it is offered only
+	// with the screensaver on and showing the album.
+	if (screensaver_viz_card) {
+		lv_obj_set_hidden(screensaver_viz_card, !on || source != SCREENSAVER_SOURCE_ALBUM);
+		for (int i = 0; i < 3; i++) {
+			settingsrow_pill_active(screensaver_viz_pills[i], (int)screensaver_visualizer() == i);
+		}
+	}
 	if (screensaver_show_date_switch) {
 		if (screensaver_get_show_date()) {
 			lv_obj_add_state(screensaver_show_date_switch, LV_STATE_CHECKED);
@@ -141,6 +151,14 @@ static void screensaver_source_cb(lv_event_t *e) {
 	}
 
 	screensaver_set_source(chosen);
+	screensaver_refresh();
+}
+
+static void screensaver_viz_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	screensaver_set_visualizer((screensaver_visualizer_t)(intptr_t)lv_event_get_user_data(e));
 	screensaver_refresh();
 }
 
@@ -375,6 +393,16 @@ static void build_screen_page(gui_config_t *cfg) {
 	if (screensaver_get_show_date()) {
 		lv_obj_add_state(screensaver_show_date_switch, LV_STATE_CHECKED);
 	}
+
+	// What can stand in for the artwork: nothing, or one of two spectrums.
+	lv_obj_t *viz_row;
+	screensaver_viz_card = settingsrow_pills(container, "screensaver_visualizer", &viz_row);
+	screensaver_viz_pills[SCREENSAVER_VIZ_OFF] =
+		settingsrow_pill(viz_row, "screensaver_viz_off", SCREENSAVER_VIZ_OFF, screensaver_viz_cb);
+	screensaver_viz_pills[SCREENSAVER_VIZ_NEON] =
+		settingsrow_pill_text(viz_row, "Neon", SCREENSAVER_VIZ_NEON, screensaver_viz_cb);
+	screensaver_viz_pills[SCREENSAVER_VIZ_LED] =
+		settingsrow_pill_text(viz_row, "LED", SCREENSAVER_VIZ_LED, screensaver_viz_cb);
 
 	screensaver_refresh();
 	theme_register_refresh(screensaver_refresh);

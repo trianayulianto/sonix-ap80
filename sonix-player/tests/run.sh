@@ -9,3 +9,7 @@ cc -O2 -Wall -Wextra -I. -o /tmp/crossfade_test \
 /tmp/crossfade_test
 
 python3 tests/check_crossfade_language_keys.py
+
+cc -O2 -Wall -Wextra -I. -o /tmp/discname_test \
+   tests/discname_test.c src/system/library/discname.c
+/tmp/discname_test

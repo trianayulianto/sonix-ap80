@@ -9,7 +9,20 @@
 
 lv_obj_t *playerstylepage_screen;
 
-static lv_obj_t *layout_pill[4];
+// The upstream three first, in their own order, then the ones added since.
+static const struct {
+	const char *label;
+	player_layout_t layout;
+} LAYOUTS[] = {
+	{"musicsettings_layout_standard", PLAYER_LAYOUT_STANDARD},
+	{"musicsettings_layout_alternative", PLAYER_LAYOUT_ALTERNATIVE},
+	{"musicsettings_layout_studio", PLAYER_LAYOUT_STUDIO},
+	{"Square", PLAYER_LAYOUT_COMPACT},
+	{"Carousel", PLAYER_LAYOUT_CAROUSEL},
+	{"musicsettings_layout_pod", PLAYER_LAYOUT_POD},
+};
+#define LAYOUT_COUNT ((int)(sizeof(LAYOUTS) / sizeof(LAYOUTS[0])))
+static lv_obj_t *layout_pill[LAYOUT_COUNT];
 static lv_obj_t *backdrop_pill[3];
 static lv_obj_t *radius_pill[4];
 static lv_obj_t *border_pill[3];
@@ -22,10 +35,9 @@ static const int RADIUS_VALUES[4] = {0, 8, 14, 24};
 
 static void refresh_pills(void) {
 	player_layout_t layout = player_layout_get();
-	settingsrow_pill_active(layout_pill[0], layout == PLAYER_LAYOUT_STANDARD);
-	settingsrow_pill_active(layout_pill[1], layout == PLAYER_LAYOUT_COMPACT);
-	settingsrow_pill_active(layout_pill[2], layout == PLAYER_LAYOUT_CAROUSEL);
-	settingsrow_pill_active(layout_pill[3], layout == PLAYER_LAYOUT_POD);
+	for (int i = 0; i < LAYOUT_COUNT; i++) {
+		settingsrow_pill_active(layout_pill[i], layout == LAYOUTS[i].layout);
+	}
 
 	player_backdrop_mode_t bm = player_backdrop_mode_get();
 	for (int i = 0; i < 3; i++) {
@@ -101,10 +113,9 @@ void playerstylepage_init(gui_config_t *cfg) {
 
 	lv_obj_t *layout_pills;
 	settingsrow_pills(container, "musicsettings_player_layout", &layout_pills);
-	layout_pill[0] = settingsrow_pill(layout_pills, "musicsettings_layout_standard", PLAYER_LAYOUT_STANDARD, layout_cb);
-	layout_pill[1] = settingsrow_pill(layout_pills, "Square", PLAYER_LAYOUT_COMPACT, layout_cb);
-	layout_pill[2] = settingsrow_pill(layout_pills, "Carousel", PLAYER_LAYOUT_CAROUSEL, layout_cb);
-	layout_pill[3] = settingsrow_pill(layout_pills, "musicsettings_layout_pod", PLAYER_LAYOUT_POD, layout_cb);
+	for (int i = 0; i < LAYOUT_COUNT; i++) {
+		layout_pill[i] = settingsrow_pill(layout_pills, LAYOUTS[i].label, LAYOUTS[i].layout, layout_cb);
+	}
 
 	lv_obj_t *backdrop_pills;
 	settingsrow_pills(container, "Player backdrop", &backdrop_pills);

@@ -35,6 +35,7 @@
 #include "src/system/library/cue.h"
 #include "src/system/library/folderorder.h"
 #include "src/system/library/playlists.h"
+#include "src/system/library/library.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/subsonic.h"
@@ -340,7 +341,7 @@ static int entry_cmp(const void *a, const void *b) {
 	if (cue_order_tracks(fa, fb, &by_track)) {
 		return by_track;
 	}
-	return strcasecmp(fa, fb);
+	return library_natural_compare(fa, fb);
 }
 
 // ---------------------------------------------------------------------------

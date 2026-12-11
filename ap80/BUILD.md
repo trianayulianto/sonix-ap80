@@ -68,14 +68,18 @@ Sonix writes its log to `sonix/sonix_player.log` (`sonix.sh` sets `SONIX_LOG`);
 A skin is a small text file in `sonix/resource/themes/`:
 
 ```
-name = Nothing
+name = Mosaic
 screen = 0x000000
-card = 0x101010
-list_row = 0x1A1A1A
+card = 0x141414
+list_row = 0x1B1B1B
 text_primary = 0xFFFFFF
-text_muted = 0x8A8A8A
-accent = 0xD71921        # optional
+text_muted = 0x9A9A9A
+accent = 0xE5337A        # optional
 ```
+
+The files of the Not a Thing skins are still called `Nothing.theme` and
+`Nothing-Light.theme` (with `name = Nothing`), so settings saved by older
+versions keep working; Sonix shows them as Not a Thing.
 
 ### Streaming keys
 

@@ -230,6 +230,10 @@ void player_toggle_favourite(void);
 void player_mode_changed(void);
 const lyrics_t *player_current_lyrics(void);
 void player_lyrics_search(void);
+
+// Whether the loaded track is a file on the card: not a stream, a podcast, an
+// audiobook or a renderer's.
+bool player_playing_local_file(void);
 void player_open_more_menu(lv_obj_t *anchor);
 
 typedef enum {

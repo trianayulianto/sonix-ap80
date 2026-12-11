@@ -127,7 +127,7 @@ void input_set_key_lock(bool on);
 // on the headphone cable and from Bluetooth headphones alike. Clamped to
 // VOLUME_STEP_MIN..VOLUME_STEP_MAX; VOLUME_STEP_MIN until set.
 #define VOLUME_STEP_MIN 1
-#define VOLUME_STEP_MAX 5
+#define VOLUME_STEP_MAX 10
 void input_set_volume_step(int percent);
 
 // How far one step of a held skip key seeks, in seconds, per direction (back,
