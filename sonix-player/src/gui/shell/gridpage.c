@@ -1342,6 +1342,7 @@ static void shape_tile(lv_obj_t *tile) {
 		lv_obj_set_style_bg_opa(tile, LV_OPA_TRANSP, pressed);
 		lv_obj_set_style_border_width(tile, 0, 0);
 		lv_obj_set_style_border_width(tile, 0, pressed);
+		lv_obj_set_style_shadow_width(tile, 0, 0);
 		lv_obj_set_style_radius(tile, 0, 0);
 		lv_obj_set_style_pad_all(tile, 0, 0);
 		lv_obj_set_style_pad_bottom(tile, 0, 0);
