@@ -57,6 +57,7 @@ typedef struct {
 } bq_t;
 
 static volatile int mode, drive = DEF_DRIVE, tone = DEF_TONE, hiss, hum;
+static volatile bool bypass;
 static volatile int settings_version = 1;
 static int built_version, built_rate, built_mode = -1;
 
@@ -262,7 +263,9 @@ void tubesim_init(void) {
 	valve = clampi((int)config_get_int("sound", "tube_valve", 0), 0, TUBESIM_VALVES - 1);
 	build_halfband();
 	build_table(valve);
-	mode = clampi((int)config_get_int("sound", "tube_mode", TUBESIM_OFF), 0, TUBESIM_MODES - 1);
+	// Ignore the old preview's tube_mode: restoring that key on upgrade would
+	// change the sound before the listener opts in. Keep their valve and tuning.
+	mode = clampi((int)config_get_int("sound", "sound_character_mode", TUBESIM_OFF), 0, TUBESIM_MODES - 1);
 	if (!TUBESIM_AVAILABLE) {
 		mode = TUBESIM_OFF; // not offered in this build: see tubesim.h
 	}
@@ -278,11 +281,12 @@ void tubesim_set_mode(int m) {
 		return;
 	}
 	mode = clampi(m, 0, TUBESIM_MODES - 1);
-	config_set_int("sound", "tube_mode", mode);
+	config_set_int("sound", "sound_character_mode", mode);
 	if (mode != TUBESIM_OFF) config_set_int("sound", "tube_last", mode);
 	settings_version++;
 }
 int tubesim_get_mode(void) { return mode; }
+void tubesim_set_bypass(bool on) { bypass = on; }
 
 void tubesim_toggle(void) {
 	if (mode != TUBESIM_OFF) {
@@ -541,7 +545,8 @@ static void run(int n, int ch) {
 }
 
 static bool prepare(int frames, int ch, int rate) {
-	if (mode == TUBESIM_OFF || frames <= 0 || rate <= 0 || ch < 1 || ch > MAXCH) {
+	if (bypass || mode == TUBESIM_OFF || frames <= 0 || rate <= 0 || ch < 1 || ch > MAXCH) {
+		built_mode = -1; // Don't resume with filter history from before the bypass.
 		level_now = 0.0f;
 		return false;
 	}
