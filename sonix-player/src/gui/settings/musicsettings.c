@@ -47,11 +47,11 @@
 lv_obj_t *musicsettings_screen;
 
 // ---------------------------------------------------------------------------
-// Filters: the CS43198's four digital filters, the same set the stock player
-// exposes (ALSA "Digital Filter" 0..3, decompile FUN_004803e0). The ES9219
-// (AP80 Pro Max) has two, linear phase and hybrid fast roll-off (datasheet
-// names; the config and language keys keep their older names), kept under a
-// key of their own: an index saved for the four-filter list means another filter there.
+// Filters: the DAC's digital filter menu. The CS boards offer the chip's
+// four interpolation filters (ALSA "Digital Filter" 0..3, decompile
+// FUN_004803e0); the AP80 Pro Max's ES9219 offers the stock three, labelled
+// as its play_settings.ini labels them. The values, the mapping and when a
+// write is needed live in dacfilter.c; alsa-controls.c owns the instance.
 // ---------------------------------------------------------------------------
 
 static lv_obj_t *dacfilter_screen;
@@ -64,21 +64,26 @@ static const char *const FILTER_NAMES[4] = {
 	"musicsettings_slow_roll_off_phase_compensated",
 };
 
-static const char *const FILTER_NAMES_ES9219[2] = {
-	"musicsettings_filter_fast_roll_off",
-	"musicsettings_filter_slow_roll_off",
+// The ES9219's three, in the stock dialog's order (sharp, slow,
+// minimum_phase).
+static const char *const FILTER_NAMES_ES9219[3] = {
+	"musicsettings_apodizing_fast_roll_off",
+	"musicsettings_linear_phase_fast_roll_off",
+	"musicsettings_minimum_phase",
 };
 
 static const char *filter_config_key(void) { return alsa_board_is_es9219() ? "dac_filter_es9219" : "dac_filter"; }
 
 static int saved_filter(void) {
-	int filter = (int)config_get_int("audio", filter_config_key(), 0);
-	return filter >= 0 && filter < alsa_dac_filter_count() ? filter : 0;
+	// Older AP80 builds stored their three choices under the shared key.
+	long fallback = alsa_board_is_es9219() ? config_get_int("audio", "dac_filter", 0) : 0;
+	return alsa_dac_filter_sanitize((int)config_get_int("audio", filter_config_key(), fallback));
 }
 
 static void refresh_filter_checks(void) {
 	int active = saved_filter();
-	for (int i = 0; i < 4; i++) {
+	int count = alsa_dac_filter_count();
+	for (int i = 0; i < count; i++) {
 		if (filter_checks[i]) {
 			lv_label_set_text(filter_checks[i], i == active ? "\xE2\x9C\x93" : "");
 			lv_obj_set_style_text_color(filter_checks[i], theme()->accent, 0);
@@ -100,9 +105,10 @@ static void build_filter_page(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(dacfilter_screen, cfg, "musicsettings_filters");
 
 	bool es9219 = alsa_board_is_es9219();
-	for (int i = 0; i < alsa_dac_filter_count(); i++) {
-		settingsrow_add(container, es9219 ? FILTER_NAMES_ES9219[i] : FILTER_NAMES[i], &filter_checks[i], filter_row_cb,
-						(void *)(intptr_t)i);
+	int count = alsa_dac_filter_count();
+	const char *const *names = es9219 ? FILTER_NAMES_ES9219 : FILTER_NAMES;
+	for (int i = 0; i < count; i++) {
+		settingsrow_add(container, names[i], &filter_checks[i], filter_row_cb, (void *)(intptr_t)i);
 		lv_obj_set_style_text_font(filter_checks[i], &font_ui_26, 0);
 	}
 

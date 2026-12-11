@@ -503,8 +503,9 @@ New in 2.1.1:
   instead of the sound moving to the empty 3.5 mm jack (from upstream Sonix).
 - **USB card sharing** is offered to a computer also when the card was put in
   after the player was switched on.
-- **DAC filter names** now match the ES9219 datasheet: *Linear phase, fast
-  roll-off* (factory) and *Hybrid, fast roll-off*. Your saved choice stays.
+- **DAC filters**: upstream now names the two ES9219 filter shapes *Linear phase,
+  fast roll-off* and *Hybrid, fast roll-off*. This build keeps the AP80's three
+  stock menu choices and your saved selection. The last two use the same shape.
 
 The USB card sharing and filter name fixes come from the Jaegerwood fork of
 this port (see Credits). Your sign-ins, keys and settings are kept by the update.
