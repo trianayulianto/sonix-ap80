@@ -44,6 +44,9 @@ void settingsrow_title_corner_below(lv_obj_t *title, bool below);
 // Gives `head`, a label a page keeps in place of `title`, the face, colour and
 // place of the text look's big heading.
 void settingsrow_big_heading_for(lv_obj_t *head, lv_obj_t *title, lv_obj_t *screen);
+// The face the big heading is drawn with now, at the panel's scale; the text
+// grid's flight checks compare a label's font against it.
+const lv_font_t *settingsrow_head_font(void);
 
 // The heading a settingsrow_page() built, for a page whose title changes after
 // it is built (Language names itself in two languages and one of them moves).

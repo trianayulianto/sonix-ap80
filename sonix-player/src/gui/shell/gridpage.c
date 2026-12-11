@@ -1080,7 +1080,7 @@ bool gridpage_text_enter(lv_obj_t *screen, int dir) {
 		known = known || lv_obj_get_child(t->grid, (int32_t)i) == tile;
 	}
 	lv_obj_t *word = known ? lv_obj_get_child(tile, TILE_WORD_CHILD) : NULL;
-	bool face_ok = t->back_font == &font_ui_72 || (text_head_font && t->back_font == text_head_font);
+	bool face_ok = t->back_font == settingsrow_head_font() || (text_head_font && t->back_font == text_head_font);
 	t->back_tile = NULL;
 	if (!word || !face_ok || !text_word_font) {
 		text_arrive_in_turn(t);
