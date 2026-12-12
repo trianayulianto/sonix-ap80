@@ -89,20 +89,14 @@ on the same device (`/usr/bin/hiby_player`) each time it starts, keeps them in
 memory only and never writes them anywhere (`src/system/streaming/hibykeys.h`,
 `hibytidal.h`). A keys file still wins over that. Podcast Index and Last.fm need
 your own keys; see "Streaming keys" in the original [README](../README.sonix.md).
-YouTube Music searches and plays without any key. To sign in to your account,
-create your own OAuth client of type "TVs and Limited Input devices" in Google
-Cloud and put it in `sonix/resource/components/streaming-keys.ini`:
-
-```
-[youtube]
-client_id = ...
-client_secret = ...
-```
-
-Never share that file or commit it. The card package has an empty template next
-to it, `streaming-keys.ini.example`: copy it, name the copy `streaming-keys.ini`
-and fill it in. Updates replace the example, never your own file, and a line
-with an empty value is ignored.
+YouTube Music searches and plays without any key. Signing in to your account
+(likes, playlists, play history) uses the browser session rather than an API
+key: on a computer, sign in to music.youtube.com, export the session with
+[ytmusicapi](https://github.com/sigma67/ytmusicapi)'s `browser.json` helper
+(or save the page's `Cookie` header as text), and upload the file to the card's
+root folder with Wi-Fi Transfer. Then open *Streaming > YouTube Music > Sign in*
+and tap *Check*: Sonix imports the session, keeps its own copy and deletes the
+uploaded file. Do this from a network you trust -- the cookie is the account.
 
 Last.fm keys can also be typed in on the player (Streaming > Last.fm > Enter
 the keys); they are kept in `sonix/device_config.ini` under `[lastfm]`, and a

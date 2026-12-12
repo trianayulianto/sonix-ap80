@@ -36,6 +36,7 @@
 #include "src/system/device/system.h"
 #include "src/system/streaming/ytm.h"
 #include "src/system/streaming/ytmcache.h"
+#include "src/system/streaming/ytmstats.h"
 #include "src/system/streaming/streamturn.h"
 #include "src/system/streaming/ytmsync.h"
 #include "src/system/core/utils.h"
@@ -85,8 +86,7 @@ static streampage_busy_t busy;
 
 typedef enum {
 	JOB_NONE = 0,
-	JOB_LOGIN_BEGIN,
-	JOB_LOGIN_POLL,
+	JOB_LOGIN_IMPORT,
 	JOB_SEARCH_TRACKS,
 	JOB_SEARCH_ALBUMS,
 	JOB_SEARCH_ARTISTS,
@@ -190,8 +190,7 @@ static int list_lead;
 
 static void rebuild_home(void);
 static void row_clicked_cb(lv_event_t *e);
-static void login_code_arrived(void);
-static void login_poll_result(void);
+static void login_done(void);
 static void login_failed(const char *why);
 static void featured_gone(int slot);
 
@@ -600,10 +599,9 @@ static void job_done_cb(void *user) {
 	streampage_busy_hide(&busy);
 
 	if (result_error[0]) {
-		// Login has its own page to report on. A transient popup would leave
-		// the spinner turning on a code that will never arrive, with no way to
-		// retry.
-		if (result_kind == JOB_LOGIN_BEGIN || result_kind == JOB_LOGIN_POLL) {
+		// Sign-in has its own page to report on. A transient popup would leave
+		// the page looking like the import never ran, with no way to retry.
+		if (result_kind == JOB_LOGIN_IMPORT) {
 			login_failed(result_error);
 			job_result_taken();
 			return;
@@ -622,12 +620,8 @@ static void job_done_cb(void *user) {
 	}
 
 	switch (result_kind) {
-	case JOB_LOGIN_BEGIN:
-		login_code_arrived();
-		break;
-
-	case JOB_LOGIN_POLL:
-		login_poll_result();
+	case JOB_LOGIN_IMPORT:
+		login_done();
 		break;
 
 	case JOB_PLAY:
@@ -1086,6 +1080,7 @@ static bool prepare_track(const ytm_track_t *track, char *path, size_t size) {
 		free(stream);
 		return false;
 	}
+	ytmstats_arm(path, stream->play_url, stream->watch_url);
 
 	// The real name against the one the queue guessed. If they differ, the
 	// whole queue points at a file that does not exist -- exactly the kind of
@@ -1155,6 +1150,7 @@ static void do_play_list(const ytm_track_t *tracks, int count, int index) {
 		free(stream);
 		return;
 	}
+	ytmstats_arm(path, stream->play_url, stream->watch_url);
 
 	// Only the MIME type is still needed from the manifest, and everything
 	// after this takes a while: holding three kilobytes through the queue
@@ -1349,12 +1345,6 @@ static void queue_watch_cb(lv_timer_t *timer) {
 // the worker thread
 // ---------------------------------------------------------------------------
 
-// What is shown on screen while waiting for the code, and what the worker saw
-// at the last poll. Written by the worker, read by the GUI inside the async:
-// the same rule as the result_* buffers.
-static ytm_login_t login;
-static ytm_login_state_t login_result;
-
 static void *worker_main(void *arg) {
 	(void)arg;
 
@@ -1427,20 +1417,31 @@ static void *worker_main(void *arg) {
 
 		int n = 0;
 		switch (job.kind) {
-		case JOB_LOGIN_BEGIN:
-			memset(&login, 0, sizeof(login));
-			if (!ytm_login_begin(&login)) {
-				snprintf(result_error, sizeof(result_error), "%s", ytm_last_error());
+		case JOB_LOGIN_IMPORT: {
+			char why[256] = "";
+			if (!ytm_import_session(why, sizeof(why))) {
+				// An empty reason means there was nothing to import, which on
+				// a page the user opened on purpose is worth saying.
+				snprintf(result_error, sizeof(result_error), "%s",
+						 why[0] ? why : tr("ytm_login_no_file"));
+				break;
+			}
+			// A file that parses can still be a stale export. One signed
+			// request tells the two apart now, instead of leaving the user to
+			// find out when the first account row comes back empty. A refused
+			// session is dropped again, so the page says "failed" rather than
+			// "signed in" for a cookie YouTube just rejected.
+			ytm_track_t *probe = malloc(sizeof(*probe));
+			if (probe) {
+				ytm_favorite_tracks(0, probe, 1);
+				free(probe);
+				if (!ytm_logged_in()) {
+					ytm_logout();
+					snprintf(result_error, sizeof(result_error), "%s", tr("ytm_login_rejected"));
+				}
 			}
 			break;
-		case JOB_LOGIN_POLL:
-			login_result = ytm_login_poll(&login);
-			// Only this thread knows why: ytm_last_error() is per-thread and
-			// would come back empty from the GUI.
-			if (login_result == YTM_LOGIN_ERROR) {
-				snprintf(result_error, sizeof(result_error), "%s", ytm_last_error());
-			}
-			break;
+		}
 
 		case JOB_SEARCH_TRACKS:
 			n = ytm_search_tracks(job.text, off, result_tracks + off, want);
@@ -1618,8 +1619,7 @@ static bool inflight_valid;
 static bool inflight_is_back; // going back consumes a step instead of adding one
 
 static bool job_is_list(job_kind_t kind) {
-	return kind != JOB_PLAY && kind != JOB_START_MIX && kind != JOB_LOGIN_BEGIN && kind != JOB_LOGIN_POLL &&
-		   kind != JOB_NONE;
+	return kind != JOB_PLAY && kind != JOB_START_MIX && kind != JOB_LOGIN_IMPORT && kind != JOB_NONE;
 }
 
 // Jobs that start playback rather than open a list: they need the rows already
@@ -1708,7 +1708,7 @@ static void run(const job_t *job, const char *waiting_text) {
 	start_worker();
 	// No veil for playback or a mix (they open the player once the music
 	// starts), nor for login, which has its own spinner on the code page.
-	if (!job_keeps_list(job->kind) && job->kind != JOB_LOGIN_BEGIN && job->kind != JOB_LOGIN_POLL) {
+	if (!job_keeps_list(job->kind) && job->kind != JOB_LOGIN_IMPORT) {
 		streampage_busy_show(&busy, waiting_text);
 	}
 	submit(job);
@@ -1894,189 +1894,65 @@ static void build_search_page(gui_config_t *cfg) {
 // ---------------------------------------------------------------------------
 // login
 //
-// Nothing is typed here: YouTube Music closed direct login for third-party programs,
-// and what remains is the device-code flow (see ytm.h). The player asks for
-// a code, shows it in large type, and the user enters it on a phone; meanwhile
-// YouTube Music is polled every few seconds to see whether anyone has.
+// Signing in needs no typing and no code: YouTube accepts a browser's own
+// session and nothing else. The user exports their music.youtube.com cookies
+// (ytmusicapi's browser.json, or the raw Cookie header) on a computer, copies
+// the file to the card, and taps Check here. ytm.c reads it, keeps its own copy
+// and deletes the dropped file.
 //
-// The polls are made by the worker, one at a time, and paced by an LVGL timer
-// on the GUI thread: a sleep-and-retry loop inside a single job would hold the
-// worker for the whole life of the code, which is minutes.
-//
-// The polling stops when the page is left, or it would be one request every two
-// seconds forever, and sooner or later a login succeeding by itself on a page
-// nobody is looking at.
+// The import is one worker job, started when the page opens and repeated by the
+// button. Nothing polls: a stale cookie is not a login attempt to wait on.
 // ---------------------------------------------------------------------------
 
 static lv_obj_t *login_hint;
-// The login QR. 200 px on a 480 px screen: large enough for a camera to read
-// it from half a metre, small enough to leave room for the written code below.
-#define LOGIN_QR_SIZE 200
-// The quiet zone, the white border around it. The standard asks for four
-// modules; here it is a fixed border, which works better at this size.
-#define LOGIN_QR_QUIET 10
-
-static lv_obj_t *login_qr;
-static lv_obj_t *login_url;
-static lv_obj_t *login_code;
-static lv_obj_t *login_spin;
 static lv_obj_t *login_message;
+static lv_obj_t *login_spin;
 static lv_obj_t *login_retry;
 
-static lv_timer_t *login_timer;
-static int login_elapsed;	// seconds since the code arrived
-static bool login_active;	// the page is open and the flow is running
-static bool login_polling;	// a poll is in flight: never two at once
+static bool login_active;	// the page is on screen
+static bool login_checking; // an import job is in flight
 
 static void login_set_visible(lv_obj_t *widget, bool visible) {
 	if (!widget) {
 		return;
 	}
-	if (visible) {
-		lv_obj_set_hidden(widget, false);
-	} else {
-		lv_obj_set_hidden(widget, true);
-	}
+	lv_obj_set_hidden(widget, !visible);
 }
 
-static void login_stop(void) {
-	login_active = false;
-	login_polling = false;
-	if (login_timer) {
-		lv_timer_delete(login_timer);
-		login_timer = NULL;
+// Signed in: back to the main page, which now has the account rows.
+static void login_done(void) {
+	login_checking = false;
+	rebuild_home();
+	if (login_active) {
+		switch_screen(ytm_screen);
 	}
+	toast_success("signed_in");
 }
 
-// The flow ended without signing in: say what happened and leave a way to
-// retry. Without the button the only way out would be to go back and re-enter,
-// which on an expired code is what nine users in ten want to do.
-static void login_ended(const char *message) {
-	login_stop();
-	lv_label_set_text(login_hint, "");
-	lv_label_set_text(login_message, message && message[0] ? message : tr("ytm_sign_in_failed"));
-	login_set_visible(login_qr, false);
-	login_set_visible(login_url, false);
-	login_set_visible(login_code, false);
+// Nothing imported: the message says why, and the button stays for another try.
+static void login_failed(const char *why) {
+	login_checking = false;
+	if (!login_active) {
+		return; // the page is gone: nobody left here to tell
+	}
+	lv_label_set_text(login_message, why && why[0] ? why : tr("ytm_sign_in_failed"));
 	login_set_visible(login_spin, false);
 	login_set_visible(login_message, true);
 	login_set_visible(login_retry, true);
 }
 
-static void login_failed(const char *why) {
-	if (!login_active) {
-		return; // the page is gone: nobody left here to tell
-	}
-	login_ended(why);
-}
-
-static void login_poll_result(void) {
-	login_polling = false;
-	// A successful answer counts even if the page stopped waiting meanwhile:
-	// the tokens are already written and the user is signed in, and ignoring it
-	// would show "code expired" to someone who typed the code in time.
-	if (!login_active && login_result != YTM_LOGIN_OK) {
+static void login_check(void) {
+	if (login_checking) {
 		return;
 	}
-	switch (login_result) {
-	case YTM_LOGIN_PENDING:
-		break; // nobody has typed it yet: keep polling
-	case YTM_LOGIN_OK:
-		login_stop();
-		rebuild_home();
-		if (lv_screen_active() == login_screen) {
-			switch_screen(ytm_screen);
-		}
-		toast_success("signed_in");
-		break;
-	case YTM_LOGIN_EXPIRED:
-		login_ended(tr("ytm_the_code_has_expired"));
-		break;
-	case YTM_LOGIN_ERROR:
-	default:
-		// Only reached when the worker could not say why: when it can, the
-		// answer goes through result_error and login_failed().
-		login_ended(NULL);
-		break;
-	}
-}
-
-static void login_tick_cb(lv_timer_t *timer) {
-	(void)timer;
-	if (!login_active) {
-		return;
-	}
-	login_elapsed++;
-
-	// The code has a lifetime after which YouTube Music stops recognising it; polling
-	// past that point is pure traffic.
-	if (login.expires_secs > 0 && login_elapsed >= login.expires_secs) {
-		login_ended(tr("ytm_the_code_has_expired"));
-		return;
-	}
-
-	int interval = login.interval_secs > 0 ? login.interval_secs : 2;
-	if (login_elapsed % interval != 0) {
-		return;
-	}
-	if (login_polling) {
-		return; // the previous poll has not come back yet
-	}
-
-	login_polling = true;
-	job_t job = {0};
-	job.kind = JOB_LOGIN_POLL;
-	run(&job, NULL);
-}
-
-// The code arrived: show it, and start the countdown from here.
-static void login_code_arrived(void) {
-	if (!login_active) {
-		return;
-	}
-	lv_label_set_text(login_code, login.user_code);
-	login_set_visible(login_code, true);
-
-	// The QR first: if it generates, the written URL is unnecessary and the
-	// wording changes accordingly -- scan, not type.
-	bool qr_ok = login_qr && login.verification_url[0] &&
-				 lv_qrcode_update(login_qr, login.verification_url, (uint32_t)strlen(login.verification_url)) ==
-					 LV_RESULT_OK;
-
-	login_set_visible(login_qr, qr_ok);
-	login_set_visible(login_url, !qr_ok);
-	if (qr_ok) {
-		lv_label_set_text(login_hint, tr("ytm_login_qr_note"));
-	} else {
-		lv_label_set_text(login_hint, tr("ytm_login_address_note"));
-		lv_label_set_text(login_url, login.verification_url);
-	}
-	login_set_visible(login_spin, true);
+	login_checking = true;
+	lv_label_set_text(login_message, "");
 	login_set_visible(login_message, false);
-	login_set_visible(login_retry, false);
-
-	login_elapsed = 0;
-	if (!login_timer) {
-		login_timer = lv_timer_create(login_tick_cb, 1000, NULL);
-	}
-}
-
-static void login_start(void) {
-	login_stop();
-	login_active = true;
-	login_elapsed = 0;
-
-	lv_label_set_text(login_hint, tr("ytm_asking_code"));
-	lv_label_set_text(login_url, "");
-	lv_label_set_text(login_code, "");
-	login_set_visible(login_url, false);
-	login_set_visible(login_code, false);
 	login_set_visible(login_spin, true);
-	login_set_visible(login_message, false);
 	login_set_visible(login_retry, false);
 
 	job_t job = {0};
-	job.kind = JOB_LOGIN_BEGIN;
+	job.kind = JOB_LOGIN_IMPORT;
 	run(&job, NULL);
 }
 
@@ -2085,22 +1961,18 @@ static void login_retry_cb(lv_event_t *e) {
 	if (switcher_back_drag_active()) {
 		return;
 	}
-	login_start();
+	login_check();
 }
 
-// The page is leaving: the polling stops here, however it was left (chevron,
-// gesture, or a successful login).
 static void login_unloaded_cb(lv_event_t *e) {
 	(void)e;
-	login_stop();
+	login_active = false;
 }
 
 static void paint_login(void) {
-	if (!login_url) {
+	if (!login_retry) {
 		return;
 	}
-	lv_obj_set_style_text_color(login_url, theme()->accent, 0);
-	lv_obj_set_style_text_color(login_code, theme()->text_primary, 0);
 	lv_obj_set_style_bg_color(login_retry, theme()->accent, 0);
 	lv_obj_set_style_text_color(lv_obj_get_child(login_retry, 0), lv_color_white(), 0);
 }
@@ -2112,9 +1984,8 @@ static void build_login_page(gui_config_t *cfg) {
 	settingsrow_title(login_screen, cfg, "ytm_sign_in_to_ytm");
 	int top = settingsrow_content_top(cfg);
 
-	// A single centred column: there is nothing to touch here except the retry
-	// button, and everything on it has to be readable from a distance with a
-	// phone in hand.
+	// A single centred column: instructions, a spinner while the card is read,
+	// a message, and the button.
 	lv_obj_t *box = lv_obj_create(login_screen);
 	lv_obj_set_size(box, cfg->screen_width - 2 * cfg->padding, LV_SIZE_CONTENT);
 	lv_obj_align(box, LV_ALIGN_TOP_MID, 0, top + 20);
@@ -2132,46 +2003,7 @@ static void build_login_page(gui_config_t *cfg) {
 	lv_obj_set_style_text_align(login_hint, LV_TEXT_ALIGN_CENTER, 0);
 	lv_obj_add_style(login_hint, &theme_style_text, 0);
 	lv_obj_set_style_text_font(login_hint, &font_ui_20, 0);
-	lv_label_set_text(login_hint, "");
-
-	// The QR, which is the URL. It encodes verificationUriComplete, the one
-	// that already carries the code, so the phone lands on the filled-in page
-	// without anything being typed.
-	//
-	// Fixed black and white, not theme colours: a QR is an optical target, and
-	// drawing it in the accent colour on a dark background gives a contrast a
-	// camera may not resolve. The white border is not decoration: the quiet
-	// zone is part of the standard, and without it many readers will not lock
-	// onto the code.
-	login_qr = lv_qrcode_create(box);
-	lv_qrcode_set_size(login_qr, LOGIN_QR_SIZE);
-	lv_qrcode_set_dark_color(login_qr, lv_color_black());
-	lv_qrcode_set_light_color(login_qr, lv_color_white());
-	lv_obj_set_style_border_color(login_qr, lv_color_white(), 0);
-	lv_obj_set_style_border_width(login_qr, LOGIN_QR_QUIET, 0);
-	lv_obj_set_style_bg_color(login_qr, lv_color_white(), 0);
-	lv_obj_set_style_bg_opa(login_qr, LV_OPA_COVER, 0);
-
-	// The written URL stays as a fallback, shown only when the QR could not be
-	// generated. A login flow that cannot start because a library refused,
-	// with no other way in, would be a dead end.
-	login_url = lv_label_create(box);
-	lv_label_set_long_mode(login_url, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(login_url, lv_pct(100));
-	lv_obj_set_style_text_align(login_url, LV_TEXT_ALIGN_CENTER, 0);
-	lv_obj_set_style_text_font(login_url, &font_ui_26, 0);
-	lv_label_set_text(login_url, "");
-
-	// The code below, bold and on one line: the fallback for anyone who cannot
-	// scan the QR, read from a distance while typing on a phone. LONG_CLIP and
-	// not WRAP -- five letters broken in half are worse than five small
-	// letters -- and the extra letter spacing keeps adjacent characters from
-	// being confused while copying.
-	login_code = lv_label_create(box);
-	lv_label_set_long_mode(login_code, LV_LABEL_LONG_CLIP);
-	lv_obj_set_style_text_font(login_code, &font_ui_36_bold, 0);
-	lv_obj_set_style_text_letter_space(login_code, 5, 0);
-	lv_label_set_text(login_code, "");
+	lv_label_set_text(login_hint, tr("ytm_login_note"));
 
 	login_spin = spinner_create(box, &icon_loader_big);
 
@@ -2192,24 +2024,13 @@ static void build_login_page(gui_config_t *cfg) {
 	lv_obj_add_event_cb(login_retry, login_retry_cb, LV_EVENT_CLICKED, NULL);
 
 	lv_obj_t *retry_label = lv_label_create(login_retry);
-	lv_label_set_text(retry_label, tr("ytm_ask_for_a_new_code"));
+	lv_label_set_text(retry_label, tr("ytm_login_check"));
 	lv_obj_set_style_text_font(retry_label, &font_ui_20, 0);
 	lv_obj_center(retry_label);
 
-	login_set_visible(login_url, false);
-	login_set_visible(login_code, false);
 	login_set_visible(login_spin, false);
 	login_set_visible(login_message, false);
-	login_set_visible(login_retry, false);
-
-	lv_obj_t *note = lv_label_create(login_screen);
-	lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(note, cfg->screen_width - 2 * cfg->padding);
-	lv_obj_align(note, LV_ALIGN_BOTTOM_MID, 0, -cfg->padding - 10);
-	lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
-	lv_obj_add_style(note, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(note, &font_ui_18, 0);
-	lv_label_set_text(note, tr("ytm_login_privacy_note"));
+	login_set_visible(login_retry, true);
 
 	paint_login();
 	theme_register_refresh(paint_login);
@@ -2220,7 +2041,8 @@ static void build_login_page(gui_config_t *cfg) {
 static void open_login_cb(lv_event_t *e) {
 	(void)e;
 	switch_screen(login_screen);
-	login_start();
+	login_active = true;
+	login_check();
 }
 
 // ---------------------------------------------------------------------------
@@ -2513,14 +2335,14 @@ static void rebuild_home(void) {
 
 	// Unlike Tidal, YouTube Music answers searches without an account, so the
 	// page is usable signed out: search (the magnifier) and new releases. The
-	// account rows appear only once signed in, and signing in is offered only
-	// when an OAuth client is in streaming-keys.ini ([youtube]).
+	// account rows appear only once signed in; signing in means importing a
+	// browser session (see the login page).
 	settingsrow_add(home_container, "ytm_search_ytm", NULL, open_search_cb, NULL);
 	if (ytm_logged_in()) {
 		settingsrow_add(home_container, "ytm_liked_songs", NULL, simple_job_cb, (void *)(intptr_t)JOB_FAV_TRACKS);
 		settingsrow_add(home_container, "favourite_albums", NULL, simple_job_cb, (void *)(intptr_t)JOB_FAV_ALBUMS);
 		settingsrow_add(home_container, "my_playlists", NULL, simple_job_cb, (void *)(intptr_t)JOB_USER_PLAYLISTS);
-	} else if (ytm_can_sign_in()) {
+	} else {
 		settingsrow_add(home_container, "sign_in", NULL, open_login_cb, NULL);
 	}
 	for (int i = 0; i < 1; i++) { // only "new": see ytm_featured_albums()

@@ -440,7 +440,7 @@ TEST_BINS = build_tests/test_seekpolicy build_tests/test_keymap build_tests/test
 			build_tests/test_streamsync build_tests/test_streamcache_store \
 			build_tests/test_xmltext build_tests/test_streampage_queue \
 			build_tests/test_streampage_prefetch build_tests/test_tubesim \
-			build_tests/test_dacfilter
+			build_tests/test_dacfilter build_tests/test_ytm_auth
 
 test: $(TEST_BINS)
 	./build_tests/test_seekpolicy
@@ -453,6 +453,7 @@ test: $(TEST_BINS)
 	./build_tests/test_streampage_prefetch
 	./build_tests/test_tubesim
 	./build_tests/test_dacfilter
+	./build_tests/test_ytm_auth
 	python3 ../scripts/check_languages.py
 
 # The headers are prerequisites so that editing one rebuilds the test, but they
@@ -466,6 +467,13 @@ build_tests/test_tubesim: tests/test_tubesim.c src/system/audio/tubesim.c src/sy
 
 build_tests/test_dacfilter: tests/test_dacfilter.c src/system/audio/dacfilter.c \
 							src/system/audio/dacfilter.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
+
+build_tests/test_ytm_auth: tests/test_ytm_auth.c src/system/streaming/ytm_auth.c \
+						   src/system/core/json.c src/system/core/sha1.c \
+						   src/system/streaming/ytm_auth.h src/system/core/json.h \
+						   src/system/core/sha1.h
 	@mkdir -p build_tests
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
 

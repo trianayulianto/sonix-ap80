@@ -96,8 +96,9 @@ and the player works as before, with HiBy OS from the menu.
 
 **YouTube Music** works without an account: Wi-Fi is all it needs. What it shows
 follows the language you pick in Sonix (English: US). Signing in (likes, your
-playlists) needs your own Google OAuth client, see
-[ap80/BUILD.md](ap80/BUILD.md#streaming-keys); without one there is no sign-in button.
+playlists, and the account's play history) imports the session of a browser
+signed in to music.youtube.com, see
+[ap80/BUILD.md](ap80/BUILD.md#streaming-keys).
 
 **Updates** come straight from this repository's [Releases](https://github.com/Fos4ity/sonix-ap80/releases).
 About half a minute after Sonix starts and Wi-Fi is connected, it asks GitHub once
@@ -168,9 +169,9 @@ original [README](README.sonix.md). On top of that:
 - **Fonts and icon packs.** 14 fonts and 8 icon packs to choose from, with previews.
 - **YouTube Music.** Search, albums, artists, playlists and playback, with no
   account: Wi-Fi is all it needs. The catalogue follows the language you pick in
-  Sonix (English: US). Signing in (likes, your playlists) needs your own Google
-  OAuth client, see [ap80/BUILD.md](ap80/BUILD.md#streaming-keys); without one
-  there is no sign-in button.
+  Sonix (English: US). Signing in (likes, your playlists, and the account's play
+  history) imports the session of a browser signed in to music.youtube.com, see
+  [ap80/BUILD.md](ap80/BUILD.md#streaming-keys).
 - **Small fixes for the narrow screen**: scrolling labels, Flappy Bird, the top bar.
 - **USB DAC mode** that plays from a Windows computer, with the equaliser and
   PEQ applied if you want.

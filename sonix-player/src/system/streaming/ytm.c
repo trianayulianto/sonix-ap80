@@ -8,12 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "src/system/core/config.h"
 #include "src/system/core/json.h"
 #include "src/system/core/lang.h"
+#include "src/system/device/system.h"
 #include "src/system/net/http.h"
-#include "src/system/streaming/streamkeys.h"
+#include "src/system/streaming/ytm_auth.h"
 
 // YouTube Music, spoken to the way its own clients do: InnerTube, the JSON API
 // behind music.youtube.com and the apps (youtubei/v1/...).
@@ -22,8 +24,9 @@
 //
 //   * catalogue (search, browse): WEB_REMIX, the music.youtube.com web client.
 //     Its answers are the "renderer" trees the website draws from. Anonymous
-//     works for everything except the account's own library; signed in, an
-//     OAuth bearer token rides along.
+//     works for everything except the account's own library; signed in, the
+//     browser's cookie session rides along (see ytm_auth.h) -- an OAuth token
+//     is for the Data API and is not accepted here.
 //   * player (where is the audio): a client whose stream URLs are plain --
 //     no signature cipher, no 'n' parameter to run through YouTube's
 //     JavaScript, no PO token, no SABR. Which clients still qualify changes
@@ -38,9 +41,6 @@
 
 #define YTM_MUSIC_API "https://music.youtube.com/youtubei/v1/"
 #define YTM_PLAYER_API "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
-#define YTM_OAUTH_DEVICE "https://oauth2.googleapis.com/device/code"
-#define YTM_OAUTH_TOKEN "https://oauth2.googleapis.com/token"
-#define YTM_OAUTH_SCOPE "https://www.googleapis.com/auth/youtube"
 
 #define WEB_REMIX_VERSION_DEFAULT "1.20251110.03.00"
 #define WEB_REMIX_UA                                                                                           \
@@ -48,8 +48,14 @@
 	"Safari/537.36"
 
 #define COVER_PX_DEFAULT 320
-#define TOKEN_MAX 2048
-#define TOKEN_MARGIN_SECS 120
+#define AUTH_HEADERS_MAX (YTM_AUTH_COOKIE_MAX + 512)
+
+// The two names the account session can be dropped in as. See
+// ytm_import_session(). ytmusicapi writes browser.json; the longer name is
+// what the instructions used to ask for and still works.
+#define IMPORT_JSON "browser.json"
+#define IMPORT_JSON_LONG "ytmusic-browser.json"
+#define IMPORT_COOKIE "ytmusic-cookie.txt"
 
 // ---------------------------------------------------------------------------
 // state
@@ -86,13 +92,15 @@ static const char *region(void) {
 static char player_clients[128];
 static int cover_px = COVER_PX_DEFAULT;
 
-static char client_id[128];
-static char client_secret[128];
-static char access_token[TOKEN_MAX];
-static char refresh_token[TOKEN_MAX];
-static long token_expires_at;
+// The imported browser session. session_refused is set when a signed request
+// was refused and the same request succeeded anonymously: the cookie is stale
+// or revoked, and the rest of this run stays anonymous rather than paying for
+// a failed signed request before every anonymous one. The file is left alone,
+// so a transient refusal does not sign the user out for good.
+static ytm_auth_t session;
 static char display_name[YTM_NAME_MAX];
-static pthread_mutex_t token_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool session_refused;
+static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static __thread char last_error[256];
 
@@ -207,7 +215,13 @@ bool ytm_key_for(long id, char *out, size_t size) {
 }
 
 // ---------------------------------------------------------------------------
-// session (only with the optional OAuth client)
+// session (a browser cookie, exported from the user's own machine)
+//
+// There is no direct login: YouTube closed that to third-party clients, and
+// the OAuth device flow minted tokens InnerTube does not accept. What works is
+// the browser's own session -- the same thing ytmusicapi asks users to export.
+// ytm_auth.h holds the format and the request signing; this section reads and
+// writes the file on the card, next to device_config.ini.
 // ---------------------------------------------------------------------------
 
 #define SESSION_FILE "ytmusic_session.ini"
@@ -226,7 +240,8 @@ static void session_path(char *out, size_t size) {
 	}
 }
 
-static void save_session(void) {
+// Called with session_lock held.
+static void save_session_locked(void) {
 	char path[600], tmp[640];
 	session_path(path, sizeof(path));
 	if (!path[0]) {
@@ -237,8 +252,7 @@ static void save_session(void) {
 	if (!f) {
 		return;
 	}
-	fprintf(f, "access_token=%s\nrefresh_token=%s\nexpires_at=%ld\nuser=%s\n", access_token, refresh_token,
-			token_expires_at, display_name);
+	fprintf(f, "cookie=%s\nuser=%s\n", session.cookie, display_name);
 	bool ok = fclose(f) == 0;
 	if (!ok || rename(tmp, path) != 0) {
 		remove(tmp);
@@ -252,7 +266,8 @@ static void load_session(void) {
 	if (!f) {
 		return;
 	}
-	static char line[TOKEN_MAX + 64];
+	char cookie[YTM_AUTH_COOKIE_MAX] = "";
+	static char line[YTM_AUTH_COOKIE_MAX + 64];
 	while (fgets(line, sizeof(line), f)) {
 		char *nl = strchr(line, '\n');
 		if (nl) {
@@ -264,17 +279,21 @@ static void load_session(void) {
 		}
 		*eq = '\0';
 		const char *v = eq + 1;
-		if (strcmp(line, "access_token") == 0) {
-			snprintf(access_token, sizeof(access_token), "%s", v);
-		} else if (strcmp(line, "refresh_token") == 0) {
-			snprintf(refresh_token, sizeof(refresh_token), "%s", v);
-		} else if (strcmp(line, "expires_at") == 0) {
-			token_expires_at = strtol(v, NULL, 10);
+		if (strcmp(line, "cookie") == 0) {
+			snprintf(cookie, sizeof(cookie), "%s", v);
 		} else if (strcmp(line, "user") == 0) {
 			snprintf(display_name, sizeof(display_name), "%s", v);
 		}
 	}
 	fclose(f);
+	// An older file holds OAuth tokens instead, with no cookie: it loads as
+	// "signed out", which is exactly what it is now.
+	if (cookie[0]) {
+		ytm_auth_t loaded;
+		if (ytm_auth_from_cookie(cookie, &loaded, NULL, 0)) {
+			session = loaded;
+		}
+	}
 }
 
 void ytm_init(void) {
@@ -291,33 +310,107 @@ void ytm_init(void) {
 		cover_px = COVER_PX_DEFAULT;
 	}
 
-	const char *id = streamkeys_youtube_client_id();
-	const char *secret = streamkeys_youtube_client_secret();
-	snprintf(client_id, sizeof(client_id), "%s", id ? id : "");
-	snprintf(client_secret, sizeof(client_secret), "%s", secret ? secret : "");
 	load_session();
 
-	printf("ytmusic: %s, %s, player clients %s\n", client_id[0] ? "OAuth client present" : "anonymous only",
-		   ytm_logged_in() ? "saved session" : "no session", player_clients);
+	printf("ytmusic: %s, player clients %s\n", ytm_logged_in() ? "cookie session" : "anonymous",
+		   player_clients);
 }
 
-// Always usable: searching and playing need no keys at all.
+// Always usable: searching and playing need no session at all.
 bool ytm_configured(void) { return true; }
 
-bool ytm_can_sign_in(void) { return client_id[0] && client_secret[0]; }
-static bool can_sign_in(void) { return ytm_can_sign_in(); }
+bool ytm_logged_in(void) {
+	pthread_mutex_lock(&session_lock);
+	bool logged_in = session.cookie[0] && session.sapisid[0] && !session_refused;
+	pthread_mutex_unlock(&session_lock);
+	return logged_in;
+}
 
-bool ytm_logged_in(void) { return can_sign_in() && refresh_token[0]; }
+bool ytm_auth_copy(ytm_auth_t *out) {
+	if (!out) {
+		return false;
+	}
+	pthread_mutex_lock(&session_lock);
+	bool logged_in = session.cookie[0] && session.sapisid[0] && !session_refused;
+	if (logged_in) {
+		*out = session;
+	} else {
+		memset(out, 0, sizeof(*out));
+	}
+	pthread_mutex_unlock(&session_lock);
+	return logged_in;
+}
 
 const char *ytm_display_name(void) { return display_name; }
 
 void ytm_logout(void) {
-	pthread_mutex_lock(&token_lock);
-	access_token[0] = refresh_token[0] = '\0';
-	token_expires_at = 0;
+	pthread_mutex_lock(&session_lock);
+	memset(&session, 0, sizeof(session));
+	session_refused = false;
 	display_name[0] = '\0';
-	save_session();
-	pthread_mutex_unlock(&token_lock);
+	save_session_locked();
+	pthread_mutex_unlock(&session_lock);
+}
+
+// The session file the user dropped on the card, if any, becomes the session.
+// Returns false with `why` empty when there is no such file: that is not an
+// error, just nothing to import.
+//
+// Two places are searched: the card's root, which is what Wi-Fi Transfer's
+// upload puts a file in, and the folder holding device_config.ini, which is
+// the card root on a card-installed player but /usr/data on the stock
+// firmware. The first match wins.
+bool ytm_import_session(char *why, size_t why_size) {
+	if (why && why_size) {
+		why[0] = '\0';
+	}
+	char dirs[2][512];
+	int dir_count = 0;
+	const char *sd = storage_sd_root();
+	if (sd && sd[0]) {
+		snprintf(dirs[dir_count++], sizeof(dirs[0]), "%s", sd);
+	}
+	const char *cfg = config_path();
+	if (cfg && cfg[0]) {
+		const char *slash = strrchr(cfg, '/');
+		if (slash) {
+			char dir[512];
+			snprintf(dir, sizeof(dir), "%.*s", (int)(slash - cfg), cfg);
+			if (dir_count == 0 || strcmp(dir, dirs[0]) != 0) {
+				snprintf(dirs[dir_count++], sizeof(dirs[0]), "%s", dir);
+			}
+		}
+	}
+	if (dir_count == 0) {
+		snprintf(dirs[dir_count++], sizeof(dirs[0]), ".");
+	}
+	static const char *const NAMES[] = {IMPORT_JSON, IMPORT_JSON_LONG, IMPORT_COOKIE};
+	for (int d = 0; d < dir_count; d++) {
+		for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+			char path[640];
+			snprintf(path, sizeof(path), "%s/%s", dirs[d], NAMES[i]);
+			if (access(path, F_OK) != 0) {
+				continue;
+			}
+			ytm_auth_t loaded;
+			if (!ytm_auth_read_file(path, &loaded, why, why_size)) {
+				return false;
+			}
+			pthread_mutex_lock(&session_lock);
+			session = loaded;
+			session_refused = false;
+			snprintf(display_name, sizeof(display_name), "YouTube");
+			save_session_locked();
+			pthread_mutex_unlock(&session_lock);
+			// Consumed: a session sitting in the card root is a session any
+			// other program that reads the card gets too. The player's own
+			// copy is enough.
+			remove(path);
+			printf("ytmusic: session imported from %s\n", path);
+			return true;
+		}
+	}
+	return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -341,175 +434,30 @@ static void json_escape(const char *s, char *out, size_t size) {
 	out[n] = '\0';
 }
 
-static void form_escape(const char *s, char *out, size_t size) { http_url_encode(s, out, size); }
-
 // ---------------------------------------------------------------------------
-// OAuth (device flow), only when [youtube] keys exist
+// signing account requests
 // ---------------------------------------------------------------------------
 
-static bool post_form(const char *url, const char *form, char **out, int *status) {
-	http_req_t req = {0};
-	req.method = "POST";
-	req.body = form;
-	req.content_type = "application/x-www-form-urlencoded";
-	req.want_error_body = true;
-	req.allow_empty_body = true;
-	size_t len = 0;
-	return http_request(url, &req, out, &len, 64 * 1024, YTM_TIMEOUT_SECS, status);
-}
-
-static bool take_tokens(const json_doc_t *doc) {
-	int root = json_root(doc);
-	char at[TOKEN_MAX];
-	if (!json_obj_str(doc, root, "access_token", at, sizeof(at)) || !at[0]) {
+// The Cookie/Authorization headers for a catalogue request, or false when
+// anonymous.
+static bool auth_headers(char *out, size_t size) {
+	if (out && size) {
+		out[0] = '\0';
+	}
+	ytm_auth_t snapshot;
+	if (!ytm_auth_copy(&snapshot)) {
 		return false;
 	}
-	snprintf(access_token, sizeof(access_token), "%s", at);
-	char rt[TOKEN_MAX];
-	if (json_obj_str(doc, root, "refresh_token", rt, sizeof(rt)) && rt[0]) {
-		snprintf(refresh_token, sizeof(refresh_token), "%s", rt);
-	}
-	long expires = json_obj_long(doc, root, "expires_in", 3600);
-	token_expires_at = (long)time(NULL) + expires;
-	return true;
+	return ytm_auth_headers(&snapshot, (long)time(NULL), out, size);
 }
 
-// Called with token_lock held.
-static bool refresh_locked(void) {
-	if (!refresh_token[0]) {
-		return false;
-	}
-	char form[TOKEN_MAX * 3 + 512], rt[TOKEN_MAX * 3], id[384], secret[384];
-	form_escape(refresh_token, rt, sizeof(rt));
-	form_escape(client_id, id, sizeof(id));
-	form_escape(client_secret, secret, sizeof(secret));
-	snprintf(form, sizeof(form), "client_id=%s&client_secret=%s&refresh_token=%s&grant_type=refresh_token", id,
-			 secret, rt);
-	char *body = NULL;
-	int status = 0;
-	bool ok = post_form(YTM_OAUTH_TOKEN, form, &body, &status) && status == 200;
-	if (ok) {
-		json_doc_t doc;
-		ok = body && json_parse(body, &doc);
-		if (ok) {
-			ok = take_tokens(&doc);
-			json_free(&doc);
-		}
-	}
-	free(body);
-	if (ok) {
-		save_session();
-	}
-	return ok;
-}
-
-// The Authorization header for a signed-in request, or "" when anonymous.
-static void auth_header(char *out, size_t size) {
-	out[0] = '\0';
-	if (!ytm_logged_in()) {
-		return;
-	}
-	pthread_mutex_lock(&token_lock);
-	if (!access_token[0] || (long)time(NULL) + TOKEN_MARGIN_SECS >= token_expires_at) {
-		if (!refresh_locked()) {
-			printf("ytmusic: token refresh failed, going on anonymously\n");
-		}
-	}
-	if (access_token[0]) {
-		snprintf(out, size, "Authorization: Bearer %s\r\nX-Goog-Request-Time: %ld\r\n", access_token,
-				 (long)time(NULL));
-	}
-	pthread_mutex_unlock(&token_lock);
-}
-
-bool ytm_login_begin(ytm_login_t *out) {
-	clear_error();
-	if (!can_sign_in()) {
-		set_error("%s", tr("ytm_no_oauth_keys"));
-		return false;
-	}
-	char form[1024], id[384], scope[256];
-	form_escape(client_id, id, sizeof(id));
-	form_escape(YTM_OAUTH_SCOPE, scope, sizeof(scope));
-	snprintf(form, sizeof(form), "client_id=%s&scope=%s", id, scope);
-	char *body = NULL;
-	int status = 0;
-	if (!post_form(YTM_OAUTH_DEVICE, form, &body, &status) || !body) {
-		free(body);
-		set_error("%s", tr("ytm_cannot_reach_ytm"));
-		return false;
-	}
-	json_doc_t doc;
-	bool ok = json_parse(body, &doc);
-	if (ok) {
-		int root = json_root(&doc);
-		ok = json_obj_str(&doc, root, "user_code", out->user_code, sizeof(out->user_code)) &&
-			 json_obj_str(&doc, root, "device_code", out->device_code, sizeof(out->device_code));
-		char url[200] = "";
-		json_obj_str(&doc, root, "verification_url", url, sizeof(url));
-		snprintf(out->verification_url, sizeof(out->verification_url), "%s",
-				 url[0] ? url : "https://www.google.com/device");
-		out->interval_secs = (int)json_obj_long(&doc, root, "interval", 5);
-		out->expires_secs = (int)json_obj_long(&doc, root, "expires_in", 1800);
-		if (!ok) {
-			char err[160] = "";
-			if (!json_obj_str(&doc, root, "error_description", err, sizeof(err))) {
-				json_obj_str(&doc, root, "error", err, sizeof(err));
-			}
-			set_error("%s", err[0] ? err : tr("ytm_sign_in_failed"));
-		}
-		json_free(&doc);
-	} else {
-		set_error("%s", tr("ytm_sign_in_failed"));
-	}
-	free(body);
-	return ok;
-}
-
-ytm_login_state_t ytm_login_poll(const ytm_login_t *login) {
-	clear_error();
-	char form[2048], id[384], secret[384], dc[512];
-	form_escape(client_id, id, sizeof(id));
-	form_escape(client_secret, secret, sizeof(secret));
-	form_escape(login->device_code, dc, sizeof(dc));
-	snprintf(form, sizeof(form),
-			 "client_id=%s&client_secret=%s&device_code=%s&grant_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Agrant-type%%"
-			 "3Adevice_code",
-			 id, secret, dc);
-	char *body = NULL;
-	int status = 0;
-	if (!post_form(YTM_OAUTH_TOKEN, form, &body, &status) || !body) {
-		free(body);
-		return YTM_LOGIN_PENDING; // a dropped poll is not a failed sign-in
-	}
-	ytm_login_state_t state = YTM_LOGIN_ERROR;
-	json_doc_t doc;
-	if (json_parse(body, &doc)) {
-		int root = json_root(&doc);
-		char err[64] = "";
-		json_obj_str(&doc, root, "error", err, sizeof(err));
-		if (strcmp(err, "authorization_pending") == 0 || strcmp(err, "slow_down") == 0) {
-			state = YTM_LOGIN_PENDING;
-		} else if (strcmp(err, "expired_token") == 0) {
-			state = YTM_LOGIN_EXPIRED;
-		} else if (!err[0]) {
-			pthread_mutex_lock(&token_lock);
-			if (take_tokens(&doc)) {
-				snprintf(display_name, sizeof(display_name), "YouTube");
-				save_session();
-				state = YTM_LOGIN_OK;
-			}
-			pthread_mutex_unlock(&token_lock);
-		} else {
-			set_error("%s", err);
-		}
-		json_free(&doc);
-	}
-	free(body);
-	if (state == YTM_LOGIN_ERROR && !last_error[0]) {
-		set_error("%s", tr("ytm_sign_in_failed"));
-	}
-	return state;
+// A signed request was refused and the anonymous retry worked. Stop signing
+// for the rest of this run: a stale cookie would otherwise cost a rejected
+// request before every anonymous one.
+static void refuse_session(void) {
+	pthread_mutex_lock(&session_lock);
+	session_refused = true;
+	pthread_mutex_unlock(&session_lock);
 }
 
 // ---------------------------------------------------------------------------
@@ -536,14 +484,12 @@ static bool music_call(const char *endpoint, const char *query, const char *fiel
 			 "\"%s\"},\"user\":{}}%s%s}",
 			 web_remix_version, hl, region(), fields && fields[0] ? "," : "", fields ? fields : "");
 
-	char auth[TOKEN_MAX + 128];
-	auth_header(auth, sizeof(auth));
-	char headers[TOKEN_MAX + 512];
-	snprintf(headers, sizeof(headers),
-			 "User-Agent: " WEB_REMIX_UA "\r\nOrigin: https://music.youtube.com\r\nReferer: "
-			 "https://music.youtube.com/\r\nX-Youtube-Client-Name: 67\r\nX-Youtube-Client-Version: %s\r\n%s",
-			 web_remix_version, auth);
-
+	char *headers = malloc(AUTH_HEADERS_MAX);
+	if (!headers) {
+		free(body);
+		set_error("%s", tr("out_of_memory"));
+		return false;
+	}
 	http_req_t req = {0};
 	req.method = "POST";
 	req.body = body;
@@ -552,20 +498,49 @@ static bool music_call(const char *endpoint, const char *query, const char *fiel
 	req.want_error_body = true;
 	size_t len = 0;
 	int status = 0;
-	bool ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, YTM_TIMEOUT_SECS, &status);
-	free(body);
-	if (!ok || !*text) {
-		const char *why = http_last_error();
-		set_error("%s", why && why[0] ? why : tr("ytm_cannot_reach_ytm"));
-		free(*text);
-		*text = NULL;
-		return false;
-	}
-	if (status >= 400) {
+	bool signed_in = ytm_logged_in();
+	bool retried = false;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		int n = snprintf(headers, AUTH_HEADERS_MAX,
+						 "User-Agent: " WEB_REMIX_UA "\r\nOrigin: https://music.youtube.com\r\nReferer: "
+						 "https://music.youtube.com/\r\nX-Youtube-Client-Name: 67\r\nX-Youtube-Client-Version: "
+						 "%s\r\n",
+						 web_remix_version);
+		if (signed_in && attempt == 0 && n > 0 && (size_t)n < AUTH_HEADERS_MAX) {
+			auth_headers(headers + n, AUTH_HEADERS_MAX - (size_t)n);
+		}
+		bool ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, YTM_TIMEOUT_SECS, &status);
+		if (!ok || !*text) {
+			const char *why = http_last_error();
+			set_error("%s", why && why[0] ? why : tr("ytm_cannot_reach_ytm"));
+			free(*text);
+			*text = NULL;
+			free(headers);
+			free(body);
+			return false;
+		}
+		if (status < 400) {
+			break;
+		}
+		if (signed_in && attempt == 0 && (status == 401 || status == 403)) {
+			// A stale cookie must cost one request, not every request: ask
+			// again anonymously, and stop signing this run if that works.
+			free(*text);
+			*text = NULL;
+			retried = true;
+			continue;
+		}
 		set_error(tr("ytm_answered_with"), status);
 		free(*text);
 		*text = NULL;
+		free(headers);
+		free(body);
 		return false;
+	}
+	free(headers);
+	free(body);
+	if (retried) {
+		refuse_session();
 	}
 	if (!json_parse(*text, doc)) {
 		set_error("%s", tr("ytm_unreadable_reply"));
@@ -1635,6 +1610,10 @@ static bool try_player(const player_client_t *c, const char *video_id, ytm_strea
 
 	bool found = false;
 	json_doc_t doc;
+	// Each attempt starts clean: a failed client's URLs must not linger into
+	// the answer of the one that works.
+	out->play_url[0] = '\0';
+	out->watch_url[0] = '\0';
 	if (json_parse(text, &doc)) {
 		int root = json_root(&doc);
 		// The length the service states for the track. Kept here because the
@@ -1644,6 +1623,16 @@ static bool try_player(const player_client_t *c, const char *video_id, ytm_strea
 		int vd = json_get(&doc, root, "videoDetails");
 		if (vd >= 0) {
 			out->duration_secs = (int)json_obj_long(&doc, vd, "lengthSeconds", 0);
+		}
+		// Where to report the play once it starts (ytmstats.c). Absent for
+		// some clients; then the track simply goes unreported.
+		int play = json_path(&doc, root, "playbackTracking.videostatsPlaybackUrl.baseUrl");
+		if (play >= 0) {
+			json_str(&doc, play, out->play_url, sizeof(out->play_url));
+		}
+		int watch = json_path(&doc, root, "playbackTracking.videostatsWatchtimeUrl.baseUrl");
+		if (watch >= 0) {
+			json_str(&doc, watch, out->watch_url, sizeof(out->watch_url));
 		}
 		char state[32] = "";
 		int ps = json_get(&doc, root, "playabilityStatus");

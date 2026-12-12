@@ -14,6 +14,7 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/radio.h"
+#include "src/system/streaming/ytmstats.h"
 
 #define TICK_MS 1000
 
@@ -158,6 +159,9 @@ static void tick_cb(lv_timer_t *timer) {
 
 	bool lastfm = lastfm_active();
 	bool listenbrainz = listenbrainz_active();
+	// Not gated on a scrobbler: reporting to the YouTube account is its own
+	// switch (being signed in), and the play state above is what it needs.
+	ytmstats_note_play(play.file, play.generation, live && playing, (int)(position + 0.5));
 	if (!lastfm && !listenbrainz) {
 		return;
 	}
