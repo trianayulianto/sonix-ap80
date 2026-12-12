@@ -2019,43 +2019,6 @@ int library_track_count(void) {
 	return count;
 }
 
-int library_list(library_list_t kind, char out[][256], int max) {
-	static const struct {
-		const char *table;
-		const char *column;
-	} SOURCES[] = {
-		{"MEDIA_TABLE", "name"},
-		{"ALBUM_TABLE", "album"},
-		{"ARTIST_TABLE", "artist"},
-		{"ALBUM_ARTIST_TABLE", "album_artist"},
-		{"GENRE_TABLE", "genre"},
-	};
-
-	if (kind < 0 || kind >= (int)(sizeof(SOURCES) / sizeof(SOURCES[0])) || max <= 0) {
-		return 0;
-	}
-
-	char sql[256];
-	snprintf(sql, sizeof(sql), "SELECT %s FROM %s WHERE %s <> '' ORDER BY %s COLLATE listorder LIMIT %d",
-			 SOURCES[kind].column, SOURCES[kind].table, SOURCES[kind].column, SOURCES[kind].column, max);
-
-	pthread_mutex_lock(&db_lock);
-
-	int count = 0;
-	sqlite3_stmt *stmt = NULL;
-	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-		while (count < max && sqlite3_step(stmt) == SQLITE_ROW) {
-			const unsigned char *text = sqlite3_column_text(stmt, 0);
-			snprintf(out[count], 256, "%s", text ? (const char *)text : "");
-			count++;
-		}
-		sqlite3_finalize(stmt);
-	}
-
-	pthread_mutex_unlock(&db_lock);
-	return count;
-}
-
 // ---------------------------------------------------------------------------
 // single-row lookups, favourites and row iteration for the Musica pages
 // ---------------------------------------------------------------------------

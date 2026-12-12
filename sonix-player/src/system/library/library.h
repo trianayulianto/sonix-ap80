@@ -269,7 +269,6 @@ typedef enum {
 
 // Fills `out` with up to `max` names, in the collation's order (see above).
 // Returns how many were written.
-int library_list(library_list_t kind, char out[][256], int max);
 
 // Optional filter for LIBRARY_LIST_TRACKS: only the tracks of one album,
 // artist, album artist or genre.
