@@ -12,6 +12,7 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
 #include "src/system/core/lang.h"
+#include "src/system/device/power.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/net/wifi.h"
 
@@ -47,6 +48,11 @@ static lv_obj_t *login_retry;
 static unsigned seen_login_serial;
 static unsigned seen_auth_serial;
 static bool waiting_for_login;
+static bool qr_showing;
+
+static void sync_qr_screen_hold(void) {
+	power_hold_screen_for_view(qr_showing && lv_screen_active() == login_screen);
+}
 
 lv_obj_t *lastfmsettings_screen(void) { return page_screen; }
 
@@ -140,9 +146,12 @@ static void refresh(void) {
 static void set_visible(lv_obj_t *obj, bool visible) { lv_obj_set_hidden(obj, !visible); }
 
 // The QR is the URL; the written URL stays as a fallback when the encoder
-// cannot fit it, so a login flow never ends as a dead end.
+// cannot fit it, so a login flow never ends as a dead end. With no URL the
+// message is left to the caller, who knows why there is none.
 static void show_auth_url(const char *url) {
-	bool qr_ok = url && url[0] && lv_qrcode_update(login_qr, url, (uint32_t)strlen(url)) == LV_RESULT_OK;
+	bool has_url = url && url[0];
+	bool qr_ok = has_url && lv_qrcode_update(login_qr, url, (uint32_t)strlen(url)) == LV_RESULT_OK;
+	qr_showing = qr_ok;
 	set_visible(login_qr, qr_ok);
 	set_visible(login_url, !qr_ok);
 	if (qr_ok) {
@@ -150,8 +159,25 @@ static void show_auth_url(const char *url) {
 	} else {
 		lv_label_set_text(login_url, url ? url : "");
 	}
-	lv_label_set_text(login_message, url && url[0] ? tr("lastfm_auth_note") : tr("lastfm_no_reply"));
-	set_visible(login_done, url && url[0]);
+	if (has_url) {
+		lv_label_set_text(login_message, tr("lastfm_auth_note"));
+	}
+	set_visible(login_done, has_url);
+	sync_qr_screen_hold();
+}
+
+// The URL has just gone away. A code that was on screen has expired; one that
+// never arrived failed, and the attempt's result says how.
+static void show_no_auth_url(const lastfm_status_t *st, bool had_url) {
+	const char *message;
+	if (had_url) {
+		message = tr("lastfm_auth_expired");
+	} else if (st->login_result == LASTFM_LOGIN_REFUSED && st->detail[0]) {
+		message = st->detail;
+	} else {
+		message = tr("lastfm_no_reply");
+	}
+	lv_label_set_text(login_message, message);
 }
 
 static void update_countdown(int seconds) {
@@ -190,6 +216,7 @@ static void open_login(void) {
 		// Ignore a result published by the attempt we are replacing.
 		seen_login_serial = st.login_serial;
 		waiting_for_login = true;
+		lv_label_set_text(login_message, tr("lastfm_state_signing_in"));
 		toast_busy("lastfm_state_signing_in");
 		lastfm_begin_login();
 	}
@@ -584,13 +611,23 @@ static void retry_cb(lv_event_t *e) {
 		}
 		return;
 	}
-	lv_label_set_text(login_message, tr("lastfm_auth_note"));
+	lv_label_set_text(login_message, tr("lastfm_state_signing_in"));
 	lastfm_status_t st;
 	lastfm_get_status(&st);
 	seen_login_serial = st.login_serial;
 	waiting_for_login = true;
 	toast_busy("lastfm_state_signing_in");
 	lastfm_begin_login();
+}
+
+static void login_screen_loaded_cb(lv_event_t *e) {
+	(void)e;
+	sync_qr_screen_hold();
+}
+
+static void login_unloaded_cb(lv_event_t *e) {
+	(void)e;
+	power_hold_screen_for_view(false);
 }
 
 static void build_login(gui_config_t *cfg) {
@@ -667,6 +704,8 @@ static void build_login(gui_config_t *cfg) {
 	set_visible(login_url, false);
 	set_visible(login_retry, false);
 
+	lv_obj_add_event_cb(login_screen, login_screen_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
+	lv_obj_add_event_cb(login_screen, login_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 	switcher_attach_back_gesture(login_screen);
 }
 
@@ -679,6 +718,8 @@ static void login_finished(const lastfm_status_t *st) {
 
 	switch (st->login_result) {
 	case LASTFM_LOGIN_OK:
+		qr_showing = false;
+		sync_qr_screen_hold();
 		if (lv_screen_active() == login_screen) {
 			back_btn_cb(NULL);
 		}
@@ -689,9 +730,11 @@ static void login_finished(const lastfm_status_t *st) {
 		break;
 	case LASTFM_LOGIN_EXPIRED:
 		lv_label_set_text(login_message, tr("lastfm_auth_expired"));
+		qr_showing = false;
 		set_visible(login_qr, false);
 		set_visible(login_url, false);
 		set_visible(login_retry, true);
+		sync_qr_screen_hold();
 		break;
 	case LASTFM_LOGIN_NOT_AUTHORIZED:
 		lv_label_set_text(login_message, tr("lastfm_auth_not_authorized"));
@@ -715,7 +758,11 @@ static void tick_cb(lv_timer_t *t) {
 
 	if (st.auth_serial != seen_auth_serial) {
 		seen_auth_serial = st.auth_serial;
+		bool had_url = !lv_obj_is_hidden(login_done);
 		show_auth_url(st.auth_url);
+		if (!st.auth_url[0]) {
+			show_no_auth_url(&st, had_url);
+		}
 		set_visible(login_retry, st.auth_url[0] == '\0');
 		if (st.auth_url[0]) {
 			// The token is ready; the user, not the worker, is now the one

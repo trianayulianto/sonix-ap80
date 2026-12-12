@@ -100,6 +100,7 @@ typedef enum {
 	JOB_FEATURED,
 	JOB_PLAY,
 	JOB_START_MIX,
+	JOB_PLAY_SEARCH, // search for the text and play the first hit with its mix
 } job_kind_t;
 
 typedef struct {
@@ -638,6 +639,7 @@ static void job_done_cb(void *user) {
 		break;
 
 	case JOB_START_MIX:
+	case JOB_PLAY_SEARCH:
 		// Same as playback: the queue is already running and the player is
 		// open. The list on screen stays exactly as it was.
 		break;
@@ -1552,6 +1554,40 @@ static void *worker_main(void *arg) {
 			break;
 		}
 
+		case JOB_PLAY_SEARCH: {
+			// The first playable hit, then what YouTube Music suggests after
+			// it; the hit alone when no mix comes back.
+			static ytm_track_t hits[10];
+			static ytm_track_t queue[YTM_MIX_MAX];
+			static ytm_track_t mix[YTM_MIX_MAX];
+			int h = ytm_search_tracks(job.text, 0, hits, 10);
+			int pick = -1;
+			for (int i = 0; i < h && pick < 0; i++) {
+				if (hits[i].streamable) {
+					pick = i;
+				}
+			}
+			if (pick < 0) {
+				const char *why = h < 0 ? ytm_last_error() : NULL;
+				snprintf(result_error, sizeof(result_error), "%s", why && why[0] ? why : tr("no_results"));
+				break;
+			}
+			int total = 0;
+			queue[total++] = hits[pick];
+			int m = ytm_start_mix(hits[pick].id, mix, YTM_MIX_MAX - 1);
+			for (int i = 0; i < m && total < YTM_MIX_MAX; i++) {
+				bool seen = false;
+				for (int j = 0; j < total && !seen; j++) {
+					seen = queue[j].id == mix[i].id;
+				}
+				if (!seen) {
+					queue[total++] = mix[i];
+				}
+			}
+			do_play_list(queue, total, 0);
+			break;
+		}
+
 		default:
 			break;
 		}
@@ -1625,12 +1661,14 @@ static bool inflight_valid;
 static bool inflight_is_back; // going back consumes a step instead of adding one
 
 static bool job_is_list(job_kind_t kind) {
-	return kind != JOB_PLAY && kind != JOB_START_MIX && kind != JOB_LOGIN_IMPORT && kind != JOB_NONE;
+	return !job_keeps_list(kind) && kind != JOB_LOGIN_IMPORT && kind != JOB_NONE;
 }
 
 // Jobs that start playback rather than open a list: they need the rows already
 // on screen and must not be treated as a list arriving.
-static bool job_keeps_list(job_kind_t kind) { return kind == JOB_PLAY || kind == JOB_START_MIX; }
+static bool job_keeps_list(job_kind_t kind) {
+	return kind == JOB_PLAY || kind == JOB_START_MIX || kind == JOB_PLAY_SEARCH;
+}
 
 // The job put nothing on screen: navigation stays exactly as it was, and the
 // next tap starts from the list currently displayed.
@@ -2464,3 +2502,14 @@ void ytmpage_init(gui_config_t *cfg) {
 // Simulator only: the search page without tapping to it (SONIX_TEST_SCREEN).
 void ytmpage_test_open_search(void) { open_search_cb(NULL); }
 #endif
+
+bool ytmpage_play_search(const char *query) {
+	if (!query || !query[0] || !ytm_configured()) {
+		return false;
+	}
+	job_t job = {0};
+	job.kind = JOB_PLAY_SEARCH;
+	snprintf(job.text, sizeof(job.text), "%s", query);
+	run(&job, NULL);
+	return true;
+}

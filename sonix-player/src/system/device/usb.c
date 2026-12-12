@@ -5,6 +5,8 @@
 #include "src/system/device/sysinfo.h"
 
 #include <dirent.h>
+#include <errno.h>
+#include <sys/mman.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -17,6 +19,7 @@
 #include "src/system/streaming/abs_download.h"
 #include "src/system/streaming/audiobookshelf.h"
 #include "src/system/library/audiobookdb.h"
+#include "src/system/library/playcount.h"
 #include "src/system/library/library.h"
 #include "src/system/core/logging.h"
 #include "src/system/bluetooth/btlog.h"
@@ -658,6 +661,118 @@ static bool host_ejected(void) {
 	return ejected;
 }
 
+// The databases, the queue and the log, opened again on the card. After the
+// card comes back from the host, and after an export that was given up before
+// the card left.
+static void storage_reattach_card(void) {
+	// The databases and the log live on the card that just came back.
+	char db_path[512];
+	snprintf(db_path, sizeof(db_path), "%s/.local/library.db", sd_mount);
+	library_open(db_path);
+	snprintf(db_path, sizeof(db_path), "%s/.local/audiobooks.db", sd_mount);
+	audiobookdb_open(db_path);
+
+	// §8.5 line 561: the queue re-arms with the card, exactly like
+	// card_databases_attach() on the hot-plug path -- new card generation,
+	// pre-removal snapshots and any racing response rejected. On a card whose
+	// queue database will not open, the queue stays disarmed and says so.
+	{
+		abs_download_config_t queue_cfg = {
+			.sd_root = sd_mount,
+			.ops = audiobookshelf_queue_media_ops(),
+			.enable_worker_thread = true,
+		};
+		if (!abs_download_init(&queue_cfg)) {
+			fprintf(stderr, "abs-download: the queue did not reopen after the USB export at %s\n", sd_mount);
+		}
+	}
+
+	logging_resume_after_usb();
+	btlog_card_attach(sd_mount);
+}
+
+// The player runs from the card it hands to the PC.
+//
+// Its own program file, and every file it has mapped (fonts, pictures), are
+// on that card, and the kernel reads their pages back from it whenever memory
+// runs short and drops them. Once the card is unmounted and the PC writes to
+// it, a page read back comes from blocks that now hold something else -- the
+// program faults and ends, and the boot menu comes up over its last frame.
+//
+// So before the unmount every mapping of a file on the card is locked into
+// memory, and let go only when the card is back. Only those: locking the whole
+// process would pin every thread's stack and the heap as well, megabytes this
+// player does not have. When they cannot all be locked the card is not handed
+// over, which keeps the player running; the PC sees no card.
+#define PIN_MAX 96
+static struct {
+	void *start;
+	size_t len;
+} pinned[PIN_MAX];
+static int pinned_count;
+
+static void card_mappings_unpin(void) {
+	for (int i = 0; i < pinned_count; i++) {
+		munlock(pinned[i].start, pinned[i].len);
+	}
+	pinned_count = 0;
+}
+
+static bool card_mappings_pin(void) {
+	card_mappings_unpin();
+	FILE *maps = fopen("/proc/self/maps", "r");
+	if (!maps) {
+		return false;
+	}
+	size_t prefix = strlen(sd_mount);
+	char line[768];
+	bool ok = true;
+	size_t bytes = 0;
+	while (ok && fgets(line, sizeof(line), maps)) {
+		unsigned long from = 0, to = 0;
+		char perms[8] = "";
+		int path_at = 0;
+		if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &from, &to, perms, &path_at) < 3 || path_at <= 0) {
+			continue;
+		}
+		// A guard with no access is never read, and cannot be locked.
+		if (strncmp(perms, "---", 3) == 0) {
+			continue;
+		}
+		const char *path = line + path_at;
+		// The card as mounted, or as reached through the other name it has
+		// on these players (/mnt/sd_0 beside /data/mnt/sd_0).
+		const char *at = prefix ? strstr(path, sd_mount) : NULL;
+		if (!at && strstr(path, "/mnt/sd_0/")) {
+			at = path;
+		}
+		if (!at || to <= from) {
+			continue;
+		}
+		if (pinned_count >= PIN_MAX) {
+			ok = false;
+			break;
+		}
+		if (mlock((void *)from, to - from) != 0) {
+			fprintf(stderr, "usb: could not keep %.*s in memory: %s\n", (int)strcspn(path, "\n"), path,
+					strerror(errno));
+			ok = false;
+			break;
+		}
+		pinned[pinned_count].start = (void *)from;
+		pinned[pinned_count].len = to - from;
+		pinned_count++;
+		bytes += to - from;
+	}
+	fclose(maps);
+	if (!ok) {
+		card_mappings_unpin();
+		return false;
+	}
+	fprintf(stderr, "usb: %d mapping(s) from the card kept in memory (%zu KB)\n", pinned_count, bytes / 1024);
+	return true;
+}
+
 // Hands the card to the host. Ordering is what the stock player does: stop
 // touching the filesystem, unmount, then export the raw device.
 static void storage_export(void) {
@@ -694,10 +809,19 @@ static void storage_export(void) {
 	// storage_restore() re-arms the queue when the card comes back.
 	abs_download_quiesce_storage();
 
+	playcount_flush(); // listening time not yet written to the statistics
 	library_close();
 	audiobookdb_close();
 	logging_suspend_for_usb();
 	btlog_card_release();
+
+	// Before the card goes: see card_mappings_pin().
+	if (!card_mappings_pin()) {
+		fprintf(stderr, "usb: the program could not be kept in memory; the card stays with the player\n");
+		storage_reattach_card();
+		storage_active = false;
+		return;
+	}
 
 	if (sysserver_available()) {
 		sysserver_umount(sd_mount);
@@ -832,30 +956,11 @@ static void storage_restore(void) {
 	}
 	fprintf(stderr, "usb: card remounted on %s: %s\n", sd_mount, mount_still_up() ? "yes" : "NO");
 
-	// The databases and the log live on the card that just came back.
-	char db_path[512];
-	snprintf(db_path, sizeof(db_path), "%s/.local/library.db", sd_mount);
-	library_open(db_path);
-	snprintf(db_path, sizeof(db_path), "%s/.local/audiobooks.db", sd_mount);
-	audiobookdb_open(db_path);
+	// The card is read from disk again from here on: the program's pages
+	// need not stay pinned any longer.
+	card_mappings_unpin();
 
-	// §8.5 line 561: the queue re-arms with the card, exactly like
-	// card_databases_attach() on the hot-plug path -- new card generation,
-	// pre-removal snapshots and any racing response rejected. On a card whose
-	// queue database will not open, the queue stays disarmed and says so.
-	{
-		abs_download_config_t queue_cfg = {
-			.sd_root = sd_mount,
-			.ops = audiobookshelf_queue_media_ops(),
-			.enable_worker_thread = true,
-		};
-		if (!abs_download_init(&queue_cfg)) {
-			fprintf(stderr, "abs-download: the queue did not reopen after the USB export at %s\n", sd_mount);
-		}
-	}
-
-	logging_resume_after_usb();
-	btlog_card_attach(sd_mount);
+	storage_reattach_card();
 
 	storage_active = false;
 

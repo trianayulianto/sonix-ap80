@@ -47,6 +47,10 @@ typedef struct {
 	int count;
 } scan_result_t;
 
+// Set once a list was shown: reopening the page then keeps it on screen while
+// the saved list is read again, instead of flashing "Looking for games".
+static bool have_list;
+
 static void open_rom_cb(lv_event_t *e) {
 	// The release of a back swipe lands on whichever row is under the finger:
 	// without this, swiping back from here would launch a game.
@@ -140,10 +144,12 @@ static lv_obj_t *make_view_choice(lv_obj_t *parent, const char *text, bool color
 // the scan
 // ---------------------------------------------------------------------------
 //
-// On its own thread because the first pass reads every ROM end to end to
-// compute its CRC32: eight megabytes of cartridge takes well over a second on
-// this card, and doing it on the UI thread freezes the page. Later passes are
-// answered from the cache and read nothing, but they take the same path.
+// On its own thread because a search walks the whole card and the first one
+// reads every ROM end to end to compute its CRC32: on a full card that takes
+// seconds. So the page normally shows the list the last search saved
+// (gbdb_saved_list), which costs one small file and a check per game, and only
+// searches when there is none, when the Games folder changed, or when the
+// refresh button in the corner asks for it.
 
 static void scan_done_cb(void *user) {
 	scan_result_t *res = user;
@@ -159,16 +165,35 @@ static void scan_done_cb(void *user) {
 	roms = res->list;
 	rom_count = res->count;
 	scanning = false;
+	have_list = true;
 
 	rebuild_rows();
 	free(res);
 }
 
+static void looking_cb(void *user) {
+	uint32_t generation = (uint32_t)(uintptr_t)user;
+	if (generation != scan_generation) {
+		return;
+	}
+	lv_obj_clean(list_box);
+	lv_label_set_text(status_label, tr("gearboy_looking_for_games"));
+	lv_obj_set_hidden(status_label, false);
+}
+
+// The argument carries the generation and, in its lowest bit, whether the
+// card must be searched again whatever was saved.
 static void *scan_thread(void *arg) {
-	uint32_t generation = (uint32_t)(uintptr_t)arg;
+	uintptr_t word = (uintptr_t)arg;
+	uint32_t generation = (uint32_t)(word >> 1);
+	bool fresh = word & 1;
 
 	gbrom_t *list = NULL;
-	int count = gbdb_scan(&list, NULL, NULL);
+	int count = fresh ? -1 : gbdb_saved_list(&list);
+	if (count < 0) {
+		gui_post(looking_cb, (void *)(uintptr_t)generation);
+		count = gbdb_scan(&list, NULL, NULL);
+	}
 	if (count < 0) {
 		count = 0;
 	}
@@ -186,20 +211,24 @@ static void *scan_thread(void *arg) {
 	return NULL;
 }
 
-static void start_scan(void) {
+static void start_scan(bool fresh) {
 	if (scanning) {
 		return;
 	}
 	scanning = true;
 	scan_generation++;
 
-	lv_label_set_text(status_label, tr("gearboy_looking_for_games"));
-	lv_obj_set_hidden(status_label, false);
+	if (!have_list) {
+		lv_label_set_text(status_label, tr("gearboy_looking_for_games"));
+		lv_obj_set_hidden(status_label, false);
+	}
 
 	pthread_t t;
-	if (pthread_create(&t, NULL, scan_thread, (void *)(uintptr_t)scan_generation) != 0) {
+	uintptr_t word = ((uintptr_t)scan_generation << 1) | (fresh ? 1 : 0);
+	if (pthread_create(&t, NULL, scan_thread, (void *)word) != 0) {
 		scanning = false;
 		lv_label_set_text(status_label, tr("gearboy_search_failed"));
+		lv_obj_set_hidden(status_label, false);
 		return;
 	}
 	pthread_detach(t);
@@ -209,9 +238,34 @@ static void screen_loaded_cb(lv_event_t *e) {
 	(void)e;
 	refresh_view_buttons();
 	lv_obj_scroll_to_y(list_box, 0, LV_ANIM_OFF);
-	// Rescan on every entry: the card may have been removed, reinserted or
-	// filled elsewhere. With a warm cache it costs one directory read.
-	start_scan();
+	start_scan(false);
+}
+
+// The refresh button: searches the whole card again, for games copied
+// somewhere other than the Games folder.
+static void search_again_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active() || player_sheet_drag_active()) {
+		return;
+	}
+	start_scan(true);
+}
+
+static lv_obj_t *corner_button(gui_config_t *cfg, int slot, const lv_image_dsc_t *glyph, lv_event_cb_t cb) {
+	lv_obj_t *button = lv_btn_create(gearboypage_screen);
+	lv_obj_set_size(button, 56, 56);
+	lv_obj_set_style_bg_opa(button, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_border_width(button, 0, 0);
+	lv_obj_set_style_shadow_width(button, 0, 0);
+	lv_obj_set_style_pad_all(button, 0, 0);
+	lv_obj_align(button, LV_ALIGN_TOP_RIGHT, -cfg->padding - slot * (56 + 6), cfg->padding + cfg->top_bar_height);
+	lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, NULL);
+
+	lv_obj_t *icon = lv_image_create(button);
+	lv_image_set_src(icon, glyph);
+	lv_obj_add_style(icon, &theme_style_icon, 0);
+	lv_obj_center(icon);
+	return button;
 }
 
 // The top-right gear, like the one on the Music page: opens Gearboy settings.
@@ -223,23 +277,9 @@ static void open_settings_cb(lv_event_t *e) {
 void gearboypage_init(gui_config_t *cfg) {
 	lv_obj_add_style(gearboypage_screen, &theme_style_screen, 0);
 	lv_obj_t *page_title = settingsrow_title(gearboypage_screen, cfg, "gearboy");
-	settingsrow_title_corner_slots(page_title, cfg, 1);
-
-	{
-		lv_obj_t *button = lv_btn_create(gearboypage_screen);
-		lv_obj_set_size(button, 56, 56);
-		lv_obj_set_style_bg_opa(button, LV_OPA_TRANSP, 0);
-		lv_obj_set_style_border_width(button, 0, 0);
-		lv_obj_set_style_shadow_width(button, 0, 0);
-		lv_obj_set_style_pad_all(button, 0, 0);
-		lv_obj_align(button, LV_ALIGN_TOP_RIGHT, -cfg->padding, cfg->padding + cfg->top_bar_height);
-		lv_obj_add_event_cb(button, open_settings_cb, LV_EVENT_CLICKED, NULL);
-
-		lv_obj_t *icon = lv_image_create(button);
-		lv_image_set_src(icon, &icon_music_settings);
-		lv_obj_add_style(icon, &theme_style_icon, 0);
-		lv_obj_center(icon);
-	}
+	settingsrow_title_corner_slots(page_title, cfg, 2);
+	corner_button(cfg, 0, &icon_music_settings, open_settings_cb);
+	corner_button(cfg, 1, &icon_refresh, search_again_cb);
 
 	int content_top = settingsrow_content_top(cfg);
 

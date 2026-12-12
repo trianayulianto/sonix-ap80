@@ -25,6 +25,7 @@
 #include "src/gui/nowplaying/trackmenu.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
+#include "src/gui/shell/dotglyph.h"
 #include "src/gui/shell/toast.h"
 #include "src/gui/shell/topbar.h"
 #include "src/system/device/power.h"
@@ -76,6 +77,12 @@ lv_obj_t *player_screen;
 static lv_obj_t *player_menu;
 static lv_obj_t *play_btn;
 static lv_obj_t *play_btn_icon;
+// With the Not a Thing skin worn whole, the player's buttons are drawn in dots
+// like the rest of the skin (dotglyph.c makes the dotted copy of any icon).
+static const void *pl_glyph(const void *src) {
+	const void *plain = dotglyph_original(src);
+	return theme_nothing_dressed() ? dotglyph_get(plain) : plain;
+}
 static lv_obj_t *song_title_label;
 static lv_obj_t *song_artist_label;
 static lv_obj_t *format_label; // "16/44.1 FLAC", right of the artist line
@@ -101,6 +108,16 @@ static lv_obj_t *remaining_label; // end of the track, under the right end
 // bar had an empty middle and the question -- how much of this is left -- is the
 // same one the clocks answer.
 static lv_obj_t *queue_position_label;
+// On a book with chapters, in the place of the queue position: "3/12 · name"
+// of the chapter playing, a tap away from the chapter list.
+// One per player look that shows it: the usual page, the Glass card and the
+// pages a whole skin brings (the Not a Thing record or cassette, the text look).
+#define CHAPTER_BARS 5
+static lv_obj_t *chapter_line[CHAPTER_BARS];
+static lv_obj_t *chapter_bar[CHAPTER_BARS]; // the line with a previous and a next chapter button either side
+static int chapter_bar_count;
+static int chapter_line_index = -2; // what it says now; -2 before the first
+static bool chapter_hold_fired;		// the arrows' hold went to a chapter: no click after it
 static lv_obj_t *repeat_btn_icon;
 static lv_obj_t *prev_icon; // static so the over-cover recolor can reach them
 static lv_obj_t *next_icon;
@@ -157,6 +174,19 @@ static lv_obj_t *ntp_lyrics_anchor(void);
 static void ntp_lyrics_changed(void);
 static void ntp_words_wanted(void);
 static bool ntp_page_on(void);
+static void cvs_lyrics_changed(void);
+static void cvs_lyrics_follow(double seconds);
+static lv_obj_t *cvs_lyrics_anchor(void);
+static bool cvs_words_showing(void);
+static void cvs_words_wanted(void);
+static bool cvs_up;
+// The cover screen over Now Playing (coverscreen.inc, included beside them).
+static void cvs_init(void);
+static void cvs_cover_landed(const char *path);
+static void cvs_sync_texts(void);
+static void cvs_status(audio_status_t status);
+static void cvs_mode_paint(void);
+static void cvs_on_open(void);
 
 // The glass card is up when it is the layout picked on the Player style page,
 // or when the Glass skin is worn with its glass player on. A skin that brings a
@@ -704,23 +734,23 @@ static void apply_audiobook_mode(bool book, bool podcast) {
 	audiobook_mode_valid = true;
 
 	if (prev_icon) {
-		lv_image_set_src(prev_icon, !skips                            ? &icon_skip_back
+		lv_image_set_src(prev_icon, pl_glyph(!skips                            ? &icon_skip_back
 									: back == AUDIOBOOK_SKIP_HUGE ? &icon_prev_60
 									: back == AUDIOBOOK_SKIP_LONG ? &icon_prev_30
-																  : &icon_prev_10);
+																  : &icon_prev_10));
 	}
 	if (next_icon) {
-		lv_image_set_src(next_icon, !skips                               ? &icon_skip_forward
+		lv_image_set_src(next_icon, pl_glyph(!skips                               ? &icon_skip_forward
 									: forward == AUDIOBOOK_SKIP_HUGE ? &icon_next_60
 									: forward == AUDIOBOOK_SKIP_LONG ? &icon_next_30
-																	 : &icon_next_10);
+																	 : &icon_next_10));
 	}
 	// A book has a menu of its own behind the usual glyph: chapters,
 	// bookmarks, summary. On a podcast the same button goes straight to the
 	// episodes, the only thing wanted from it, rather than to a menu whose one
 	// useful entry would always be picked.
 	if (more_btn_icon) {
-		lv_image_set_src(more_btn_icon, podcast && !book ? &icon_podcast_episodes : &icon_ellipsis_vertical);
+		lv_image_set_src(more_btn_icon, pl_glyph(podcast && !book ? &icon_podcast_episodes : &icon_ellipsis_vertical));
 	}
 
 	// The star and the repeat mode are about the music library and its queue.
@@ -1081,6 +1111,7 @@ static void apply_playback_status(audio_status_t status) {
 	bool playing = (status == AUDIO_STATUS_PLAYING);
 	tnp_status(status);
 	ntp_status(status);
+	cvs_status(status);
 
 	// The glyph is the accent colour, always: play and pause are the same
 	// control in two states. Only the disc under it changes (see
@@ -1091,8 +1122,7 @@ static void apply_playback_status(audio_status_t status) {
 	// not resume, it reconnects -- so the button says stop while it is on.
 	// Stopped, it goes back to play: the station stays loaded, and pressing
 	// it opens a fresh connection to the same one.
-	lv_image_set_src(play_btn_icon,
-					 live_mode ? (playing ? &icon_stop : &icon_play) : (playing ? &icon_pause : &icon_play));
+	lv_image_set_src(play_btn_icon, pl_glyph(live_mode ? (playing ? &icon_stop : &icon_play) : (playing ? &icon_pause : &icon_play)));
 	lv_obj_set_style_image_recolor(play_btn_icon, chrome_accent(), 0);
 	lv_obj_set_style_image_recolor_opa(play_btn_icon, LV_OPA_COVER, 0);
 
@@ -1170,6 +1200,142 @@ bool player_queue_position(int *position, int *count) {
 	*position = (int)playlist_current_entry() + 1;
 	*count = total;
 	return true;
+}
+
+// The chapter (or, in a folder book, the part) at `position`, written only
+// when it changes: this runs on every poll.
+static void update_chapter_line(double position) {
+	if (chapter_bar_count == 0) {
+		return;
+	}
+	bool parts = audiobook_part_count() > 1;
+	int count = parts ? audiobook_part_count() : audiobook_chapter_count();
+	int index = -1;
+	if (audiobook_mode && audiobook_has_chapters && !dlna_owns_playback()) {
+		index = parts ? audiobook_part_current() : audiobook_chapter_at(position);
+	}
+	if (index < 0 || count <= 1) {
+		if (chapter_line_index != -1) {
+			chapter_line_index = -1;
+			for (int i = 0; i < chapter_bar_count; i++) {
+				lv_obj_set_hidden(chapter_bar[i], true);
+			}
+		}
+		return;
+	}
+	if (index == chapter_line_index) {
+		return;
+	}
+	chapter_line_index = index;
+	// Only "Chapter 3/12": the name is in the title or in the chapter list.
+	char text[96];
+	snprintf(text, sizeof(text), "%s %d/%d", tr("chapter"), index + 1, count);
+	for (int i = 0; i < chapter_bar_count; i++) {
+		scrolltext_set(chapter_line[i], text);
+		lv_obj_set_hidden(chapter_bar[i], false);
+	}
+}
+
+static void chapter_step_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || !audiobook_mode || !audiobook_has_chapters) {
+		return;
+	}
+	if (lv_event_get_user_data(e)) {
+		player_key_next_chapter();
+	} else {
+		player_key_prev_chapter();
+	}
+}
+
+static lv_obj_t *chapter_step_button(lv_obj_t *parent, bool next) {
+	lv_obj_t *btn = lv_btn_create(parent);
+	lv_obj_set_size(btn, 32, 32);
+	lv_obj_set_style_bg_opa(btn, 0, 0);
+	lv_obj_set_style_shadow_width(btn, 0, 0);
+	lv_obj_set_style_border_width(btn, 0, 0);
+	lv_obj_set_style_pad_all(btn, 0, 0);
+	lv_obj_set_ext_click_area(btn, 10);
+	lv_obj_add_event_cb(btn, chapter_step_cb, LV_EVENT_CLICKED, next ? (void *)1 : NULL);
+	lv_obj_t *icon = lv_image_create(btn);
+	lv_image_set_src(icon, next ? &icon_skip_forward : &icon_skip_back);
+	lv_obj_add_style(icon, &theme_style_icon, 0);
+	// The transport glyphs, smaller: a second, quieter pair of steps.
+	lv_image_set_scale(icon, LV_SCALE_NONE * 3 / 5);
+	lv_obj_center(icon);
+	return btn;
+}
+
+static void chapter_line_cb(lv_event_t *e) {
+	(void)e;
+	if (player_sheet_drag_active()) {
+		return;
+	}
+	if (audiobook_mode && audiobook_has_chapters) {
+		chapters_open();
+	}
+}
+
+void player_chapter_bar_color(lv_obj_t *bar, lv_color_t color) {
+	if (!bar) {
+		return;
+	}
+	lv_obj_set_style_text_color(lv_obj_get_child(bar, 1), color, 0);
+	for (int i = 0; i < 2; i++) {
+		lv_obj_t *icon = lv_obj_get_child(lv_obj_get_child(bar, i ? -1 : 0), 0);
+		if (icon) {
+			lv_obj_set_style_image_recolor(icon, color, 0);
+			lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+		}
+	}
+}
+
+// A skin's page is built again when the look changes: its bar goes with it.
+static void chapter_bar_deleted_cb(lv_event_t *e) {
+	lv_obj_t *bar = lv_event_get_target(e);
+	for (int i = 0; i < chapter_bar_count; i++) {
+		if (chapter_bar[i] == bar) {
+			for (int j = i + 1; j < chapter_bar_count; j++) {
+				chapter_bar[j - 1] = chapter_bar[j];
+				chapter_line[j - 1] = chapter_line[j];
+			}
+			chapter_bar_count--;
+			break;
+		}
+	}
+}
+
+lv_obj_t *player_chapter_bar_add(lv_obj_t *parent, const lv_font_t *font, int32_t width) {
+	if (chapter_bar_count >= CHAPTER_BARS) {
+		return NULL;
+	}
+	lv_obj_t *bar = lv_obj_create(parent);
+	lv_obj_remove_style_all(bar);
+	lv_obj_set_size(bar, width, 32);
+	lv_obj_set_align(bar, LV_ALIGN_CENTER);
+	lv_obj_set_scrollable(bar, false);
+	lv_obj_set_clickable(bar, false);
+	lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_column(bar, 2, 0);
+	chapter_step_button(bar, false);
+	lv_obj_t *line = lv_label_create(bar);
+	lv_label_set_text(line, "");
+	lv_obj_add_style(line, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(line, font, 0);
+	lv_obj_set_flex_grow(line, 1);
+	lv_obj_set_style_text_align(line, LV_TEXT_ALIGN_CENTER, 0);
+	scrolltext_apply(line);
+	lv_obj_set_clickable(line, true);
+	lv_obj_set_ext_click_area(line, 16);
+	lv_obj_add_event_cb(line, chapter_line_cb, LV_EVENT_CLICKED, NULL);
+	chapter_step_button(bar, true);
+	lv_obj_set_hidden(bar, true);
+	lv_obj_add_event_cb(bar, chapter_bar_deleted_cb, LV_EVENT_DELETE, NULL);
+	chapter_bar[chapter_bar_count] = bar;
+	chapter_line[chapter_bar_count] = line;
+	chapter_bar_count++;
+	chapter_line_index = -2; // the new one is written on the next poll
+	return bar;
 }
 
 static void update_queue_position(void) {
@@ -1268,6 +1434,7 @@ static void set_progress_label(double current_secs, double total_secs) {
 	// Written from here because this is the one place that runs on every poll
 	// and on every track change, which is exactly when the answer can move.
 	update_queue_position();
+	update_chapter_line(current_secs);
 }
 
 // True while a decode is in flight at the worker.
@@ -1439,7 +1606,7 @@ static void reload_cover(const char *filepath);
 // Light, is a light page with dark writing: the blurred sleeve behind it is
 // washed towards white instead of dimmed. Every other player keeps the dark
 // sleeve in both themes.
-static bool player_light_sleeve(void) { return (theme_text_menu() || theme_nothing_dressed()) && !theme()->dark; }
+static bool player_light_sleeve(void) { return (theme_mosaic_player() || theme_nothing_dressed()) && !theme()->dark; }
 
 // Shows the placeholder and asks the worker for the album art of `filepath`.
 // Nothing is read or decoded here: on the X1600E that work is seconds long,
@@ -1853,6 +2020,7 @@ static void lyrics_scroll_exec(void *obj, int32_t y) { lv_obj_scroll_to_y(obj, y
 // The column's lines, one label each, from lyrics_cur.
 static void lyrics_fill(void) {
 	ntp_lyrics_changed(); // the turntable's words, from the same lyrics
+	cvs_lyrics_changed(); // and the cover layout's
 	if (!lyrics_view) {
 		return;
 	}
@@ -1942,7 +2110,8 @@ static bool lyrics_on_screen(void) { return lyrics_pane && !lv_obj_is_hidden(lyr
 // wherever either half changes; the hold itself ignores a call that changes
 // nothing.
 static void lyrics_screen_hold_update(void) {
-	power_hold_screen_for_view(sheet_open && (lyrics_on_screen() || tnp_words_showing() || ntp_words_showing()));
+	power_hold_screen_for_view(sheet_open && (lyrics_on_screen() || tnp_words_showing() || ntp_words_showing() ||
+											  cvs_words_showing()));
 }
 
 // The words of the file playing are known before any swipe: on a track with
@@ -2052,6 +2221,7 @@ static void lyrics_follow(double seconds) {
 		return;
 	}
 	tnp_lyrics_follow(seconds);
+	cvs_lyrics_follow(seconds);
 	if (!lyrics_on_screen() || !lyrics_view || !lyrics_cur.synced || lyrics_cur.count == 0) {
 		return;
 	}
@@ -2103,6 +2273,7 @@ static const lv_image_dsc_t *lyrics_backdrop(void) {
 static void lyrics_head_sync(void) {
 	tnp_sync_texts();
 	ntp_sync_texts();
+	cvs_sync_texts();
 	if (!lyrics_head || !song_title_label || !song_artist_label) {
 		return;
 	}
@@ -2483,7 +2654,9 @@ void player_lyrics_reload(const char *path) {
 	bool up = lyrics_now;
 	lyrics_path[0] = '\0';
 	lyrics_request(&state);
-	if (tnp_on()) {
+	if (cvs_up) {
+		cvs_words_wanted(); // the cover layout shows them over the cover
+	} else if (tnp_on()) {
 		tnp_words_wanted(); // the text look shows them on its own page
 	} else if (ntp_page_on()) {
 		ntp_words_wanted(); // and the turntable on its own
@@ -2887,7 +3060,10 @@ static void lyrics_opts_pick(void *user) {
 }
 
 static void lyrics_opts_menu(void) {
-	lv_obj_t *anchor = ntp_lyrics_anchor(); // the turntable's Aa while its words are up
+	lv_obj_t *anchor = cvs_lyrics_anchor(); // the cover layout's Aa while its words are up
+	if (!anchor) {
+		anchor = ntp_lyrics_anchor(); // the turntable's
+	}
 	if (!anchor) {
 		anchor = tnp_lyrics_anchor(); // or the text look's
 	}
@@ -3142,7 +3318,7 @@ static const lv_image_dsc_t *studio_quality_mark(const device_state_t *state) {
 	audio_get_stream_info(&rate, &channels);
 	int bits = audio_get_stream_bits();
 	// CD is 16 bit at 44.1 kHz or below, as in the library lists
-	// (library_track_quality); 48 kHz and up is Hi-Res.
+	// (library_track_audio); 48 kHz and up is Hi-Res.
 	if (rate > 44100 || bits > 16) {
 		return &icon_quality_hifi;
 	}
@@ -3767,7 +3943,7 @@ static void apply_layout(void) {
 // waveform: the bar's parent, size and transparency are decided here and
 // nowhere else.
 static bool glass_page_wanted(void) {
-	return (layout_choice == PLAYER_LAYOUT_POD || theme_glass_player()) && !tnp_on() && !ntp_page_on();
+	return layout_choice == PLAYER_LAYOUT_POD && !tnp_on() && !ntp_page_on();
 }
 
 static void update_layout(const device_state_t *state) {
@@ -4196,6 +4372,7 @@ static void apply_cover_id_result(void) {
 	// fade-out/fade-in pulse so the track switch still feels tactile.
 	if (id != 0 && id == cover_shown_id) {
 		cover_pulse_same_art();
+		cvs_cover_landed(cover_shown_path); // the cover layout keeps its pictures too
 		return;
 	}
 
@@ -4278,6 +4455,7 @@ static void apply_cover_result(void) {
 
 		// The words' background, ready before they are pulled in.
 		lyrics_bg_prepare();
+		cvs_cover_landed(cover_shown_path);
 
 		lv_obj_invalidate(cover_panel);
 		lv_obj_invalidate(player_menu);
@@ -4285,6 +4463,7 @@ static void apply_cover_result(void) {
 	if (!has_cover) {
 		cover_shown_id = 0; // nothing to compare the next track against
 		lyrics_bg_forget(); // no picture, nothing to blur
+		cvs_cover_landed(NULL);
 		if (cover_fade_hide_placeholder) {
 			cover_fade_hide_placeholder = false;
 			cover_show(false);
@@ -4344,6 +4523,13 @@ static void update_repeat_button(void);
 static void player_refresh_theme(void) {
 	if (!cover_panel)
 		return;
+	// The buttons go dotted or plain again as the skin worn changes.
+	lv_obj_t *const glyph_icons[] = {play_btn_icon, prev_icon, next_icon, fav_btn_icon, repeat_btn_icon, more_btn_icon};
+	for (size_t i = 0; i < sizeof(glyph_icons) / sizeof(glyph_icons[0]); i++) {
+		if (glyph_icons[i] && lv_image_get_src(glyph_icons[i])) {
+			lv_image_set_src(glyph_icons[i], pl_glyph(lv_image_get_src(glyph_icons[i])));
+		}
+	}
 
 	static bool prev_dark = true;
 	static bool prev_light_sleeve = false;
@@ -4400,6 +4586,7 @@ static void update_qobuz_badge(void);
 // picks a file and when playback auto-advances to a new track.
 static void refresh_now_playing(void) {
 	current_total_length = 0; // unknown until the playback thread reports it
+	chapter_line_index = -2; // another book may have a chapter of the same number
 
 	// The library lists carry an accent mark on the playing track (and on the
 	// album and artist it belongs to). This is the one place every track
@@ -4675,10 +4862,10 @@ static void update_fav_button(void) {
 	// player and is what says "favourite" rather than "here is the album's
 	// colour again".
 	if (starred) {
-		lv_image_set_src(fav_btn_icon, &icon_star_filled);
-		lv_obj_set_style_image_recolor(fav_btn_icon, lv_color_make(246, 211, 45), 0); // Adwaita yellow
+		lv_image_set_src(fav_btn_icon, pl_glyph(&icon_fav_filled));
+		lv_obj_set_style_image_recolor(fav_btn_icon, lv_color_make(237, 51, 59), 0); // Adwaita red
 	} else {
-		lv_image_set_src(fav_btn_icon, &icon_star);
+		lv_image_set_src(fav_btn_icon, pl_glyph(&icon_fav));
 		lv_obj_set_style_image_recolor(fav_btn_icon, layout_alt_now ? alt_ink() : lv_color_make(150, 150, 150), 0);
 	}
 	lv_obj_set_style_image_recolor_opa(fav_btn_icon, LV_OPA_COVER, 0);
@@ -5001,7 +5188,7 @@ static void update_repeat_button(void) {
 		break;
 	}
 
-	lv_image_set_src(repeat_btn_icon, icon);
+	lv_image_set_src(repeat_btn_icon, pl_glyph(icon));
 	lv_obj_set_style_image_recolor(repeat_btn_icon, color, 0);
 	lv_obj_set_style_image_recolor_opa(repeat_btn_icon, LV_OPA_COVER, 0);
 	tnp_sync_buttons();
@@ -5304,13 +5491,40 @@ void player_screen_next(void) {
 static void prev_btn_event_cb(lv_event_t *e) {
 	(void)e;
 	if (player_sheet_drag_active()) return;
+	if (chapter_hold_fired) {
+		chapter_hold_fired = false;
+		return;
+	}
 	player_screen_prev();
 }
 
 static void next_btn_event_cb(lv_event_t *e) {
 	(void)e;
 	if (player_sheet_drag_active()) return;
+	if (chapter_hold_fired) {
+		chapter_hold_fired = false;
+		return;
+	}
 	player_screen_next();
+}
+
+// On a book with chapters, holding an arrow goes to the previous or next
+// chapter (a tap still jumps by seconds); elsewhere a hold is a tap.
+static void arrow_pressed_cb(lv_event_t *e) {
+	(void)e;
+	chapter_hold_fired = false;
+}
+
+static void arrow_long_pressed_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || !audiobook_mode || !audiobook_has_chapters) {
+		return;
+	}
+	chapter_hold_fired = true;
+	if (lv_event_get_user_data(e)) {
+		player_key_next_chapter();
+	} else {
+		player_key_prev_chapter();
+	}
 }
 
 static void cover_double_tap_cb(lv_event_t *e) {
@@ -5654,12 +5868,15 @@ void player_book_add_bookmark(void) { book_add_bookmark_action(NULL); }
 
 bool player_current_is_favourite(void) {
 	update_fav_button();
-	return fav_btn_icon && lv_image_get_src(fav_btn_icon) == &icon_star_filled;
+	return fav_btn_icon && dotglyph_original(lv_image_get_src(fav_btn_icon)) == &icon_fav_filled;
 }
 
 void player_toggle_favourite(void) { fav_btn_event_cb(NULL); }
 
-void player_mode_changed(void) { update_repeat_button(); }
+void player_mode_changed(void) {
+	update_repeat_button();
+	cvs_mode_paint();
+}
 
 const lyrics_t *player_current_lyrics(void) {
 	device_state_t state;
@@ -6326,6 +6543,7 @@ void player_sheet_open(bool animate) {
 	// finger: the text look's page arrives in its own way then.
 	bool from_rest = animate && (lv_obj_is_hidden(player_screen) || lv_obj_get_x(player_screen) >= sheet_width);
 
+	bool was_open = sheet_open;
 	if (!sheet_open) {
 		// Remember the opener: leaving the player must always land back here,
 		// whatever the pages under the sheet did in the meantime.
@@ -6354,6 +6572,9 @@ void player_sheet_open(bool animate) {
 
 	ntp_ensure();
 	tnp_ensure();
+	if (!was_open) {
+		cvs_on_open();
+	}
 	if (tnp_on() && from_rest && motion_enabled()) {
 		sheet_move_to(0, false);
 		tnp_enter();
@@ -6487,6 +6708,12 @@ static void sheet_drag_cb(lv_event_t *e) {
 			if (LV_ABS(dx) < DRAG_COMMIT_PX || LV_ABS(dx) < 2 * LV_ABS(dy)) {
 				return;
 			}
+			if (opening ? dx > 0 : dx < 0) {
+				// The other way: not the sheet's gesture (on the cover layout a
+				// swipe to the left brings the words).
+				dragging = false;
+				return;
+			}
 			drag_committed = true;
 		}
 
@@ -6588,6 +6815,7 @@ void player_sheet_attach_drag(lv_obj_t *obj, bool opening) {
 
 #include "src/gui/nowplaying/textplayer.inc"
 #include "src/gui/nowplaying/turntable.inc"
+#include "src/gui/nowplaying/coverscreen.inc"
 static bool ntp_page_on(void) { return ntp_root != NULL; }
 
 // Builds the player sheet: artwork, controls and the poll that drives them.
@@ -6841,6 +7069,12 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_style_text_font(queue_position_label, &font_ui_18, 0);
 	lv_obj_set_align(queue_position_label, LV_ALIGN_CENTER);
 
+	// The same middle on a book: which chapter, by number and name, between
+	// the two clocks; a tap opens the chapter list. Room is left for the
+	// clocks at both ends, and a longer name travels.
+	// A previous and a next chapter button sit either side of it.
+	player_chapter_bar_add(below_slider_group, &font_ui_18, lv_pct(56));
+
 	// Transport: prev, play/pause, next -- with the repeat toggle parked on
 	// the left, out of the way of the transport controls.
 	lv_obj_t *player_controls_buttons = lv_obj_create(player_menu);
@@ -6921,11 +7155,13 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_style_bg_opa(prev_btn, 0, 0);
 	lv_obj_set_style_shadow_width(prev_btn, 0, 0);
 	prev_icon = lv_image_create(prev_btn);
-	lv_image_set_src(prev_icon, &icon_skip_back);
+	lv_image_set_src(prev_icon, pl_glyph(&icon_skip_back));
 	lv_obj_add_style(prev_icon, &theme_style_icon, 0);
 	lv_obj_center(prev_icon);
 
 	lv_obj_add_event_cb(prev_btn, prev_btn_event_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(prev_btn, arrow_pressed_cb, LV_EVENT_PRESSED, NULL);
+	lv_obj_add_event_cb(prev_btn, arrow_long_pressed_cb, LV_EVENT_LONG_PRESSED, NULL);
 	lv_obj_set_style_opa(prev_btn, LV_OPA_40, LV_STATE_DISABLED); // see apply_connecting()
 
 	// Play/pause: a white disc, with the glyph carrying the colour.
@@ -6948,11 +7184,13 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_style_bg_opa(next_btn, 0, 0);
 	lv_obj_set_style_shadow_width(next_btn, 0, 0);
 	next_icon = lv_image_create(next_btn);
-	lv_image_set_src(next_icon, &icon_skip_forward);
+	lv_image_set_src(next_icon, pl_glyph(&icon_skip_forward));
 	lv_obj_add_style(next_icon, &theme_style_icon, 0);
 	lv_obj_center(next_icon);
 
 	lv_obj_add_event_cb(next_btn, next_btn_event_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(next_btn, arrow_pressed_cb, LV_EVENT_PRESSED, NULL);
+	lv_obj_add_event_cb(next_btn, arrow_long_pressed_cb, LV_EVENT_LONG_PRESSED, (void *)1);
 	lv_obj_set_style_opa(next_btn, LV_OPA_40, LV_STATE_DISABLED);
 
 	// Album art: a square as wide as the screen, flush against the top edge
@@ -7298,6 +7536,14 @@ void player_init(gui_config_t *cfg) {
 	int saved = (int)config_get_int("screen", "player_layout_alt", 0);
 	layout_choice = (saved >= (int)PLAYER_LAYOUT_STANDARD && saved <= (int)PLAYER_LAYOUT_POD) ? (player_layout_t)saved
 																						   : PLAYER_LAYOUT_STANDARD;
+	// The Glass skin's own switch for its card is gone: the card is the Glass
+	// layout, one choice among the others. A setup with that switch on and
+	// nothing else picked over it keeps the card, as that layout.
+	if (theme_glass_player_take_old() && layout_choice != PLAYER_LAYOUT_POD &&
+		config_get_int("player", "cover_screen", 0) == 0 && !theme_skin_player()) {
+		layout_choice = PLAYER_LAYOUT_POD;
+		config_set_int("screen", "player_layout_alt", (int)layout_choice);
+	}
 	cover_accent = config_get_bool("screen", "cover_accent", false);
 
 	int bm = (int)config_get_int("screen", "player_backdrop_mode", PLAYER_BACKDROP_BLUR);
@@ -7330,6 +7576,7 @@ void player_init(gui_config_t *cfg) {
 	theme_register_refresh(player_refresh_theme);
 	tnp_ensure();
 	ntp_ensure();
+	cvs_init();
 }
 
 

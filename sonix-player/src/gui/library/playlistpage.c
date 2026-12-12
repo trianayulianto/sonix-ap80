@@ -77,6 +77,7 @@ static lv_timer_t *tile_timer;
 static gui_config_t *config;
 static lv_obj_t *list;
 static lv_obj_t *empty_label;
+static int empty_label_y; // under the rows always at the top
 static lv_obj_t *title_label;
 
 // Picker mode: the track waiting for a playlist to be chosen.
@@ -1509,6 +1510,69 @@ static void add_new_row(void) {
 	lv_obj_set_style_text_color(new_label, theme()->accent, 0);
 }
 
+#define TOP_RATED_STARS 4
+
+static void top_rated_cb(lv_event_t *e) {
+	(void)e;
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	char stars[4];
+	snprintf(stars, sizeof(stars), "%d", TOP_RATED_STARS);
+	medialist_open(tr("playlist_top_rated"), LIBRARY_LIST_TRACKS, LIBRARY_FILTER_RATED, stars);
+}
+
+// The tracks given four stars or more, gathered on their own: a list the
+// player keeps, so it has no menu and cannot be renamed or deleted.
+static void add_top_rated_row(void) {
+	lv_obj_t *row = lv_btn_create(list);
+	lv_obj_set_size(row, lv_pct(100), ROW_HEIGHT);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	theme_flat_row(row);
+	lv_obj_set_style_radius(row, ROW_RADIUS, 0);
+	lv_obj_set_style_border_width(row, 0, 0);
+	lv_obj_set_style_shadow_width(row, 0, 0);
+	lv_obj_set_style_pad_hor(row, 16, 0);
+	lv_obj_set_style_pad_ver(row, 10, 0);
+	lv_obj_set_style_pad_column(row, 14, 0);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_event_bubble(row, true);
+	lv_obj_add_event_cb(row, top_rated_cb, LV_EVENT_CLICKED, NULL);
+
+	lv_obj_t *icon = lv_image_create(row);
+	lv_image_set_src(icon, &icon_star_filled);
+	lv_obj_add_style(icon, &theme_style_icon, 0);
+	lv_obj_set_style_image_recolor(icon, theme()->accent, 0);
+	lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+
+	lv_obj_t *texts = lv_obj_create(row);
+	lv_obj_remove_style_all(texts);
+	lv_obj_set_flex_grow(texts, 1);
+	lv_obj_set_height(texts, lv_pct(100));
+	lv_obj_set_scrollable(texts, false);
+	lv_obj_set_event_bubble(texts, true);
+	lv_obj_set_flex_flow(texts, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(texts, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+	lv_obj_t *name = lv_label_create(texts);
+	lv_label_set_text(name, tr("playlist_top_rated"));
+	scrolltext_auto(name);
+	lv_obj_set_width(name, lv_pct(100));
+	lv_obj_set_height(name, lv_font_get_line_height(&font_ui_24));
+	lv_obj_add_style(name, &theme_style_text, 0);
+	lv_obj_set_style_text_font(name, &font_ui_24, 0);
+
+	int count = library_rated_count(TOP_RATED_STARS);
+	char subtitle[48];
+	snprintf(subtitle, sizeof(subtitle), tr(count == 1 ? "playlist_track_2" : "playlist_tracks"), count);
+	lv_obj_t *sub = lv_label_create(texts);
+	lv_label_set_text(sub, subtitle);
+	lv_obj_add_style(sub, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(sub, &font_ui_16, 0);
+}
+
 static void rebuild_rows(void) {
 	rows_revision = library_revision(LIBRARY_LIST_PLAYLIST);
 	// The tiles are let go of before the rows are deleted, not after: cleaning
@@ -1539,6 +1603,9 @@ static void rebuild_rows(void) {
 	bool can_create = !playlists_card_folder_mode() || (picking && (pending_qobuz_id > 0 || pending_tidal_id > 0));
 	if (can_create) {
 		add_new_row();
+	}
+	if (!picking && library_is_open()) {
+		add_top_rated_row();
 	}
 
 	int count = 0;
@@ -1577,6 +1644,8 @@ static void rebuild_rows(void) {
 	if (count == 0) {
 		// Pointing at New playlist only where that row is there to be used.
 		lv_label_set_text(empty_label, tr(can_create ? "playlist_empty_note" : "playlist_empty_note_card"));
+		// Below the Top rated row as well, where it is there.
+		lv_obj_align(empty_label, LV_ALIGN_TOP_MID, 0, empty_label_y + (!picking && library_is_open() ? ROW_HEIGHT + ROW_GAP : 0));
 		lv_obj_set_hidden(empty_label, false);
 	} else {
 		lv_obj_set_hidden(empty_label, true);
@@ -1712,7 +1781,10 @@ void playlistpage_init(gui_config_t *cfg) {
 	lv_obj_set_style_text_align(empty_label, LV_TEXT_ALIGN_CENTER, 0);
 	lv_obj_add_style(empty_label, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(empty_label, &font_ui_24, 0);
-	lv_obj_align(empty_label, LV_ALIGN_TOP_MID, 0, content_top + 140);
+	lv_obj_set_width(empty_label, cfg->screen_width - 40);
+	lv_label_set_long_mode(empty_label, LV_LABEL_LONG_WRAP);
+	empty_label_y = content_top + 140;
+	lv_obj_align(empty_label, LV_ALIGN_TOP_MID, 0, empty_label_y);
 	lv_obj_set_hidden(empty_label, true);
 
 	// --- the naming dialog: a full-screen layer with the field at the top and

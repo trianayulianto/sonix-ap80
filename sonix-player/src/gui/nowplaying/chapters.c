@@ -116,9 +116,7 @@ static lv_obj_t *make_row(int i, const char *title, const char *clock, bool play
 	lv_obj_set_height(label, 32);
 	lv_obj_add_style(label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(label, &font_ui_24, 0);
-	if (theme_text_menu()) {
-		scrolltext_auto(label); // the text look cuts no name short
-	}
+	scrolltext_auto(label); // a long chapter name travels rather than being cut
 
 	lv_obj_t *time_label = NULL;
 	if (clock) {

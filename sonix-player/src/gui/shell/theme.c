@@ -1004,6 +1004,35 @@ void theme_set_text_menu(bool on) {
 	theme_look_changed();
 }
 
+// The flat-tile skin's own player: a choice of its own ([ui] mosaic_player).
+// Before it was one it came with the text menu, so that is where it starts.
+static int mosaic_player = -1;
+
+bool theme_mosaic_player_wanted(void) {
+	if (mosaic_player < 0) {
+		mosaic_player = config_get_bool("ui", "mosaic_player", theme_text_menu()) ? 1 : 0;
+		// The cover layout and the skin's own player are one choice, the later
+		// one winning; a setup with both on keeps the cover layout.
+		if (mosaic_player && config_get_int("player", "cover_screen", 0) != 0) {
+			mosaic_player = 0;
+			config_set_bool("ui", "mosaic_player", false);
+		}
+	}
+	return mosaic_player == 1;
+}
+
+bool theme_mosaic_player(void) { return theme_mosaic_player_wanted(); }
+
+void theme_set_mosaic_player(bool on) {
+	if (theme_mosaic_player_wanted() == on) {
+		return;
+	}
+	mosaic_player = on ? 1 : 0;
+	config_set_bool("ui", "mosaic_player", on);
+	config_save();
+	theme_look_changed();
+}
+
 // The Glass skin: frosted cards over the blurred sleeve. It has no icon pack
 // or font of its own, so it is worn whole on the Whole skin switch alone
 // ([ui] whole_skin, on until the switch has been touched). Its two parts each
@@ -1184,6 +1213,15 @@ void theme_glass_backdrop_release(void) {
 
 bool theme_glass_player(void) { return theme_glass_dressed() && theme_glass_player_wanted(); }
 
+bool theme_glass_player_take_old(void) {
+	bool was = theme_glass_player();
+	if (theme_glass_player_wanted()) {
+		glass_player = 0;
+		config_set_bool("ui", "glass_player", false);
+	}
+	return was;
+}
+
 bool theme_glass_panel(void) { return theme_glass_dressed() && theme_glass_panel_wanted(); }
 
 void theme_set_glass_player(bool on) {
@@ -1244,6 +1282,13 @@ int theme_nothing_player(void) {
 		if (nothing_player < THEME_NOTHING_BASIC || nothing_player > THEME_NOTHING_CASSETTE) {
 			nothing_player = THEME_NOTHING_BASIC;
 		}
+		// The cover layout and the skin's own player are one choice now, the
+		// later one winning. A setup made before that, with both on, keeps the
+		// cover layout, which is what it opened on.
+		if (nothing_player != THEME_NOTHING_BASIC && config_get_int("player", "cover_screen", 0) != 0) {
+			nothing_player = THEME_NOTHING_BASIC;
+			config_set_int("ui", "nothing_player", THEME_NOTHING_BASIC);
+		}
 	}
 	return nothing_player;
 }
@@ -1259,10 +1304,12 @@ void theme_set_nothing_player(int style) {
 }
 
 bool theme_turntable(void) {
-	return theme_nothing_dressed() && theme_nothing_player() != THEME_NOTHING_BASIC && !theme_text_menu();
+	return theme_nothing_player() != THEME_NOTHING_BASIC;
 }
 
 bool theme_cassette_wanted(void) { return theme_nothing_player() == THEME_NOTHING_CASSETTE; }
+
+bool theme_skin_player(void) { return theme_turntable() || theme_mosaic_player(); }
 
 // The Nothing skin's control centre in dots ([ui] nothing_dot_panel): glyphs
 // as dot matrices, the title in the dot face, the brightness bar as a row of

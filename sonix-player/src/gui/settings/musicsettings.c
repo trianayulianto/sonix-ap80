@@ -10,6 +10,7 @@
 #include "src/gui/shell/icons.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/library/libraryscan.h"
+#include "src/gui/library/music.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/confirm.h"
 #include "src/gui/audio/eqpage.h"
@@ -71,8 +72,16 @@ static const char *const FILTER_NAMES_ES9219[3] = {
 	"musicsettings_minimum_phase",
 };
 
+static const char *filter_config_key(void) { return alsa_board_is_es9219() ? "dac_filter_es9219" : "dac_filter"; }
+
+static int saved_filter(void) {
+	// Older AP80 builds stored their three choices under the shared key.
+	long fallback = alsa_board_is_es9219() ? config_get_int("audio", "dac_filter", 0) : 0;
+	return alsa_dac_filter_sanitize((int)config_get_int("audio", filter_config_key(), fallback));
+}
+
 static void refresh_filter_checks(void) {
-	int active = alsa_dac_filter_sanitize((int)config_get_int("audio", "dac_filter", 0));
+	int active = saved_filter();
 	int count = alsa_dac_filter_count();
 	for (int i = 0; i < count; i++) {
 		if (filter_checks[i]) {
@@ -85,7 +94,7 @@ static void refresh_filter_checks(void) {
 static void filter_row_cb(lv_event_t *e) {
 	int filter = (int)(intptr_t)lv_event_get_user_data(e);
 
-	config_set_int("audio", "dac_filter", filter);
+	config_set_int("audio", filter_config_key(), filter);
 	config_save();
 	set_dac_filter(filter);
 	refresh_filter_checks();
@@ -95,8 +104,9 @@ static void build_filter_page(gui_config_t *cfg) {
 	dacfilter_screen = lv_obj_create(NULL);
 	lv_obj_t *container = settingsrow_page(dacfilter_screen, cfg, "musicsettings_filters");
 
+	bool es9219 = alsa_board_is_es9219();
 	int count = alsa_dac_filter_count();
-	const char *const *names = alsa_board_is_es9219() ? FILTER_NAMES_ES9219 : FILTER_NAMES;
+	const char *const *names = es9219 ? FILTER_NAMES_ES9219 : FILTER_NAMES;
 	for (int i = 0; i < count; i++) {
 		settingsrow_add(container, names[i], &filter_checks[i], filter_row_cb, (void *)(intptr_t)i);
 		lv_obj_set_style_text_font(filter_checks[i], &font_ui_26, 0);
@@ -108,9 +118,9 @@ static void build_filter_page(gui_config_t *cfg) {
 	lv_obj_set_width(note, lv_pct(100));
 	lv_obj_add_style(note, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(note, &font_ui_22, 0);
-	const char *note_key = alsa_board_is_cs43131()   ? "musicsettings_filter_note_cs43131"
-						   : alsa_board_is_es9219() ? "musicsettings_filter_note_es9219"
-													: "musicsettings_filter_note";
+	const char *note_key = es9219						  ? "musicsettings_filter_note_es9219"
+						   : alsa_board_is_cs43131() ? "musicsettings_filter_note_cs43131"
+													 : "musicsettings_filter_note";
 	lv_label_set_text(note, tr(note_key));
 
 	refresh_filter_checks();
@@ -1415,6 +1425,14 @@ static void scan_row_cb(lv_event_t *e) {
 	libraryscan_choose_folders();
 }
 
+// The same check as the pull on the Music page, for whoever looks for it here.
+static void check_now_row_cb(lv_event_t *e) {
+	(void)e;
+	libraryscan_check_now();
+}
+
+static void pull_to_check_cb(lv_event_t *e) { music_set_pull_to_check(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED)); }
+
 static void album_chain_cb(lv_event_t *e) {
 	device_state_set_album_chaining(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
@@ -1444,7 +1462,6 @@ static lv_obj_t *grid_columns_card;
 // Under the switch: 2, 3 or 4 tiles to a line.
 #define GRID_COLUMN_PILLS 3
 static lv_obj_t *grid_column_pill[GRID_COLUMN_PILLS];
-static lv_obj_t *quality_badges_switch;
 static lv_obj_t *go_to_current_switch;
 
 static void folder_chain_cb(lv_event_t *e) {
@@ -1629,6 +1646,12 @@ static void build_scan_page(gui_config_t *cfg) {
 	settingsrow_title_corner_slots(settingsrow_page_title(scan_screen), cfg, 0);
 
 	settingsrow_action(container, "musicsettings_scan_music_library", scan_row_cb, NULL);
+	settingsrow_action(container, "musicsettings_check_now", check_now_row_cb, NULL);
+	option_note(container, "musicsettings_check_now_note");
+	lv_obj_t *pull_switch = NULL;
+	settingsrow_toggle(container, "musicsettings_pull_to_check", &pull_switch, pull_to_check_cb);
+	option_note(container, "musicsettings_pull_to_check_note");
+	lv_obj_set_state(pull_switch, LV_STATE_CHECKED, music_pull_to_check());
 
 	settingsrow_toggle(container, "musicsettings_do_not_ignore_articles", &keep_articles_switch, keep_articles_cb);
 	if (!library_skip_articles()) {
@@ -1755,8 +1778,43 @@ static void card_playlists_cb(lv_event_t *e) {
 	playlists_set_card_folder_mode(on);
 }
 
-static void quality_badges_cb(lv_event_t *e) {
-	medialist_set_quality_badges(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+// "Audio quality": a switch, and under it one pill per thing a track row can
+// say about its file. As with "Show artist", the last pill on stays on.
+static lv_obj_t *quality_switch;
+static lv_obj_t *quality_pills;
+#define QUALITY_PILLS 3
+static lv_obj_t *quality_pill[QUALITY_PILLS];
+static const int QUALITY_PILL_BITS[QUALITY_PILLS] = {MEDIALIST_QUALITY_ICON, MEDIALIST_QUALITY_FORMAT, MEDIALIST_QUALITY_DETAILS};
+
+static void quality_refresh(void) {
+	if (!quality_switch) {
+		return;
+	}
+	bool on = medialist_quality_badges();
+	int parts = medialist_quality_parts();
+	lv_obj_set_state(quality_switch, LV_STATE_CHECKED, on);
+	lv_obj_set_hidden(quality_pills, !on);
+	for (int i = 0; i < QUALITY_PILLS; i++) {
+		settingsrow_pill_active(quality_pill[i], (parts & QUALITY_PILL_BITS[i]) != 0);
+	}
+}
+
+static void quality_toggle_cb(lv_event_t *e) {
+	(void)e;
+	medialist_set_quality(lv_obj_has_state(quality_switch, LV_STATE_CHECKED), medialist_quality_parts());
+	quality_refresh();
+}
+
+static void quality_pick_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	int parts = medialist_quality_parts() ^ (int)(intptr_t)lv_event_get_user_data(e);
+	if ((parts & MEDIALIST_QUALITY_ALL) == 0) {
+		return; // the last one stays on
+	}
+	medialist_set_quality(medialist_quality_badges(), parts);
+	quality_refresh();
 }
 
 // "Show artist": a switch, and under it one pill per list it can be shown on.
@@ -1805,6 +1863,12 @@ static void artist_pick_cb(lv_event_t *e) {
 	}
 	medialist_set_show_artist(medialist_show_artist(), lists);
 	artist_refresh();
+}
+
+static lv_obj_t *ratings_switch;
+
+static void ratings_cb(lv_event_t *e) {
+	medialist_set_show_ratings(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
 static lv_obj_t *track_artist_switch;
@@ -1901,14 +1965,23 @@ static void build_library_page(gui_config_t *cfg) {
 	artist_refresh();
 	theme_register_refresh(artist_refresh);
 
-	// A small mark under a track's title saying what the file is. It comes from
-	// what the scan wrote down, so a library indexed by an older build wears no
-	// badges until it is scanned again.
-	settingsrow_toggle(container, "audio_quality", &quality_badges_switch, quality_badges_cb);
-	option_note(container, "musicsettings_shows_the_tracks_audio_quality_wi");
-	if (medialist_quality_badges()) {
-		lv_obj_add_state(quality_badges_switch, LV_STATE_CHECKED);
+	// The stars given to a track, under its title. Off by default.
+	settingsrow_toggle(container, "musicsettings_show_ratings", &ratings_switch, ratings_cb);
+	option_note(container, "musicsettings_show_ratings_note");
+	if (medialist_show_ratings()) {
+		lv_obj_add_state(ratings_switch, LV_STATE_CHECKED);
 	}
+
+	// What a track's file is, under its title, as much of it as the pills pick.
+	// It comes from what the scan wrote down, so a library indexed by an older
+	// build shows nothing until it is scanned again.
+	settingsrow_toggle_pills(container, "audio_quality", quality_toggle_cb, &quality_switch, &quality_pills);
+	quality_pill[0] = settingsrow_pill(quality_pills, "musicsettings_quality_icon", MEDIALIST_QUALITY_ICON, quality_pick_cb);
+	quality_pill[1] = settingsrow_pill(quality_pills, "musicsettings_quality_format", MEDIALIST_QUALITY_FORMAT, quality_pick_cb);
+	quality_pill[2] = settingsrow_pill(quality_pills, "musicsettings_quality_details", MEDIALIST_QUALITY_DETAILS, quality_pick_cb);
+	option_note(container, "musicsettings_audio_quality_note");
+	quality_refresh();
+	theme_register_refresh(quality_refresh);
 
 	// The library lists open on what is playing: the track in All tracks, what
 	// it belongs to in the others.
@@ -2427,10 +2500,9 @@ void musicsettings_init(gui_config_t *cfg) {
 	build_filter_page(cfg);
 	settingsrow_add(container, "musicsettings_filters", NULL, switch_screen_cb, dacfilter_screen);
 
-	// Non-oversampling off and dynamic-range enhancement on by default, like
-	// the stock player. Neither control exists on every board: the R1's
-	// CS43131 has no DRE, and the AP80's ES9219 card has neither -- no row
-	// there, and alsa-controls.c keeps both off and never writes them.
+	// Non-oversampling off and dynamic-range enhancement on by default, like the
+	// stock player. The R1's CS43131 has no DRE and the AP80's ES9219 has
+	// neither: no row there, and alsa-controls.c keeps them off.
 	if (!alsa_board_is_es9219()) {
 		settingsrow_toggle(container, "musicsettings_nos", &nos_switch, nos_toggle_cb);
 		if (config_get_int("audio", "dac_nos", 0)) {
@@ -2457,9 +2529,7 @@ void musicsettings_init(gui_config_t *cfg) {
 	// keep the two consistent.
 	fade_apply_setting();
 
-	// A stored index from another board's menu (3 on the ES9219) lands on
-	// the default instead of being rejected; the file is not rewritten here.
-	set_dac_filter(alsa_dac_filter_sanitize((int)config_get_int("audio", "dac_filter", 0)));
+	set_dac_filter(saved_filter());
 	set_dac_dre((int)config_get_int("audio", "dac_dre", 1));
 	set_dac_nos((int)config_get_int("audio", "dac_nos", 0));
 	set_high_gain((int)config_get_int("audio", "high_gain", 0));

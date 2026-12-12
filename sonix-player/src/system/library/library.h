@@ -42,13 +42,17 @@ int library_track_count(void);
 // on its own thread and the UI polls the counters below.
 // ---------------------------------------------------------------------------
 
-// The folders at the root of the card the scan reads; none for the whole card.
-// A scan limited to some folders leaves out the files at the root of the card
-// too. library_scan_folders() returns an array the caller frees with
+// The folders at the root of the card the scan leaves out; none for the whole
+// card. Every other folder is read, a new one too. With any folder left out,
+// the files at the root of the card are left out as well.
+// library_scan_skipped_folders() returns an array the caller frees with
 // library_scan_folders_free(), NULL with *count 0 for the whole card.
+char **library_scan_skipped_folders(int *count);
+void library_scan_skipped_set(const char *const *names, int count);
+
+// The chosen folders as older versions kept them (read only to carry them over).
 char **library_scan_folders(int *count);
 void library_scan_folders_free(char **names, int count);
-void library_scan_folders_set(const char *const *names, int count);
 
 // Starts a scan of `root`, wiping whatever was indexed before. Returns false
 // if a scan is already running or the database is not open. A Detect changes
@@ -139,6 +143,14 @@ void library_set_artist_exceptions(const char *const *names, int count);
 bool library_join_albums(void);
 void library_set_join_albums(bool on);
 
+// [library] hide_audiobook_albums, on by default: an album folder marked as an
+// audiobook is listed on the Audiobooks page only, not among the albums. Its
+// tracks stay in the index.
+bool library_hide_audiobook_albums(void);
+void library_set_hide_audiobook_albums(bool on);
+// Reads the marked folders again: call after a folder is marked or unmarked.
+void library_audiobook_marks_changed(void);
+
 // Files the index again under the settings above, on the scan thread, without
 // reading the card: the artist and genre lists and the album keys are worked
 // out anew from the tags already indexed. The listener hears REORGANIZING
@@ -163,6 +175,11 @@ bool library_organize_check(void);
 // other settings than the current ones (library_reorganize) is filed again as
 // well: after the run, or on its own when the setting is off.
 bool library_card_returned(const char *root);
+
+// The same Detect changes run, asked for by hand: it goes ahead whether the
+// setting is on or off, and is told to the listener below in the same way.
+// False when the index is closed, a scan is running or nothing is indexed yet.
+bool library_check_now(const char *root);
 
 // Told about a Detect changes run: LOOKING as soon as it is asked for, on the
 // thread that asked; then, on the scan thread, ADDING with the number of new
@@ -268,6 +285,9 @@ typedef enum {
 	// those albums: an album whose tracks carry different years is filed under
 	// the latest of them, here as in LIBRARY_ORDER_YEAR. For the handles only.
 	LIBRARY_FILTER_YEAR,
+	// The tracks given at least the value's number of stars (library_rating),
+	// for the tracks' lists only.
+	LIBRARY_FILTER_RATED,
 } library_filter_t;
 
 // Streams the whole result set, sorted by the collation, one row per call:
@@ -296,6 +316,7 @@ typedef enum {
 							   // that have no year last -- which is why it is an
 							   // order of its own and not the one above read
 							   // backwards
+	LIBRARY_ORDER_RATING,	   // most stars first, unrated tracks last; tracks only
 } library_order_t;
 int library_for_each_ordered(library_list_t kind, library_filter_t filter, const char *value, library_order_t order,
 							 library_row_cb cb, void *user);
@@ -395,11 +416,20 @@ typedef enum {
 	LIBRARY_QUALITY_DSD,
 } library_quality_t;
 
-// The badge for one indexed track, by path. `rate_out` and `bits_out` are
-// optional and receive what was stored (zero when the scan could not read
-// them). A lossless file whose numbers are unknown answers NONE rather than a
-// guess: no badge is better than a wrong one.
-library_quality_t library_track_quality(const char *path, int *rate_out, int *bits_out);
+// What one indexed track is, by path, for the line under its title in the
+// lists: its badge, what its container is called, the numbers the scan read
+// and its average bitrate. False, and everything zero, when it is not indexed.
+typedef struct {
+	library_quality_t quality;
+	char format[16]; // "FLAC", "MP3", "DSD64"...; empty for a code it does not know
+	bool lossy;
+	bool dsd;
+	int rate; // Hz, 0 when the scan could not read it
+	int bits; // 0 when the scan could not read it
+	int kbps; // size * 8 / length; 0 without a length, or for a track of a CUE sheet
+} library_track_audio_t;
+
+bool library_track_audio(const char *path, library_track_audio_t *out);
 
 // The length of one indexed track in seconds, by path, as the scan stored it.
 // -1 when it is not indexed or the scan could not read it.
@@ -414,6 +444,17 @@ long library_track_duration(const char *path);
 
 // Stars/unstars a track. Returns the new state (true = it is now a favourite).
 bool library_fav_toggle(const char *path, const char *name, const char *artist);
+
+// --- Ratings ---
+//
+// 1 to 5 stars per track, kept by path like the favourites so a rescan keeps
+// them. 0 means not rated.
+#define LIBRARY_RATING_MAX 5
+int library_rating(const char *path);
+// 0 takes the rating away.
+void library_rating_set(const char *path, int stars);
+// How many tracks in the index have at least `stars` stars.
+int library_rated_count(int stars);
 
 // One more play of `path`, counted for the Most played list. Called once a
 // play has gone on long enough to count (playcount.h).

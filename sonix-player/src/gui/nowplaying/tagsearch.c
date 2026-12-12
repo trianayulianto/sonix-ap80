@@ -2,6 +2,7 @@
 #include "src/gui/shell/scrolltext.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,8 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/shell/icons.h"
+#include "src/gui/shell/keyboard.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
@@ -60,6 +63,9 @@ static bool previewing;
 static int *match; // per local file: an index into picked.tracks, or -1
 
 static bool busy; // a search or a lookup is out
+// What was searched for last; the query layer starts from it.
+static char query_album[256];
+static char query_artist[256];
 static bool opened_from_player;
 // The album's value in the library before Apply, and a file of it: once the
 // files are read again the list showing that album follows it to its new name.
@@ -236,7 +242,14 @@ static void show_preview(void) {
 	lv_obj_set_hidden(apply_bar, false);
 }
 
+static bool query_open(void);
+static void query_hide(void);
+
 static bool back_guard(void) {
+	if (query_open()) {
+		query_hide();
+		return true;
+	}
 	if (!previewing) {
 		return false;
 	}
@@ -244,7 +257,7 @@ static bool back_guard(void) {
 	return true;
 }
 
-static bool back_peek(void) { return previewing; }
+static bool back_peek(void) { return previewing || query_open(); }
 
 // The library reads the files again on its own thread; once it is done the
 // player shows the new tags too.
@@ -257,9 +270,11 @@ static void retag_tick_cb(lv_timer_t *t) {
 	retag_timer = NULL;
 	device_state_reread_tags();
 	player_refresh_now_playing();
+	// The album page showing the album follows it: under its new name, or
+	// read again under the same one for the new titles and numbers.
 	char album_after[256] = "";
 	if (album_before[0] && album_file[0] && library_track_album_value(album_file, album_after, sizeof(album_after)) &&
-		album_after[0] && strcmp(album_after, album_before) != 0) {
+		album_after[0]) {
 		medialist_album_renamed(album_before, album_after);
 	}
 }
@@ -367,6 +382,8 @@ typedef struct {
 	bool has_fixes;
 	bool from_player;
 	char album_value[256]; // the album's value in the library, see library_track_album_value()
+	bool manual;		   // typed on the page: the files are the ones already listed
+	bool ask;			   // nothing to search with: the page opens on the query layer
 } search_job_t;
 
 typedef struct {
@@ -382,29 +399,39 @@ static void search_error(mb_result_t result) {
 static void add_row(int index);
 static void add_restore_row(void);
 
+static void query_show(void);
+static void add_query_row(void);
+
 static void search_done(void *arg) {
 	search_job_t *job = arg;
 	busy = false;
 	toast_busy_end();
-	// Without results there is still the way back to the files' own tags.
-	if (job->count == 0 && !job->has_fixes) {
+	// MusicBrainz out of reach before the page is up: nothing to show yet.
+	if (!job->manual && !job->ask && job->count == 0 && job->result == MB_NETWORK && !job->has_fixes) {
 		search_error(job->result);
 		free(job->locals);
 		free(job);
 		return;
 	}
-	free(locals);
-	locals = job->locals;
-	local_count = job->local_count;
-	has_fixes = job->has_fixes;
-	opened_from_player = job->from_player;
-	snprintf(album_before, sizeof(album_before), "%s", job->album_value);
+	if (!job->manual) {
+		free(locals);
+		locals = job->locals;
+		local_count = job->local_count;
+		has_fixes = job->has_fixes;
+		opened_from_player = job->from_player;
+		snprintf(album_before, sizeof(album_before), "%s", job->album_value);
+	}
+	snprintf(query_album, sizeof(query_album), "%s", job->album);
+	snprintf(query_artist, sizeof(query_artist), "%s", job->artist);
 	free(releases);
 	releases = job->releases;
 	release_count = job->count;
+	bool manual = job->manual, ask = job->ask;
+	mb_result_t result = job->result;
 	free(job);
 
 	lv_obj_clean(list);
+	add_query_row();
 	if (has_fixes) {
 		add_restore_row();
 	}
@@ -413,23 +440,30 @@ static void search_done(void *arg) {
 	}
 	lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
 	show_list();
-	if (release_count == 0) {
-		search_error(MB_NOT_FOUND);
-	}
 
-	if (opened_from_player) {
-		player_sheet_close(false);
-		switch_screen(tagsearch_screen);
-		switcher_set_player_return(tagsearch_screen);
-	} else {
-		switch_screen(tagsearch_screen);
-		switcher_set_player_return(NULL);
+	if (!manual) {
+		if (opened_from_player) {
+			player_sheet_close(false);
+			switch_screen(tagsearch_screen);
+			switcher_set_player_return(tagsearch_screen);
+		} else {
+			switch_screen(tagsearch_screen);
+			switcher_set_player_return(NULL);
+		}
+	}
+	if (ask) {
+		query_show();
+	} else if (release_count == 0) {
+		search_error(result);
+		if (result != MB_NETWORK) {
+			query_show();
+		}
 	}
 }
 
 static void *search_worker(void *arg) {
 	search_job_t *job = arg;
-	for (int i = 0; i < job->local_count; i++) {
+	for (int i = 0; !job->manual && i < job->local_count; i++) {
 		song_metadata_t *tags = malloc(sizeof(*tags));
 		if (!tags) {
 			break;
@@ -442,10 +476,14 @@ static void *search_worker(void *arg) {
 		job->has_fixes |= tagfix_has(l->path);
 		free(tags);
 	}
-	job->result = musicbrainz_search(job->album, job->artist, job->local_count, &job->releases, &job->count);
+	if (!job->ask) {
+		job->result = musicbrainz_search(job->album, job->artist, job->local_count, &job->releases, &job->count);
+	}
 	if (!gui_post(search_done, job)) {
 		free(job->releases);
-		free(job->locals);
+		if (!job->manual) {
+			free(job->locals);
+		}
 		free(job);
 	}
 	return NULL;
@@ -535,6 +573,33 @@ static bool collect_cb(const char *name, const char *path, const char *artist, v
 	return true;
 }
 
+// The indexed files beside `path`, in its folder.
+static void collect_folder(const char *path, collect_t *c) {
+	char folder[1024];
+	snprintf(folder, sizeof(folder), "%s", path);
+	char *slash = strrchr(folder, '/');
+	if (!slash) {
+		return;
+	}
+	*slash = '\0';
+	DIR *dir = opendir(folder);
+	if (!dir) {
+		return;
+	}
+	struct dirent *de;
+	char child[1300], title[8];
+	while ((de = readdir(dir)) != NULL && c->count < MAX_LOCAL) {
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		snprintf(child, sizeof(child), "%s/%s", folder, de->d_name);
+		if (library_track_title(child, title, sizeof(title))) {
+			collect_cb(NULL, child, NULL, c);
+		}
+	}
+	closedir(dir);
+}
+
 // Looks up the album of the file at `path`. `from_player`: opened over the
 // player, and back from the page returns there; otherwise to the list it was
 // opened from.
@@ -574,8 +639,13 @@ static void start_for(const char *path, bool from_player) {
 		found_self = strcmp(c.items[i].path, path) == 0;
 	}
 	if (!found_self) {
+		// No album in the tags, or one the library files elsewhere: the album
+		// is the folder, every indexed file in it.
 		c.count = 0;
-		collect_cb(NULL, path, NULL, &c);
+		collect_folder(path, &c);
+		if (c.count == 0) {
+			collect_cb(NULL, path, NULL, &c);
+		}
 	}
 	qsort(c.items, (size_t)c.count, sizeof(local_t), path_cmp);
 
@@ -590,6 +660,9 @@ static void start_for(const char *path, bool from_player) {
 	if (tags->album[0]) {
 		snprintf(job->album, sizeof(job->album), "%s", tags->album);
 	} else {
+		// Nothing to search with: the page asks, with the folder's name to
+		// start from.
+		job->ask = true;
 		char folder[1024];
 		snprintf(folder, sizeof(folder), "%s", path);
 		char *slash = strrchr(folder, '/');
@@ -672,6 +745,174 @@ static lv_obj_t *line(lv_obj_t *parent, const char *text, const lv_font_t *font,
 	return label;
 }
 
+// The row on top that opens the query layer, with what was searched for.
+static void query_row_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	query_show();
+}
+
+static void add_query_row(void) {
+	lv_obj_t *row = row_base();
+	lv_obj_add_event_cb(row, query_row_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_t *names = column(row, true);
+	lv_obj_t *head = line(names, tr("tags_search_other"), &font_ui_24, false, true);
+	lv_obj_set_style_text_color(head, theme()->accent, 0);
+	char asked[600];
+	if (query_album[0] && query_artist[0]) {
+		snprintf(asked, sizeof(asked), "%s · %s", query_album, query_artist);
+	} else {
+		snprintf(asked, sizeof(asked), "%s", query_album[0] ? query_album : tr("tags_album_field"));
+	}
+	line(names, asked, &font_ui_20, true, true);
+}
+
+// ---------------------------------------------------------------------------
+// the query layer: album and artist typed by hand
+// ---------------------------------------------------------------------------
+
+static gui_config_t *page_cfg;
+static lv_obj_t *query_layer;
+static lv_obj_t *album_field;
+static lv_obj_t *artist_field;
+static keyboard_t *query_keyboard;
+
+static bool query_open(void) { return query_layer && !lv_obj_is_hidden(query_layer); }
+
+static void query_hide(void) {
+	if (query_layer) {
+		lv_obj_set_hidden(query_layer, true);
+	}
+}
+
+static void focus_field(lv_obj_t *field) {
+	keyboard_set_field(query_keyboard, field);
+	lv_obj_t *fields[2] = {album_field, artist_field};
+	for (int i = 0; i < 2; i++) {
+		if (fields[i] == field) {
+			lv_obj_add_state(fields[i], LV_STATE_FOCUSED);
+		} else {
+			lv_obj_remove_state(fields[i], LV_STATE_FOCUSED);
+		}
+		keyboard_show_caret(fields[i], fields[i] == field);
+	}
+}
+
+static void field_clicked_cb(lv_event_t *e) { focus_field(lv_event_get_target(e)); }
+
+static void query_cancel_cb(lv_event_t *e) {
+	(void)e;
+	query_hide();
+}
+
+static void query_accept_cb(lv_event_t *e) {
+	(void)e;
+	if (busy) {
+		toast_busy_dismissable("tags_searching");
+		return;
+	}
+	const char *album = lv_textarea_get_text(album_field);
+	const char *artist = lv_textarea_get_text(artist_field);
+	if (!album || !album[0]) {
+		toast_error("tags_no_album");
+		focus_field(album_field);
+		return;
+	}
+	search_job_t *job = calloc(1, sizeof(*job));
+	if (!job) {
+		return;
+	}
+	job->manual = true;
+	job->local_count = local_count;
+	job->has_fixes = has_fixes;
+	snprintf(job->album, sizeof(job->album), "%s", album);
+	snprintf(job->artist, sizeof(job->artist), "%s", artist ? artist : "");
+	query_hide();
+	if (!start_thread(search_worker, job)) {
+		free(job);
+	}
+}
+
+static lv_obj_t *query_field(int y, const char *placeholder) {
+	gui_config_t *cfg = page_cfg;
+	lv_obj_t *field = lv_textarea_create(query_layer);
+	lv_textarea_set_one_line(field, true);
+	lv_textarea_set_max_length(field, 200);
+	lv_textarea_set_placeholder_text(field, tr(placeholder));
+	lv_obj_set_size(field, cfg->screen_width - 2 * cfg->padding, 62);
+	lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
+	lv_obj_align(field, LV_ALIGN_TOP_LEFT, cfg->padding, y);
+	lv_obj_add_style(field, &theme_style_card, 0);
+	lv_obj_set_style_radius(field, 12, 0);
+	lv_obj_set_style_border_width(field, 0, 0);
+	lv_obj_set_style_shadow_width(field, 0, 0);
+	lv_obj_set_style_pad_all(field, 14, 0);
+	lv_obj_set_style_text_font(field, &font_ui_24, 0);
+	keyboard_style_caret(field);
+	lv_obj_add_event_cb(field, field_clicked_cb, LV_EVENT_CLICKED, NULL);
+	return field;
+}
+
+// Built the first time it is wanted: most visits never type anything.
+static void query_build(void) {
+	gui_config_t *cfg = page_cfg;
+	query_layer = lv_obj_create(tagsearch_screen);
+	lv_obj_set_size(query_layer, cfg->screen_width, cfg->screen_height);
+	lv_obj_align(query_layer, LV_ALIGN_TOP_LEFT, 0, 0);
+	lv_obj_add_style(query_layer, &theme_style_screen, 0);
+	lv_obj_set_style_bg_opa(query_layer, LV_OPA_COVER, 0);
+	lv_obj_set_style_border_width(query_layer, 0, 0);
+	lv_obj_set_style_radius(query_layer, 0, 0);
+	lv_obj_set_style_pad_all(query_layer, 0, 0);
+	lv_obj_set_scrollable(query_layer, false);
+
+	int top = cfg->padding + cfg->top_bar_height;
+	// Between the left margin's button room and the close button: a title
+	// longer than that (a wider skin font, a longer language) scrolls inside
+	// it rather than running under the X.
+	int heading_x = cfg->padding + 56 + 14;
+	lv_obj_t *heading = lv_label_create(query_layer);
+	lv_obj_add_style(heading, &theme_style_text, 0);
+	lv_obj_set_style_text_font(heading, &font_ui_24, 0);
+	lv_obj_set_width(heading, cfg->screen_width - heading_x - cfg->padding - 56 - 8);
+	scrolltext_apply(heading);
+	scrolltext_set(heading, tr("tags_search_title"));
+	lv_obj_align(heading, LV_ALIGN_TOP_LEFT, heading_x, top + 10);
+
+	lv_obj_t *cancel = lv_btn_create(query_layer);
+	lv_obj_set_size(cancel, 56, 56);
+	lv_obj_align(cancel, LV_ALIGN_TOP_RIGHT, -cfg->padding, top);
+	lv_obj_set_style_bg_opa(cancel, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_border_width(cancel, 0, 0);
+	lv_obj_set_style_shadow_width(cancel, 0, 0);
+	lv_obj_set_style_pad_all(cancel, 0, 0);
+	lv_obj_add_event_cb(cancel, query_cancel_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_t *cancel_icon = lv_image_create(cancel);
+	lv_image_set_src(cancel_icon, &icon_close);
+	lv_obj_add_style(cancel_icon, &theme_style_icon, 0);
+	lv_obj_center(cancel_icon);
+
+	album_field = query_field(top + 60, "tags_album_field");
+	artist_field = query_field(top + 60 + 72, "tags_artist_field");
+	query_keyboard = keyboard_create(query_layer, cfg->screen_width, 316, album_field, &icon_search, NULL,
+									 query_accept_cb, NULL);
+	lv_obj_set_hidden(query_layer, true);
+}
+
+static void query_show(void) {
+	if (!query_layer) {
+		query_build();
+	}
+	lv_textarea_set_text(album_field, query_album);
+	lv_textarea_set_text(artist_field, query_artist);
+	keyboard_reset(query_keyboard);
+	focus_field(album_field);
+	lv_obj_set_hidden(query_layer, false);
+	lv_obj_move_foreground(query_layer);
+}
+
 static void add_restore_row(void) {
 	lv_obj_t *row = row_base();
 	lv_obj_add_event_cb(row, restore_cb, LV_EVENT_CLICKED, NULL);
@@ -710,6 +951,7 @@ static void add_row(int index) {
 // Left, whichever way: what was found goes.
 static void unloaded_cb(lv_event_t *e) {
 	(void)e;
+	query_hide();
 	show_list();
 	lv_obj_clean(list);
 	free(releases);
@@ -724,6 +966,7 @@ static void unloaded_cb(lv_event_t *e) {
 }
 
 void tagsearch_init(gui_config_t *cfg) {
+	page_cfg = cfg;
 	lv_obj_add_style(tagsearch_screen, &theme_style_screen, 0);
 	title_label = settingsrow_title(tagsearch_screen, cfg, "tags_results");
 	settingsrow_title_corner_slots(title_label, cfg, 0);

@@ -15,6 +15,7 @@
 #include "src/gui/settings/musicsettings.h"
 #include "src/gui/library/playlistpage.h"
 #include "src/gui/library/search.h"
+#include "src/gui/library/statspage.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
@@ -42,6 +43,7 @@ static void open_most_played(void) {
 }
 static void open_browse(void) { switch_screen(browser_screen); }
 static void open_playlists(void) { playlistpage_open(); }
+static void open_stats(void) { switch_screen(statspage_screen); }
 
 static lv_obj_t *tile_grid;
 static gui_config_t *grid_cfg;
@@ -73,6 +75,7 @@ static const struct {
 								{"music_most_played", &icon_menu_most_played, NULL, open_most_played}},
 	[MUSIC_TILE_PLAYLISTS] = {"playlists", {"playlists", &icon_menu_playlist, NULL, open_playlists}},
 	[MUSIC_TILE_BROWSE] = {"browse", {"music_browse", &icon_menu_explorer, NULL, open_browse}},
+	[MUSIC_TILE_STATS] = {"stats", {"stats", &icon_menu_stats, NULL, open_stats}},
 };
 
 static music_tile_t in_use[MUSIC_TILE_COUNT];
@@ -268,6 +271,11 @@ static void tile_carried(const char *label, int position) {
 	}
 }
 
+static void check_cb(lv_event_t *e) {
+	(void)e;
+	libraryscan_check_now();
+}
+
 static void search_cb(lv_event_t *e) {
 	(void)e;
 	search_open();
@@ -379,14 +387,26 @@ void music_init(gui_config_t *cfg) {
 	// the grid because that is where a tile's press stops bubbling.
 	coverflow_attach_edge(grid, cfg);
 
-	// Two buttons in the corner, so the heading has to be told to clear them.
-	settingsrow_title_corner_slots(settingsrow_title(music_screen, cfg, "music"), cfg, 2);
+	// The pull down from the top that looks for new music on the card, for
+	// whoever switches it on (Scan options); the button beside the magnifier
+	// does the same.
+	gridpage_attach_pull(grid, cfg, "music_pull_to_check", "music_release_to_check", libraryscan_check_now);
+	gridpage_pull_set_enabled(music_pull_to_check());
+
+	// Three buttons in the corner, so the heading has to be told to clear them.
+	settingsrow_title_corner_slots(settingsrow_title(music_screen, cfg, "music"), cfg, 3);
 
 	lv_obj_t *settings_btn = corner_button(cfg, 0, &icon_music_settings);
 	lv_obj_add_event_cb(settings_btn, switch_screen_cb, LV_EVENT_CLICKED, musicsettings_screen);
 
 	lv_obj_t *search_btn = corner_button(cfg, 1, &icon_search);
 	lv_obj_add_event_cb(search_btn, search_cb, LV_EVENT_CLICKED, NULL);
+
+	// Beside the magnifier, smaller: look for music copied to the card or
+	// deleted from it, without a full scan.
+	lv_obj_t *check_btn = corner_button(cfg, 2, &icon_refresh);
+	lv_image_set_scale(lv_obj_get_child(check_btn, 0), 200);
+	lv_obj_add_event_cb(check_btn, check_cb, LV_EVENT_CLICKED, NULL);
 
 	empty_panel = gridpage_empty_panel(music_screen, cfg, &icon_music_note, "music_no_database", scan_cb);
 
@@ -403,4 +423,13 @@ void music_init(gui_config_t *cfg) {
 	lv_obj_set_floating(more_hint, true);
 	lv_obj_set_hidden(more_hint, true);
 	lv_obj_add_event_cb(music_screen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
+}
+
+
+bool music_pull_to_check(void) { return config_get_bool("music", "pull_to_check", false); }
+
+void music_set_pull_to_check(bool on) {
+	config_set_bool("music", "pull_to_check", on);
+	config_save();
+	gridpage_pull_set_enabled(on);
 }

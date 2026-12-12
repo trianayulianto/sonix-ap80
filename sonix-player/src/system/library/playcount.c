@@ -1,5 +1,6 @@
 #include "playcount.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -7,8 +8,10 @@
 #include "lvgl/lvgl.h"
 
 #include "src/system/audio/audio.h"
+#include "src/system/device/clock.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/library/library.h"
+#include "src/system/library/listeningstats.h"
 #include "src/system/listenbrainz/listenbrainz.h"
 #include "src/system/playback/audiobook.h"
 #include "src/system/playback/device_state.h"
@@ -37,7 +40,14 @@
 
 #define FIELD_MAX 256
 
-// GUI thread only. `file` is "" while no play is under way.
+// Listening time is written to the statistics at the end of each play, when
+// the day changes, and at least this often while one goes on, so a battery
+// running flat loses a minute at most.
+#define STATS_FLUSH_SECS 60.0
+
+// Written on the GUI thread; `play_lock` lets the card's teardown flush the
+// statistics from another one. `file` is "" while no play is under way.
+static pthread_mutex_t play_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
 	char file[512];
 	unsigned generation;
@@ -53,7 +63,38 @@ static struct {
 	char artist[FIELD_MAX];
 	char title[FIELD_MAX];
 	char album[FIELD_MAX];
+	// Not yet written to the listening statistics.
+	double stats_seconds;
+	int stats_plays;
+	unsigned stats_session; // the library's, when the play started
+	char stats_day[11];		// local YYYY-MM-DD, "" while the clock is not set
 } play;
+
+static void stats_flush_locked(void) {
+	if (play.file[0] && !play.skip && (play.stats_seconds > 0 || play.stats_plays > 0)) {
+		library_stats_record(play.stats_session, play.file, play.stats_day, play.stats_seconds, play.stats_plays);
+	}
+	play.stats_seconds = 0;
+	play.stats_plays = 0;
+}
+
+void playcount_flush(void) {
+	pthread_mutex_lock(&play_lock);
+	stats_flush_locked();
+	pthread_mutex_unlock(&play_lock);
+}
+
+static void today(char out[11]) {
+	out[0] = '\0';
+	if (!clock_is_set()) {
+		return;
+	}
+	time_t now = time(NULL);
+	struct tm local;
+	if (localtime_r(&now, &local)) {
+		strftime(out, 11, "%Y-%m-%d", &local);
+	}
+}
 
 static double boot_seconds(void) {
 	struct timespec ts;
@@ -75,6 +116,7 @@ bool playcount_play_counts(double length, double listened) {
 }
 
 static void end_play(void) {
+	stats_flush_locked();
 	if (play.file[0]) {
 		play.file[0] = '\0';
 		play.generation++;
@@ -83,6 +125,7 @@ static void end_play(void) {
 }
 
 static void start_play(const char *file, double position, bool skip, double t) {
+	stats_flush_locked();
 	snprintf(play.file, sizeof(play.file), "%s", file);
 	play.generation++;
 	play.skip = skip;
@@ -96,6 +139,8 @@ static void start_play(const char *file, double position, bool skip, double t) {
 	play.real_start = now >= CLOCK_VALID_AFTER ? now : 0;
 	play.duration = 0;
 	play.artist[0] = play.title[0] = play.album[0] = '\0';
+	play.stats_session = library_stats_session();
+	today(play.stats_day);
 }
 
 // The tags can come in after the file has started; they are taken once, when
@@ -123,6 +168,7 @@ static void tick_cb(lv_timer_t *timer) {
 	audio_get_progress(&position, &duration);
 	bool skip = radio_is_active() || audiobook_is_playing() || podcastcache_is_episode(file);
 
+	pthread_mutex_lock(&play_lock);
 	double t = boot_seconds();
 	bool same = play.file[0] && strcmp(play.file, file) == 0;
 	bool again = same && position < AGAIN_NEAR_START_SECS && position + AGAIN_BACK_SECS < play.last_position;
@@ -136,6 +182,20 @@ static void tick_cb(lv_timer_t *timer) {
 			double step = t - play.last_tick;
 			if (step > 0 && step < STEP_MAX_SECS) {
 				play.listened += step;
+				if (!play.skip) {
+					char day[11];
+					today(day);
+					if (strcmp(day, play.stats_day) != 0) {
+						// Past midnight, or the clock was just set: what came
+						// before belongs to the day it was noted under.
+						stats_flush_locked();
+						snprintf(play.stats_day, sizeof(play.stats_day), "%s", day);
+					}
+					play.stats_seconds += step;
+					if (play.stats_seconds >= STATS_FLUSH_SECS) {
+						stats_flush_locked();
+					}
+				}
 			}
 		}
 		play.was_playing = playing;
@@ -154,8 +214,11 @@ static void tick_cb(lv_timer_t *timer) {
 		if (counts && !play.counted) {
 			play.counted = true;
 			library_note_play(play.file);
+			play.stats_plays++;
+			stats_flush_locked();
 		}
 	}
+	pthread_mutex_unlock(&play_lock);
 
 	bool lastfm = lastfm_active();
 	bool listenbrainz = listenbrainz_active();

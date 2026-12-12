@@ -112,6 +112,16 @@ typedef enum {
 	PLAYER_DOUBLE_TAP_OFF = 3,        // disabled
 } player_double_tap_action_t;
 
+// The cover screen: Now Playing opens on the artwork over the whole screen,
+// and a swipe up shows the player under it. One picker, one of three.
+typedef enum {
+	PLAYER_COVER_SCREEN_OFF = 0,
+	PLAYER_COVER_SCREEN_WHOLE = 1, // the square sleeve across the width, on its own blur
+	PLAYER_COVER_SCREEN_FILL = 2,  // the sleeve cropped to fill the screen
+} player_cover_screen_t;
+player_cover_screen_t player_cover_screen_get(void);
+void player_cover_screen_set(player_cover_screen_t mode);
+
 player_double_tap_action_t player_double_tap_get(void);
 void player_double_tap_set(player_double_tap_action_t action);
 
@@ -247,6 +257,12 @@ int player_speed_permille(void);
 void player_open_speed_menu(lv_obj_t *anchor);
 bool player_book_has_chapters(void);
 void player_book_chapters(void);
+// Adds the chapter line -- previous chapter, "3/12 · name" (a tap opens the
+// chapter list), next chapter -- centred in `parent`, hidden unless a book
+// with chapters plays. Returns it so a page can recolour it.
+lv_obj_t *player_chapter_bar_add(lv_obj_t *parent, const lv_font_t *font, int32_t width);
+// The line and both steps in one colour, for a page with its own ink.
+void player_chapter_bar_color(lv_obj_t *bar, lv_color_t color);
 void player_book_add_bookmark(void);
 bool player_cover_tone(uint32_t *tone);
 

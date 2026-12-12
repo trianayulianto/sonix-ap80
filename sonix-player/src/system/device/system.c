@@ -51,6 +51,7 @@
 #include "src/system/streaming/radio.h"
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/streaming/ytmcache.h"
+#include "src/system/library/playcount.h"
 #include "src/system/library/library.h"
 #include "src/system/core/logging.h"
 #include "src/system/library/playlists.h"
@@ -591,6 +592,12 @@ static bool mount_is_writable(const char *mount_point) {
 	char probe[600];
 	snprintf(probe, sizeof(probe), "%s/.sonix-write-test", mount_point);
 	int fd = open(probe, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	if (fd < 0 && errno == EEXIST) {
+		// Left behind by a power cut between the two calls below: not a sign
+		// of a read-only card.
+		unlink(probe);
+		fd = open(probe, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	}
 	if (fd < 0) {
 		return false;
 	}
@@ -690,8 +697,31 @@ static bool sd_writable = true;
 
 // Records the writability of a mount that has just been established, and says
 // so in the log. Returns 0 so it can stand in for the `return 0` it replaces.
+// Whether this player mounts the card itself, and so may remount it.
+static bool sd_mount_managed;
+
 static int mount_settled(const char *mount_point) {
 	sd_writable = mount_is_writable(mount_point);
+	// A card that comes up read-only at power-on is often only late: the
+	// kernel still checking a volume that was not unmounted cleanly, or
+	// mounted read-only for a moment. Asked to be writable again, and given a
+	// few seconds, it nearly always is; everything kept on it (the library,
+	// the play counts and statistics, the settings) depends on that.
+	for (int attempt = 0; !sd_writable && attempt < 10; attempt++) {
+		if (sd_mount_managed && (attempt == 0 || attempt == 5)) {
+			struct statvfs st;
+			if (statvfs(mount_point, &st) == 0 && (st.f_flag & ST_RDONLY)) {
+				if (mount(NULL, mount_point, NULL, MS_REMOUNT, NULL) == 0) {
+					fprintf(stderr, "storage: %s was read-only; remounted read-write\n", mount_point);
+				} else {
+					fprintf(stderr, "storage: %s is read-only and the remount failed: %s\n", mount_point,
+							strerror(errno));
+				}
+			}
+		}
+		usleep(500 * 1000);
+		sd_writable = mount_is_writable(mount_point);
+	}
 	if (!sd_writable) {
 		fprintf(stderr,
 				"storage: %s is READ-ONLY. Browsing works; the log, the databases, the thumbnail cache and the "
@@ -710,7 +740,8 @@ static int mount_sd(storage_config_t *storage_cfg, const system_runtime_t *runti
 	const char *mount_point = pick_sd_root(storage_cfg);
 	snprintf(sd_root, sizeof(sd_root), "%s", mount_point);
 
-	if (!storage_cfg->manage_mount || getenv("SONIX_NO_MOUNT")) {
+	sd_mount_managed = storage_cfg->manage_mount && !getenv("SONIX_NO_MOUNT");
+	if (!sd_mount_managed) {
 		return mount_settled(mount_point); // somebody else owns the mount, see storage_config_t
 	}
 
@@ -880,6 +911,7 @@ static void card_databases_detach(void) {
 
 	logging_suspend_for_usb(); // closes the on-card log file
 	btlog_card_release();
+	playcount_flush(); // listening time not yet written to the statistics
 	library_close();
 	audiobookdb_close();
 	printf("storage: card databases closed for removal\n");
@@ -1819,11 +1851,14 @@ static void run_mapped_action(keymap_button_t button) {
 	case KEYMAP_ACTION_PLAY_PAUSE:
 		gui_notify_key(GUI_KEY_PLAY_PAUSE);
 		break;
+	// The chapter keys: on a book with chapters they step a chapter (a hold
+	// still seeks, see repeat_held()), and anywhere else they are plain
+	// previous and next.
 	case KEYMAP_ACTION_PREV:
-		gui_notify_key(GUI_KEY_PREV);
+		gui_notify_key(GUI_KEY_PREV_CHAPTER);
 		break;
 	case KEYMAP_ACTION_NEXT:
-		gui_notify_key(GUI_KEY_NEXT);
+		gui_notify_key(GUI_KEY_NEXT_CHAPTER);
 		break;
 	case KEYMAP_ACTION_VOLUME_UP:
 		apply_volume_step(KEY_VOLUMEUP);
@@ -1959,6 +1994,9 @@ static void *input_thread_func(void *arg) {
 	uint32_t held_since = 0;   // when it went down
 	uint32_t next_repeat = 0;  // when the next volume step is due
 	bool long_press_done = false;
+	// The power key went down on a dark screen and already woke it: its
+	// release must not toggle the screen straight back off.
+	bool power_woke = false;
 	// Next and previous do their work on the way up, so that holding them can
 	// mean something else. `deferred` says the press left a job for the release;
 	// `seeked` says the hold took it over and there is no longer one.
@@ -2287,6 +2325,15 @@ static void *input_thread_func(void *arg) {
 				continue;
 			}
 
+			// A dark screen wakes the moment power goes down rather than when
+			// it comes up: a held press still opens the power menu once the
+			// deadline passes, and every other choice is made with the screen
+			// already on.
+			if (ev.code == KEY_POWER && !info->headset && !power_screen_is_on()) {
+				power_notify_power_button();
+				power_woke = true;
+			}
+
 			// The power key is decided on release (short) or on the deadline
 			// (long), so nothing happens here for it. Next and previous are the
 			// same shape of decision for the same reason: a press that turns
@@ -2340,9 +2387,12 @@ static void *input_thread_func(void *arg) {
 			}
 			bool combo = !info->headset && combo_release(ev.code);
 
-			if (ev.code == KEY_POWER && !long_press_done && !combo) {
+			if (ev.code == KEY_POWER && !long_press_done && !combo && !power_woke) {
 				// Short press: the screen toggle.
 				power_notify_power_button();
+			}
+			if (ev.code == KEY_POWER) {
+				power_woke = false;
 			}
 
 			if (ev.code == held) {

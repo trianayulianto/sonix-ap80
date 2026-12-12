@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <errno.h>
 
+#include "src/gui/streaming/discoverpage.h"
 #include "src/gui/nowplaying/cover.h"
 #include "src/system/audio/waveform.h"
 #include "src/gui/fonts/fonts.h"
@@ -2137,6 +2138,33 @@ static void limit_realtime_share(void) {
 }
 #endif
 
+// The card came up read-only: its databases are read from copies in /tmp.
+// One that is too big for memory is left out rather than filling it.
+static bool read_only_card;
+
+static void read_only_copy(const char *from, const char *to) {
+	struct stat st;
+	if (stat(from, &st) != 0 || st.st_size <= 0 || st.st_size > 48L * 1024 * 1024) {
+		return;
+	}
+	FILE *in = fopen(from, "rb");
+	FILE *out = in ? fopen(to, "wb") : NULL;
+	if (in && out) {
+		char buf[64 * 1024];
+		size_t n;
+		while ((n = fread(buf, 1, sizeof(buf), in)) > 0 && fwrite(buf, 1, n, out) == n) {
+		}
+		fprintf(stderr, "main: read-only card, %s copied to %s\n", from, to);
+	}
+	if (in) fclose(in);
+	if (out) fclose(out);
+}
+
+static void read_only_note_cb(lv_timer_t *t) {
+	(void)t;
+	gui_notify_popup("card_read_only_session");
+}
+
 #ifdef HOST_BUILD
 #include "src/gui/flappybird/flappybird.h"
 #include "src/gui/gearboy/gearboyplay.h"
@@ -2152,6 +2180,11 @@ static void test_switch_cb(lv_timer_t *t) {
 	fprintf(stderr, "test: iconpack_count=%d\n", iconpack_count());
 	if (bar) fprintf(stderr, "test: iconpack_set(%s)=%d\n", bar + 1, iconpack_set(bar + 1));
 }
+static void test_open_player_cb(lv_timer_t *t) {
+	lv_timer_delete(t);
+	extern void player_sheet_open(bool animate);
+	player_sheet_open(true);
+}
 static void test_screen_cb(lv_timer_t *t) {
 	(void)t;
 	const char *which = getenv("SONIX_TEST_SCREEN");
@@ -2165,7 +2198,13 @@ static void test_screen_cb(lv_timer_t *t) {
 	}
 	// SONIX_TEST_SCREEN=page:<name> opens any screen exported as <name>_screen
 	// (looked up in the program itself, so new pages need no hook here).
+	if (getenv("SONIX_TEST_OPEN_PLAYER_MS")) {
+		lv_timer_create(test_open_player_cb, (uint32_t)atoi(getenv("SONIX_TEST_OPEN_PLAYER_MS")), NULL);
+	}
 	if (which && strncmp(which, "page:", 5) == 0) {
+		if (getenv("SONIX_TEST_PLAY")) {
+			device_state_play_file(getenv("SONIX_TEST_PLAY"));
+		}
 		char sym[96];
 		snprintf(sym, sizeof(sym), "%s_screen", which + 5);
 		lv_obj_t **scr = (lv_obj_t **)dlsym(RTLD_DEFAULT, sym);
@@ -2174,6 +2213,14 @@ static void test_screen_cb(lv_timer_t *t) {
 			return;
 		}
 		fprintf(stderr, "test: no screen %s\n", sym);
+	}
+	if (which && strncmp(which, "discover", 8) == 0) {
+		// SONIX_TEST_PLAY=<file> starts a track first, for the "now playing" side.
+		if (getenv("SONIX_TEST_PLAY")) {
+			device_state_play_file(getenv("SONIX_TEST_PLAY"));
+		}
+		discoverpage_open(strcmp(which, "discover_like") == 0);
+		return;
 	}
 	if (which && strcmp(which, "ytm") == 0) {
 		switch_screen(ytm_screen);
@@ -2392,7 +2439,9 @@ int main(int argc, char **argv) {
 	tubesim_init();
 	// Gapless playback, before anything can start: the engine reads this at
 	// the end of every track.
-	audio_set_gapless(config_get_int("audio", "gapless", 0) != 0);
+	// On by default where the DAC mutes itself at every stream start (the
+	// ES9219): a held stream is what lets the next track begin without that.
+	audio_set_gapless(config_get_int("audio", "gapless", alsa_board_is_es9219() ? 1 : 0) != 0);
 	// True crossfade, off by default. It builds on gapless and only overlaps
 	// streams the decoder path can mix (see audio.h and crossfade.c).
 	audio_set_crossfade(config_get_bool("audio", "crossfade", false), (int)config_get_int("audio", "crossfade_seconds", 6));
@@ -2633,6 +2682,17 @@ int main(int argc, char **argv) {
 		if (!storage_sd_writable()) {
 			db_root = "/tmp";
 			mkdir("/tmp/.local", 0755);
+			// Copies of the card's own, not empty ones: the tracks, the play
+			// counts and the statistics stay in view. Nothing done in this
+			// session reaches the card, and the user is told so.
+			static const char *const DBS[] = {"library.db", "audiobooks.db", "radio.db"};
+			for (size_t i = 0; i < sizeof(DBS) / sizeof(DBS[0]); i++) {
+				char from[600], to[600];
+				snprintf(from, sizeof(from), "%s/.local/%s", gui_cfg.sd_root_path, DBS[i]);
+				snprintf(to, sizeof(to), "/tmp/.local/%s", DBS[i]);
+				read_only_copy(from, to);
+			}
+			read_only_card = true;
 			fprintf(stderr, "main: the card is read-only, so the databases live in /tmp for this session\n");
 		}
 
@@ -2641,6 +2701,9 @@ int main(int argc, char **argv) {
 
 		char db_path[600];
 		snprintf(db_path, sizeof(db_path), "%s/.local/library.db", db_root);
+		// The marked audiobook folders are on the card even when the indexes
+		// are not: the album lists leave those albums out from the first query.
+		audiobookdb_set_card_root(gui_cfg.sd_root_path);
 		fprintf(stderr, "MARK library_open\n");
 		library_open(db_path);
 		fprintf(stderr, "MARK library_open done\n");
@@ -2792,6 +2855,11 @@ int main(int argc, char **argv) {
 		lv_timer_set_repeat_count(ts, 1);
 	}
 #endif
+	// Said once the home screen is up, so the missing changes later are no surprise.
+	if (read_only_card) {
+		lv_timer_t *rn = lv_timer_create(read_only_note_cb, 4000, NULL);
+		lv_timer_set_repeat_count(rn, 1);
+	}
 
 	// Following what is played, for the play counts and the scrobblers. Its
 	// own timer, so it runs whichever settings pages are built.

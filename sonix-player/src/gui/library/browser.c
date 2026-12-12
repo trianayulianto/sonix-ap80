@@ -1140,6 +1140,9 @@ static void update_corner_buttons(void) {
 	corner_place(sel_queue_btn, can_add ? 3 : 2);
 	if (title_label) {
 		settingsrow_title_corner_slots(title_label, config, selecting ? (can_add ? 4 : 3) : 2);
+		// With four buttons beside the back arrow the folder's name has room
+		// for a letter or two at most; the buttons say what the page is doing.
+		lv_obj_set_hidden(title_label, selecting);
 	}
 }
 

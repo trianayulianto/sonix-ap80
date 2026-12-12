@@ -178,6 +178,10 @@ original [README](README.sonix.md). On top of that:
 - **Game Boy emulator** (Gearboy) that fills the 360-pixel screen.
 - **Energy Saver**, smooth page animations, synced lyrics on every Now Playing
   screen, auto sleep timer, Last.fm and ListenBrainz scrobbling.
+- **Listening statistics**, star ratings, a full-screen Cover player and
+  **Discover** (new artists picked from what you play, played on YouTube Music).
+- **Audiobooks** from any folder, with a chapter line and chapter buttons in
+  every player.
 
 ## What changed in each version
 
@@ -424,6 +428,70 @@ The YouTube Music, list filter, natural sort, standby slider and visualizer
 work comes from other Sonix forks, by Triana Yulianto, CookieCaptainD and
 mr-f0xx (see Credits). Your sign-ins, keys and settings are kept by the update.
 
+New in 2.1:
+
+- **Listening statistics.** A *Statistics* tile on the Music page: listening time
+  and plays for the week, month, year and all time, a chart by day, a calendar
+  of the year, and your top artists, albums and tracks. Everything is counted on
+  the player; nothing is sent anywhere.
+- **Discover.** A *Discover* tile under *Streaming* suggests artists you do not
+  have yet, picked from what you listen to most, or artists like the one playing.
+  Tap one to play it on YouTube Music. No account is needed, only Wi-Fi. To find
+  similar artists, Sonix sends the names of your most played artists to Deezer's
+  public catalogue (see [Online services](#online-services-and-your-privacy)).
+- **Star ratings.** Rate a track from 1 to 5 stars from its menu (*Rate*). A new
+  *Top rated* playlist lists tracks with 4 or 5 stars, *All tracks* can be
+  sorted by rating, and stars can be shown in the lists (*Music > Library >
+  Show ratings*, off by default). Favourites are now a heart.
+- **Cover layout.** A new Now Playing layout where the album cover fills the
+  screen. Double tap plays or pauses; swipe up for a small control bar with
+  shuffle, repeat, lyrics and, for books, chapters. *Settings > Music > Player style.*
+- **Every player in one list.** *Player style* now lists all players, grouped:
+  the Sonix layouts, the turntable and cassette from Not a Thing, Mosaic, Glass
+  and the Cover layout. They can be used with any theme. With *Whole skin* on,
+  choosing Not a Thing, Mosaic or Glass also brings that skin's own player; with
+  it off, the layout you picked yourself comes back.
+- **Audiobooks.**
+  - The `Audiobooks` folder is created on the card if it is missing, and an
+    empty list says where books go.
+  - Any album folder can be turned into a book: select albums and tap the book
+    button, or use *Album as audiobook* in a track's menu. Books are then hidden
+    from Albums, All tracks and shuffle (switch: *Hide books from Music*).
+  - A chapter line in the player ("Chapter 3/12", tap for the list) with
+    previous and next chapter buttons; hold the on-screen arrows or use the
+    player's side buttons to change chapter.
+  - Long book and chapter names scroll.
+  - Fix: MP3 books with extra space after the tags now resume where you left
+    them instead of at 0:00.
+- **Check for new music** without a full rescan: the small button beside the
+  magnifier on the Music page, or pull down on that page (switch on in *Music >
+  Scan options*). New folders on the card are now scanned by default.
+- **Audio quality under the title**, off by default: a quality icon, the format,
+  and 24/96 or 320 kbps. *Music > Library > Audio quality.*
+- **Tags online**: if MusicBrainz finds the wrong album, *Search differently*
+  lets you type the album and artist yourself.
+- **Smoother playback on the built-in DAC.** The start of a track is no longer
+  cut off, the DAC keeps running between tracks, and gapless playback is on by
+  default.
+- **More reliable with a difficult card.** If the card comes up read-only at
+  power-on, Sonix waits for it and keeps your library and statistics in view
+  instead of showing an empty library; a message tells you when changes cannot
+  be saved. Sharing the card with a computer over USB no longer crashes Sonix.
+- **Smaller things**: the power key wakes the screen as soon as it is pressed;
+  an option to hide the back arrow in Now Playing; *Restore defaults* on the
+  Appearance and Player style pages; only the two DAC filters the AP80's ES9219
+  really has; the Game Boy list is kept between visits; date and time wheels fit
+  the screen; a Norwegian keyboard; an FPS counter in Developer options; lyrics
+  search skips empty junk results.
+- **From upstream Sonix**: audio quality details, pull to check for new music,
+  Last.fm sign-in fixes, the Norwegian keyboard, more custom tags read from .m4a/.m4b files, and
+  from Sonix 1.3.4 the series part tag for books, better shuffle and shorter
+  Ukrainian power-menu labels.
+
+The statistics come from the Rage-os fork, and the power key, back arrow and
+star rating ideas from Compas player (see Credits). Your sign-ins, keys and
+settings are kept by the update.
+
 ## How it works
 
 ```
@@ -501,6 +569,23 @@ Want the changes against upstream Sonix? This branch is based on upstream Sonix 
 (commit `c54f8e4`): `git diff c54f8e4 ap80 -- sonix-player` gives you all of them as
 one patch, and `git log --no-merges c54f8e4..ap80` lists the commits one by one.
 
+## Online services and your privacy
+
+Sonix works offline. Some features use the internet when you use them, and only
+over Wi-Fi:
+
+| Feature | Service | What is sent |
+|---|---|---|
+| Discover | [Deezer](https://www.deezer.com) public API (`api.deezer.com`), no account | the names of up to 8 of your most played artists, or the artist playing, to find similar artists; artist pictures are loaded from Deezer; only when you open Discover |
+| Find tags online | [MusicBrainz](https://musicbrainz.org) | the album and artist name you look up |
+| Download lyrics | [LRCLIB](https://lrclib.net) | the title and artist of the track |
+| YouTube Music, Tidal, Qobuz, Navidrome, Audiobookshelf, podcasts | the service you use | your searches and what you play there |
+| Scrobbling | Last.fm or ListenBrainz, only if you sign in | what you listen to |
+| Updates | GitHub | a check for a new release of this repository |
+| Automatic time zone | ip-api.com / geojs.io | only the request (like any web request, it shows your IP address) |
+
+Listening statistics, ratings and your library stay on the card.
+
 ## Credits: what we borrowed and from whom
 
 This fork stands on other people's work. Thank you.
@@ -528,10 +613,20 @@ This fork stands on other people's work. Thank you.
 | YouTube Music: playback starts from a prebuffer while the rest downloads, tracks no longer cut short or skipped, Opus early-stop fix, Start mix and official playlist search | [trianayulianto/sonix-ap80](https://github.com/trianayulianto/sonix-ap80) (fork of this port) | Triana Yulianto | GPL v3 |
 | Search inside album and artist lists, natural sort ("Track 2" before "Track 10"), standby time on a slider (1 to 720 minutes) | [CookieCaptainD/sonix-player](https://github.com/CookieCaptainD/sonix-player) (`feat/search-filter-clean`, `feat/natural-sort-keys`, `fix/standby-custom-time-rebased`) | CookieCaptainD | GPL v3 |
 | Screensaver spectrum visualizer (Neon and LED), larger volume key step | [mr-f0xx/sonix-player-tempotec-v1](https://github.com/mr-f0xx/sonix-player-tempotec-v1) | mr-f0xx | GPL v3 |
+| Listening statistics (time and plays per week, month, year and all time, a chart by day, a calendar of the year, top artists, albums and tracks), fitted here to the AP80's screen | [hkhrithik007/Rage-os](https://github.com/hkhrithik007/Rage-os) (Sonix fork for the HiBy R1) | Hrithik Sharma (hkhrithik007) | GPL v3 |
+| Audio quality details under the title, pull to check for new music | Sonix Player pull request 176 and the pull-to-check change | Ruben | GPL v3 |
+| Norwegian keyboard | Sonix Player pull request 107 | davralin | GPL v3 |
+| More custom tags read from .m4a/.m4b files | Sonix Player | Berlioz Ubiquitus | GPL v3 |
+| Last.fm sign-in fixes | Sonix Player | Tartarus6, CookieCaptainD | GPL v3 |
+| Series part tag for books, xorshift64* shuffle, shorter Ukrainian power-menu labels (from Sonix 1.3.4) | Sonix Player pull requests 78, 191 and 140 | ShawnTheBeachy, endgame47 (Marc Aarts), CookieCaptainD | GPL v3 |
+| Similar artists, artist pictures and fan counts for Discover | [Deezer](https://developers.deezer.com) public API | Deezer | data from the service, no code |
+| Album and track data for Find tags online | [MusicBrainz](https://musicbrainz.org) | the MusicBrainz community | CC0 data |
+| Downloaded lyrics | [LRCLIB](https://lrclib.net) (already used by Sonix) | the LRCLIB community | data from the service |
 | `.m4b` files that showed 0:00 | [chrsgrhm/sonix-player](https://github.com/chrsgrhm/sonix-player) | Chris Graham | GPL v3 |
 | Target curves for AutoEq (Diamond β, HiFiEndgame, PEQdB Ultra and the others in the list) | [PEQdB](https://peqdb.com/) studio; the curves' own authors are named there (Diamond: S. Chala, *An Optimized Headphone Target Response Curve*) | PEQdB and the authors of each curve | curve values only, as differences from AutoEq's target |
 | AutoEq targets the differences are taken from | [AutoEq](https://github.com/jaakkopasanen/AutoEq) `targets/` | Jaakko Pasanen | curve values only |
 | Headphone corrections | [AutoEq](https://github.com/jaakkopasanen/AutoEq) (already used by Sonix) | Jaakko Pasanen | MIT |
+| Screen wakes when the power key goes down, Now Playing without the back arrow, star ratings with a by-rating order, screenshot keys only with the screen on (ideas; written anew here for Sonix) | [Compas player](https://github.com/Starnished66/compas-player) | Starnished66 and the Compas contributors | GPL v3 |
 | Skin file format and 21 skins | [Compas player](https://github.com/Starnished66/compas-player) | Starnished66 and the Compas contributors | GPL v3 (format and `.theme` files, no code taken; see `themes/CREDITS.txt`) |
 | Icons | [Lucide](https://lucide.dev), [Phosphor](https://phosphoricons.com), [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (Mosaic pack) | their contributors | ISC, MIT, MIT |
 | SonixOS start screen (logo mark and word) | [Sonix Player](https://github.com/Tartarus6/sonix-player) boot logo | the Sonix authors | GPL v3 |

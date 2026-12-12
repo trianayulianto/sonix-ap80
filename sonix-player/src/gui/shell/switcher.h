@@ -81,6 +81,11 @@ void back_btn_force_hidden(bool hidden);
 // chevron is untouched.
 void back_btn_hidden_in_player(bool hidden);
 
+// Whether the player draws its chevron. Left out, the corner still takes the
+// tap that closes the player.
+bool back_btn_invisible_in_player(void);
+void back_btn_invisible_in_player_set(bool invisible);
+
 // Hides the chevron while `screen` is the page on screen, for a page that puts
 // up a full-screen dialog with its own close button: two ways out drawn side by
 // side, one of them leaving the page rather than the dialog. Scoped to the

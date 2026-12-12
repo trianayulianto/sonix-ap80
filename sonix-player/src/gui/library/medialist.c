@@ -3,6 +3,7 @@
 
 #include <limits.h>
 
+#include "src/system/library/audiobookdb.h"
 #include "src/system/library/playlists.h"
 #include "src/system/library/library.h"
 
@@ -25,6 +26,7 @@
 #include "src/gui/shell/gridpage.h"
 #include "src/gui/shell/motion.h"
 #include "src/gui/shell/popover.h"
+#include "src/gui/shell/ratingcard.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/nowplaying/trackmenu.h"
 #include "src/gui/shell/listfilter.h"
@@ -51,6 +53,7 @@ lv_obj_t *medialist_albums_screen;
 // The text look's rows have no card to fill, and stand closer.
 #define TEXT_ROW_HEIGHT 80
 #define TEXT_ROW_GAP 4
+
 static int list_row_h(void) { return theme_text_menu() ? TEXT_ROW_HEIGHT : ROW_HEIGHT; }
 static int list_row_pitch(void) { return theme_text_menu() ? TEXT_ROW_HEIGHT + TEXT_ROW_GAP : ROW_PITCH; }
 #define ROW_RADIUS 12
@@ -114,7 +117,7 @@ static int list_row_pitch(void) { return theme_text_menu() ? TEXT_ROW_HEIGHT + T
 // list shows -- see build_panel() for what happens when it is not.
 #define CORNER_BUTTON_SIZE 56
 #define CORNER_GAP 4
-#define CORNER_MAX_BUTTONS 4
+#define CORNER_MAX_BUTTONS 5
 
 // How often finished artwork is collected while any is pending.
 #define THUMB_POLL_MS 150
@@ -225,6 +228,9 @@ typedef struct {
 	lv_obj_t *label;
 	lv_obj_t *detail;	// the line under the title: the badge and the artist
 	lv_obj_t *quality;	// ...the badge, on track rows; NULL elsewhere
+	lv_obj_t *format;	// ...what the file is, in the colour the LED shows for its rate; NULL elsewhere
+	lv_obj_t *spec;		// ...its bit depth and rate, and its bitrate; NULL elsewhere
+	lv_obj_t *stars;	// ...the track's stars, where "Show ratings" asks for them; NULL elsewhere
 	lv_obj_t *artist;	// ...and the artist, where "Show artist" asks for it
 	lv_obj_t *duration; // the track's length, before the menu; NULL on name rows
 	lv_obj_t *menu_btn; // the ellipsis on track rows; NULL on name lists
@@ -423,6 +429,7 @@ typedef struct {
 	lv_obj_t *sel_queue_btn;
 	lv_obj_t *sel_fav_btn;
 	lv_obj_t *sel_add_btn;
+	lv_obj_t *sel_book_btn;   // the albums list only
 	lv_obj_t *sel_unfav_btn;  // favourites only
 	lv_obj_t *sel_unlist_btn; // a playlist only
 	lv_obj_t *sel_close_btn;
@@ -476,6 +483,7 @@ static unsigned sort_added_mask;
 // Which lists run by release year. Same shape again; a list is by year or by
 // date or by name, never two of them, and the direction bit says which way.
 static unsigned sort_year_mask;
+static unsigned sort_rating_mask;
 // The disc button on an artist's own lists: on, an artist opened as a track
 // list -- from the search, or from the Artists list with Album view off --
 // opens as their records instead.
@@ -485,10 +493,11 @@ static bool artist_records;
 // with a dozen albums is a dozen rows this way and four hundred the other.
 static bool album_view = true;
 
-// Whether a track row wears its quality badge. Off by default: it is one more
-// thing on every row, and a library of mp3s would wear the same badge all the
-// way down.
+// Whether a track row says what its file is. Off by default: it is one more
+// thing on every row, and a library of mp3s would say the same all the way
+// down. What it says is up to quality_parts (MEDIALIST_QUALITY_*).
 static bool quality_badges;
+static int quality_parts;
 
 // "Go to the current track": the five lists the Music page opens start at the
 // row of whatever is playing. Off by default.
@@ -502,6 +511,7 @@ static bool allow_delete;
 // artist_lists (MEDIALIST_ARTIST_* bits). Off by default, with all of them
 // picked so that switching it on shows something at once.
 static bool show_artist;
+static bool show_ratings; // the stars given to a track, on its row
 static int artist_lists = MEDIALIST_ARTIST_ALL;
 
 // "Alternative album view": an album's tracks open under a head with its cover,
@@ -530,7 +540,14 @@ static void load_view_settings(void) {
 	view_settings_loaded = true;
 	album_view = config_get_int("library", "album_view", 1) != 0;
 	quality_badges = config_get_int("library", "quality_badges", 0) != 0;
+	// Whoever had the badges on before there was a choice keeps the icon they
+	// had; anyone else starts with the format and the bitrate.
+	quality_parts = (int)config_get_int("library", "quality_parts", quality_badges ? MEDIALIST_QUALITY_ICON : MEDIALIST_QUALITY_FORMAT | MEDIALIST_QUALITY_DETAILS) & MEDIALIST_QUALITY_ALL;
+	if (quality_parts == 0) {
+		quality_parts = MEDIALIST_QUALITY_FORMAT | MEDIALIST_QUALITY_DETAILS;
+	}
 	show_artist = config_get_int("library", "show_artist", 0) != 0;
+	show_ratings = config_get_int("library", "show_ratings", 0) != 0;
 	go_to_current = config_get_int("library", "go_to_current", 0) != 0;
 	album_head = config_get_int("library", "album_head", 0) != 0;
 	// "grid_view" replaced the old on/off "album_grid", which covered both
@@ -587,6 +604,11 @@ bool medialist_quality_badges(void) {
 	return quality_badges;
 }
 
+int medialist_quality_parts(void) {
+	load_view_settings();
+	return quality_parts;
+}
+
 static bool sort_is_desc(library_list_t kind) { return (sort_desc_mask & (1u << (unsigned)kind)) != 0; }
 
 static void sort_set_desc(library_list_t kind, bool desc) {
@@ -623,6 +645,18 @@ static void sort_set_year(library_list_t kind, bool year) {
 	config_save();
 }
 
+static bool sort_is_rating(library_list_t kind) { return (sort_rating_mask & (1u << (unsigned)kind)) != 0; }
+
+static void sort_set_rating(library_list_t kind, bool rating) {
+	if (rating) {
+		sort_rating_mask |= 1u << (unsigned)kind;
+	} else {
+		sort_rating_mask &= ~(1u << (unsigned)kind);
+	}
+	config_set_int("library", "sort_rating", (long)sort_rating_mask);
+	config_save();
+}
+
 // The lists that can run by date as well as by name: every track, every
 // record, every artist and every album artist -- the last three by their
 // newest file, so an artist with a new record comes up with it. Genres have no
@@ -645,9 +679,23 @@ static bool sort_can_year(library_list_t kind, library_filter_t filter) {
 // Z-A and newest first are the ascending list read backwards; by year the
 // database runs it either way itself, so the rows without a year stay at the
 // end in both.
+// Every track by its stars: only the whole list, where the best of the
+// library is worth finding.
+static bool sort_can_rating(library_list_t kind, library_filter_t filter) {
+	return kind == LIBRARY_LIST_TRACKS && filter == LIBRARY_FILTER_NONE;
+}
+
 static void sort_order_for(library_list_t kind, library_filter_t filter, library_order_t *order, bool *desc) {
 	bool reversed = sort_is_desc(kind);
-	if (sort_can_year(kind, filter) && sort_is_year(kind)) {
+	if (kind == LIBRARY_LIST_TRACKS && filter == LIBRARY_FILTER_RATED) {
+		*order = LIBRARY_ORDER_RATING; // the best first, always
+		*desc = false;
+		return;
+	}
+	if (sort_can_rating(kind, filter) && sort_is_rating(kind)) {
+		*order = LIBRARY_ORDER_RATING;
+		*desc = false;
+	} else if (sort_can_year(kind, filter) && sort_is_year(kind)) {
 		*order = reversed ? LIBRARY_ORDER_YEAR_DESC : LIBRARY_ORDER_YEAR;
 		*desc = false;
 	} else if (sort_can_date(kind, filter) && sort_is_added(kind)) {
@@ -1387,42 +1435,111 @@ void medialist_notify_now_playing(void) {
 	panel_refresh_playmarks(&panel_tracks);
 }
 
-// The badge a track wears, or nothing at all when the setting is off, the row
-// is not a track, or the index never learned what the file holds.
+// The colour the LED lights for a rate, as HiBy's manual lists it: yellow up to
+// 48 kHz, cyan up to 192, orange above, white for DSD. On the light theme each
+// is a darker shade of the same hue, and DSD a dark grey, so it can be read
+// on white. Unknown rate: the quiet text colour.
+static lv_color_t led_colour(const library_track_audio_t *a) {
+	bool dark = theme()->dark;
+	if (a->dsd || a->rate >= 2822400) {
+		return lv_color_hex(dark ? 0xF2F4F6 : 0x3D4450);
+	}
+	if (a->rate <= 0) {
+		return theme()->text_secondary;
+	}
+	if (a->rate > 192000) {
+		return lv_color_hex(dark ? 0xFF8A1F : 0xC25400);
+	}
+	if (a->rate > 48000) {
+		return lv_color_hex(dark ? 0x2ED3D6 : 0x00838A);
+	}
+	return lv_color_hex(dark ? 0xF5D000 : 0x8F7200);
+}
+
+// A rate in kHz with its tenth when it has one: 44.1, 48, 352.8.
+static void khz_text(int rate, char *out, size_t size) {
+	if (rate % 1000 == 0) {
+		snprintf(out, size, "%d", rate / 1000);
+	} else {
+		snprintf(out, size, "%d.%d", rate / 1000, rate % 1000 / 100);
+	}
+}
+
+// The number that says how good a file is, which is not the same number for
+// every kind: "24/96" for a lossless file (its bitrate only says how hard it
+// was compressed), "320 kbps" for a lossy one (its bits mean nothing and its
+// rate is nearly always 44.1), "2.8 MHz" for DSD. A lossy file whose length
+// the scan could not read falls back to its rate. Empty when the index knows
+// none of it.
+static void details_text(const library_track_audio_t *a, char *out, size_t size) {
+	char khz[12];
+	out[0] = '\0';
+	if (a->dsd) {
+		if (a->rate > 0) {
+			snprintf(out, size, "%d.%d MHz", a->rate / 1000000, a->rate % 1000000 / 100000);
+		}
+	} else if (a->lossy && a->kbps > 0) {
+		snprintf(out, size, "%d kbps", a->kbps);
+	} else if (a->rate > 0) {
+		khz_text(a->rate, khz, sizeof(khz));
+		if (!a->lossy && a->bits > 0) {
+			snprintf(out, size, "%d/%s", a->bits, khz);
+		} else {
+			snprintf(out, size, "%s kHz", khz);
+		}
+	}
+}
+
+// What a track's file is, under its title: the badge, the format and the
+// numbers, each as the setting asks. Nothing at all when the setting is off,
+// the row is not a track, or the index never learned what the file holds.
 static void row_update_quality(panel_t *p, row_t *row, const char *path) {
+	(void)p;
 	if (!row->quality) {
 		return;
 	}
-	if (!quality_badges || !path || !path[0]) {
-		lv_obj_set_hidden(row->quality, true);
-		return;
-	}
+	library_track_audio_t a;
+	bool known = quality_badges && library_track_audio(path, &a);
 
 	const lv_image_dsc_t *icon = NULL;
-	switch (library_track_quality(path, NULL, NULL)) {
-	case LIBRARY_QUALITY_LOSSY:
-		icon = &icon_quality_lossy;
-		break;
-	case LIBRARY_QUALITY_CD:
-		icon = &icon_quality_cd;
-		break;
-	case LIBRARY_QUALITY_HIFI:
-		icon = &icon_quality_hifi;
-		break;
-	case LIBRARY_QUALITY_DSD:
-		icon = &icon_quality_dsd;
-		break;
-	default:
-		break;
+	if (known && (quality_parts & MEDIALIST_QUALITY_ICON)) {
+		switch (a.quality) {
+		case LIBRARY_QUALITY_LOSSY:
+			icon = &icon_quality_lossy;
+			break;
+		case LIBRARY_QUALITY_CD:
+			icon = &icon_quality_cd;
+			break;
+		case LIBRARY_QUALITY_HIFI:
+			icon = &icon_quality_hifi;
+			break;
+		case LIBRARY_QUALITY_DSD:
+			icon = &icon_quality_dsd;
+			break;
+		default:
+			break;
+		}
 	}
-	(void)p;
+	if (icon) {
+		lv_image_set_src(row->quality, icon);
+	}
+	lv_obj_set_hidden(row->quality, icon == NULL);
 
-	if (!icon) {
-		lv_obj_set_hidden(row->quality, true);
-		return;
+	bool format = known && (quality_parts & MEDIALIST_QUALITY_FORMAT) && a.format[0];
+	if (format) {
+		lv_color_t colour = led_colour(&a);
+		lv_label_set_text(row->format, a.format);
+		lv_obj_set_style_text_color(row->format, colour, 0);
+		lv_obj_set_style_border_color(row->format, colour, 0);
 	}
-	lv_image_set_src(row->quality, icon);
-	lv_obj_set_hidden(row->quality, false);
+	lv_obj_set_hidden(row->format, !format);
+
+	char spec[24] = "";
+	if (known && (quality_parts & MEDIALIST_QUALITY_DETAILS)) {
+		details_text(&a, spec, sizeof(spec));
+	}
+	lv_label_set_text(row->spec, spec);
+	lv_obj_set_hidden(row->spec, spec[0] == '\0');
 }
 
 // The track's length beside the menu, as the scan stored it. Hidden when the
@@ -1450,7 +1567,8 @@ static bool panel_shows_artist(const panel_t *p) {
 	if (!show_artist || p->from_paths) {
 		return false;
 	}
-	if ((p->kind == LIBRARY_LIST_TRACKS && p->filter == LIBRARY_FILTER_NONE) || p->kind == LIBRARY_LIST_MOST_PLAYED) {
+	if ((p->kind == LIBRARY_LIST_TRACKS && (p->filter == LIBRARY_FILTER_NONE || p->filter == LIBRARY_FILTER_RATED)) ||
+		p->kind == LIBRARY_LIST_MOST_PLAYED) {
 		return (artist_lists & MEDIALIST_ARTIST_TRACKS) != 0;
 	}
 	if ((p->kind == LIBRARY_LIST_ALBUMS && (p->filter == LIBRARY_FILTER_NONE || p->filter == LIBRARY_FILTER_YEAR)) ||
@@ -1495,8 +1613,19 @@ static void row_update_detail(panel_t *p, row_t *row, int index, const char *pat
 		lv_obj_set_hidden(row->artist, true);
 	}
 
-	bool badge = row->quality && !lv_obj_is_hidden(row->quality);
-	if (badge || artist) {
+	int stars = 0;
+	if (row->stars) {
+		stars = show_ratings && path ? library_rating(path) : 0;
+		for (int i = 0; i < LIBRARY_RATING_MAX; i++) {
+			lv_obj_t *star = lv_obj_get_child(row->stars, i);
+			lv_obj_set_hidden(star, i >= stars);
+			lv_obj_set_style_image_recolor(star, theme()->accent, 0);
+		}
+		lv_obj_set_hidden(row->stars, stars == 0);
+	}
+
+	bool badge = row->quality && (!lv_obj_is_hidden(row->quality) || !lv_obj_is_hidden(row->format) || !lv_obj_is_hidden(row->spec));
+	if (badge || artist || stars > 0) {
 		lv_obj_set_hidden(row->detail, false);
 	} else {
 		lv_obj_set_hidden(row->detail, true);
@@ -1622,6 +1751,7 @@ static void sel_buttons_show(panel_t *p, bool on) {
 	show_if(p->sel_queue_btn, on);
 	show_if(p->sel_fav_btn, on && !favourites);
 	show_if(p->sel_add_btn, on && !playlist && !read_only);
+	show_if(p->sel_book_btn, on && p->kind == LIBRARY_LIST_ALBUMS && !p->is_tracks && !p->from_paths);
 	show_if(p->sel_unfav_btn, on && favourites);
 	show_if(p->sel_unlist_btn, on && playlist && !read_only);
 	show_if(p->sel_close_btn, on);
@@ -1661,7 +1791,9 @@ static void selection_stop(panel_t *p) {
 		}
 	}
 	sel_buttons_show(p, false);
+	lv_obj_set_style_pad_column(p->corner, CORNER_GAP, 0);
 	settingsrow_title_corner_slots(p->title_label, p->cfg, p->corner_slots);
+	lv_obj_set_hidden(p->title_label, false);
 	pivot_sync(p);
 	rows_update_selection(p);
 	head_bar_update(p);
@@ -1684,7 +1816,13 @@ static void selection_start(panel_t *p) {
 		}
 	}
 	sel_buttons_show(p, true);
+	// Five buttons with the usual gaps reach into the back arrow; shoulder to
+	// shoulder they leave it clear.
+	lv_obj_set_style_pad_column(p->corner, 0, 0);
 	settingsrow_title_corner_slots(p->title_label, p->cfg, 4);
+	// Four buttons beside the back arrow leave the title room for a letter
+	// at most; the buttons say what the page is doing.
+	lv_obj_set_hidden(p->title_label, true);
 	pivot_sync(p);
 	lv_obj_move_foreground(p->corner);
 	rows_update_selection(p);
@@ -1907,11 +2045,7 @@ static void sel_gather(panel_t *p, path_list_t *list) {
 	selection_stop(p);
 }
 
-static void sel_add_cb(lv_event_t *e) {
-	panel_t *p = lv_event_get_user_data(e);
-	if (!p || !p->selecting || p->sel_count == 0 || playlists_card_folder_mode()) {
-		return;
-	}
+static void sel_add_playlist(panel_t *p) {
 	path_list_t list = {NULL, 0, 0};
 	sel_gather(p, &list);
 	if (list.count == 0) {
@@ -1920,6 +2054,66 @@ static void sel_add_cb(lv_event_t *e) {
 		playlistpage_add_tracks((const char *const *)list.paths, list.count);
 	}
 	path_list_free(&list);
+}
+
+// The chosen albums listed with the audiobooks: each album's folder is marked
+// once, whatever number of tracks it holds, and the audiobook index is read
+// again so the books show at once.
+static void sel_audiobook_mark(panel_t *p) {
+	path_list_t list = {NULL, 0, 0};
+	sel_gather(p, &list);
+	int marked = 0;
+	bool failed = list.count == 0;
+	char last_dir[512] = "";
+	for (int i = 0; i < list.count; i++) {
+		const char *path = list.paths[i];
+		const char *slash = strrchr(path, '/');
+		size_t len = slash ? (size_t)(slash - path) : strlen(path);
+		if (len < sizeof(last_dir) && strncmp(last_dir, path, len) == 0 && last_dir[len] == '\0') {
+			continue;
+		}
+		snprintf(last_dir, sizeof(last_dir), "%.*s", (int)len, path);
+		int state = audiobookdb_folder_state(path);
+		if (state == 0) {
+			if (audiobookdb_folder_mark(path, true)) {
+				marked++;
+			} else {
+				failed = true;
+			}
+		} else if (state == 1) {
+			marked++; // listed already: read again below all the same
+		} else {
+			printf("medialist: %s cannot be marked as an audiobook\n", path);
+			failed = true;
+		}
+	}
+	path_list_free(&list);
+	if (marked > 0) {
+		// Read again even when every album was listed already, so a book that
+		// went missing from the index comes back.
+		audiobookdb_scan_start(audiobookdb_books_root());
+		library_audiobook_marks_changed();
+	}
+	if (failed && marked == 0) {
+		toast_plain("audiobook_mark_failed");
+	} else {
+		toast_success("audiobook_marked");
+	}
+}
+
+static void sel_book_cb(lv_event_t *e) {
+	panel_t *p = lv_event_get_user_data(e);
+	if (p && p->selecting && p->sel_count > 0) {
+		sel_audiobook_mark(p);
+	}
+}
+
+static void sel_add_cb(lv_event_t *e) {
+	panel_t *p = lv_event_get_user_data(e);
+	if (!p || !p->selecting || p->sel_count == 0 || playlists_card_folder_mode()) {
+		return;
+	}
+	sel_add_playlist(p);
 }
 
 // Each track where "add to queue" puts it, the first chosen first -- see
@@ -2372,26 +2566,23 @@ static void rebind_all_panels(void) {
 	}
 }
 
-void medialist_set_quality_badges(bool on) {
+static void rebind_all_panels(void);
+
+void medialist_set_quality(bool on, int parts) {
 	load_view_settings();
-	if (quality_badges == on) {
+	if (quality_badges == on && quality_parts == parts) {
 		return;
 	}
 	quality_badges = on;
+	quality_parts = parts;
 	config_set_int("library", "quality_badges", on ? 1 : 0);
+	config_set_int("library", "quality_parts", parts);
 	config_save();
-
 	// The rows already bound were bound with the old answer, and row_bind()
-	// leaves a row whose index has not moved alone. Forgetting their indices is
-	// what makes the switch show on the list behind the settings page instead
-	// of at the next list opened.
-	if (!panel_tracks.rows[0].button) {
-		return;
-	}
-	for (int i = 0; i < panel_tracks.pool_cap; i++) {
-		panel_tracks.rows[i].index = -1;
-	}
-	window_update(&panel_tracks);
+	// leaves a row whose index has not moved alone. Binding them again is what
+	// makes the switch show on the list behind the settings page instead of at
+	// the next list opened.
+	rebind_all_panels();
 }
 
 bool medialist_show_artist(void) {
@@ -2399,12 +2590,32 @@ bool medialist_show_artist(void) {
 	return show_artist;
 }
 
+bool medialist_show_ratings(void) {
+	load_view_settings();
+	return show_ratings;
+}
+
+void medialist_set_show_ratings(bool on) {
+	load_view_settings();
+	if (show_ratings == on) {
+		return;
+	}
+	show_ratings = on;
+	config_set_int("library", "show_ratings", on ? 1 : 0);
+	config_save();
+	rebind_all_panels();
+}
+
+void medialist_ratings_changed(void) {
+	if (show_ratings) {
+		rebind_all_panels();
+	}
+}
+
 int medialist_artist_lists(void) {
 	load_view_settings();
 	return artist_lists;
 }
-
-static void rebind_all_panels(void);
 
 void medialist_set_show_artist(bool on, int lists) {
 	load_view_settings();
@@ -2823,10 +3034,20 @@ static void reorder_icon_paint(panel_t *p) {
 }
 
 // Whether this panel's list runs by date rather than by name.
-static bool sort_by_date(const panel_t *p) { return sort_can_date(p->kind, p->filter) && sort_is_added(p->kind); }
+static bool sort_by_rating(const panel_t *p);
+static bool sort_by_date(const panel_t *p) {
+	return !sort_by_rating(p) && sort_can_date(p->kind, p->filter) && sort_is_added(p->kind);
+}
+
+// Whether it runs by stars.
+static bool sort_by_rating(const panel_t *p) {
+	return sort_can_rating(p->kind, p->filter) && sort_is_rating(p->kind);
+}
 
 // Whether it runs by release year.
-static bool sort_by_year(const panel_t *p) { return sort_can_year(p->kind, p->filter) && sort_is_year(p->kind); }
+static bool sort_by_year(const panel_t *p) {
+	return !sort_by_rating(p) && sort_can_year(p->kind, p->filter) && sort_is_year(p->kind);
+}
 
 // The sort button's glyph says how the list runs now: by name, by date or by
 // year, and which way. By name and by date the arrow points the way the list
@@ -2837,7 +3058,9 @@ static void sort_icon_paint(panel_t *p) {
 		return;
 	}
 	bool desc = sort_is_desc(p->kind);
-	if (sort_by_year(p)) {
+	if (sort_by_rating(p)) {
+		lv_image_set_src(p->sort_icon, &icon_star_filled);
+	} else if (sort_by_year(p)) {
 		lv_image_set_src(p->sort_icon, desc ? &icon_sort_year_desc : &icon_sort_year_asc);
 	} else if (sort_by_date(p)) {
 		lv_image_set_src(p->sort_icon, desc ? &icon_sort_date_new : &icon_sort_date_old);
@@ -3399,6 +3622,7 @@ typedef enum {
 	SORT_ADDED_OLD,
 	SORT_YEAR_UP,
 	SORT_YEAR_DOWN,
+	SORT_RATING,
 	SORT_CHOICES,
 } sort_choice_t;
 
@@ -3410,6 +3634,7 @@ static void sort_picked(void *user) {
 		return;
 	}
 	sort_choice_t choice = (sort_choice_t)(intptr_t)user;
+	sort_set_rating(p->kind, choice == SORT_RATING);
 	sort_set_added(p->kind, choice == SORT_ADDED_NEW || choice == SORT_ADDED_OLD);
 	sort_set_year(p->kind, choice == SORT_YEAR_UP || choice == SORT_YEAR_DOWN);
 	sort_set_desc(p->kind, choice == SORT_NAME_ZA || choice == SORT_ADDED_NEW || choice == SORT_YEAR_DOWN);
@@ -3431,7 +3656,9 @@ static void sort_clicked_cb(lv_event_t *e) {
 
 	bool desc = sort_is_desc(p->kind);
 	sort_choice_t current = desc ? SORT_NAME_ZA : SORT_NAME_AZ;
-	if (sort_by_year(p)) {
+	if (sort_by_rating(p)) {
+		current = SORT_RATING;
+	} else if (sort_by_year(p)) {
 		current = desc ? SORT_YEAR_DOWN : SORT_YEAR_UP;
 	} else if (sort_by_date(p)) {
 		current = desc ? SORT_ADDED_NEW : SORT_ADDED_OLD;
@@ -3441,11 +3668,18 @@ static void sort_clicked_cb(lv_event_t *e) {
 		[SORT_NAME_AZ] = "medialist_sort_name_az",	   [SORT_NAME_ZA] = "medialist_sort_name_za",
 		[SORT_ADDED_NEW] = "medialist_sort_added_new", [SORT_ADDED_OLD] = "medialist_sort_added_old",
 		[SORT_YEAR_UP] = "medialist_sort_year_up",	   [SORT_YEAR_DOWN] = "medialist_sort_year_down",
+		[SORT_RATING] = "medialist_sort_rating",
 	};
-	int n = sort_can_year(p->kind, p->filter) ? SORT_CHOICES : SORT_YEAR_UP;
 	popover_item_t items[SORT_CHOICES];
-	for (int i = 0; i < n; i++) {
-		items[i] = (popover_item_t){labels[i], sort_picked, (void *)(intptr_t)i, i == (int)current};
+	int n = 0;
+	for (int i = 0; i < SORT_CHOICES; i++) {
+		if ((i == SORT_YEAR_UP || i == SORT_YEAR_DOWN) && !sort_can_year(p->kind, p->filter)) {
+			continue;
+		}
+		if (i == SORT_RATING && !sort_can_rating(p->kind, p->filter)) {
+			continue;
+		}
+		items[n++] = (popover_item_t){labels[i], sort_picked, (void *)(intptr_t)i, i == (int)current};
 	}
 	sort_menu_panel = p;
 	popover_show(lv_event_get_current_target(e), items, n);
@@ -3912,6 +4146,13 @@ static void menu_fav_action(void *user) {
 	}
 }
 
+static void menu_rating_action(void *user) {
+	(void)user;
+	if (menu_path[0]) {
+		ratingcard_show(menu_path, menu_name);
+	}
+}
+
 static void menu_playlist_action(void *user) {
 	(void)user;
 	if (menu_path[0]) {
@@ -3961,6 +4202,19 @@ static void menu_tags_action(void *user) {
 	tagsearch_open_album(menu_path);
 }
 
+// The album folder this track is in, listed with the audiobooks or taken off
+// that list; the audiobook index is read again so the change shows at once.
+static void menu_audiobook_action(void *user) {
+	bool mark = user != NULL;
+	if (!menu_path[0] || !audiobookdb_folder_mark(menu_path, mark)) {
+		toast_plain("audiobook_mark_failed");
+		return;
+	}
+	audiobookdb_scan_start(audiobookdb_books_root());
+	library_audiobook_marks_changed();
+	toast_success(mark ? "audiobook_marked" : "audiobook_unmarked");
+}
+
 static void menu_btn_cb(lv_event_t *e) {
 	lv_event_stop_bubbling(e);
 
@@ -3996,7 +4250,7 @@ static void menu_btn_cb(lv_event_t *e) {
 		menu_album[0] = '\0';
 	}
 
-	popover_item_t items[6];
+	popover_item_t items[10];
 	int n = 0;
 	// The two "add to" lines stay next to each other: they are the same kind
 	// of thing, and reading past one to reach the other is friction with no
@@ -4005,6 +4259,7 @@ static void menu_btn_cb(lv_event_t *e) {
 	// it.
 	items[n++] = (popover_item_t){
 		library_fav_contains(menu_path) ? "remove_from_favourites" : "medialist_add_to_favourites", menu_fav_action, NULL};
+	items[n++] = (popover_item_t){"rating_menu", menu_rating_action, NULL};
 	items[n++] = (popover_item_t){"add_to_queue", menu_queue_action, NULL};
 	// Inside a playlist the useful action is the opposite one: this list is
 	// where the track already is, so offering to file it somewhere else while
@@ -4027,6 +4282,12 @@ static void menu_btn_cb(lv_event_t *e) {
 	items[n++] = (popover_item_t){"details", menu_details_action, NULL};
 	if (!strstr(menu_path, "?track=")) {
 		items[n++] = (popover_item_t){"tags_find", menu_tags_action, NULL};
+		int book = audiobookdb_folder_state(menu_path);
+		if (book == 0) {
+			items[n++] = (popover_item_t){"audiobook_mark_album", menu_audiobook_action, (void *)1};
+		} else if (book == 1) {
+			items[n++] = (popover_item_t){"audiobook_unmark_album", menu_audiobook_action, NULL};
+		}
 	}
 	popover_show(button, items, n);
 }
@@ -4193,10 +4454,53 @@ static void row_build(panel_t *p, row_t *row) {
 	// Only track rows have a quality to show: an album or an artist is not
 	// one recording.
 	row->quality = NULL;
+	row->format = NULL;
+	row->spec = NULL;
 	if (p->is_tracks) {
 		row->quality = lv_image_create(row->detail);
 		lv_obj_set_hidden(row->quality, true);
 		lv_obj_set_clickable(row->quality, false);
+
+		// The format in a thin outline of its colour, like a tag.
+		row->format = lv_label_create(row->detail);
+		lv_obj_set_style_text_font(row->format, &font_ui_16, 0);
+		lv_obj_set_style_border_width(row->format, 2, 0);
+		lv_obj_set_style_radius(row->format, 5, 0);
+		lv_obj_set_style_pad_hor(row->format, 5, 0);
+		lv_obj_set_style_pad_ver(row->format, 1, 0);
+		lv_obj_set_hidden(row->format, true);
+		lv_obj_set_clickable(row->format, false);
+
+		row->spec = lv_label_create(row->detail);
+		lv_obj_add_style(row->spec, &theme_style_text, 0);
+		lv_obj_set_style_text_font(row->spec, &font_ui_18, 0);
+		lv_obj_set_hidden(row->spec, true);
+		lv_obj_set_clickable(row->spec, false);
+	}
+
+	// The stars, small and in the accent, before the artist.
+	row->stars = NULL;
+	if (p->is_tracks) {
+		row->stars = lv_obj_create(row->detail);
+		lv_obj_remove_style_all(row->stars);
+		lv_obj_set_size(row->stars, LV_SIZE_CONTENT, 16);
+		lv_obj_set_flex_flow(row->stars, LV_FLEX_FLOW_ROW);
+		lv_obj_set_style_pad_column(row->stars, 1, 0);
+		lv_obj_set_scrollable(row->stars, false);
+		lv_obj_set_clickable(row->stars, false);
+		lv_obj_set_event_bubble(row->stars, true);
+		for (int i = 0; i < LIBRARY_RATING_MAX; i++) {
+			lv_obj_t *star = lv_image_create(row->stars);
+			lv_image_set_src(star, &icon_star_filled);
+			lv_obj_set_size(star, 16, 16);
+			lv_image_set_inner_align(star, LV_IMAGE_ALIGN_CENTER);
+			lv_image_set_scale(star, 128);
+			lv_obj_add_style(star, &theme_style_icon, 0);
+			lv_obj_set_style_image_recolor(star, theme()->accent, 0);
+			lv_obj_set_style_image_recolor_opa(star, LV_OPA_COVER, 0);
+			lv_obj_set_clickable(star, false);
+		}
+		lv_obj_set_hidden(row->stars, true);
 	}
 
 	// One line like the title, cut with dots, in the quieter colour.
@@ -4412,7 +4716,7 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 	// Tags for the whole album from MusicBrainz, inside one album only.
 	p->tags_btn = NULL;
 	if (is_tracks) {
-		p->tags_btn = corner_button(p->corner, &icon_search, tags_clicked_cb, p);
+		p->tags_btn = corner_button(p->corner, &icon_tag, tags_clicked_cb, p);
 	}
 
 	// Ways to start the whole of what the list is showing. Built on every
@@ -4436,6 +4740,7 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 	// sel_buttons_show() picks four of them.
 	p->sel_queue_btn = corner_button(p->corner, &icon_list_queue, sel_queue_cb, p);
 	p->sel_fav_btn = corner_button(p->corner, &icon_star_plus, sel_fav_cb, p);
+	p->sel_book_btn = corner_button(p->corner, &icon_files_audiobook, sel_book_cb, p);
 	p->sel_add_btn = corner_button(p->corner, &icon_list_plus, sel_add_cb, p);
 	p->sel_unfav_btn = corner_button(p->corner, &icon_star_x, sel_unfav_cb, p);
 	p->sel_unlist_btn = corner_button(p->corner, &icon_list_x, sel_unlist_cb, p);
@@ -4801,7 +5106,9 @@ static void page_paint(panel_t *p) {
 // stands level with the chevron.
 static void list_place(panel_t *p, bool under_status_bar_only) {
 	int top = under_status_bar_only ? (int)p->cfg->top_bar_height : settingsrow_content_top(p->cfg) + p->pivot_h;
-	if (!under_status_bar_only && !lv_obj_is_hidden(p->listfilter.container)) {
+	if (!under_status_bar_only && p->listfilter.container && !lv_obj_is_hidden(p->listfilter.container)) {
+		// The filter field has a line of its own, under the row of lists and
+		// the buttons at its end where the look has them.
 		lv_obj_align(p->listfilter.container, LV_ALIGN_TOP_LEFT, p->cfg->padding, top + 4);
 		top += lv_obj_get_style_height(p->listfilter.container, LV_PART_MAIN) + 8;
 	}
@@ -6343,7 +6650,7 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 		lv_obj_set_style_image_recolor(lv_obj_get_child(p->reverse_btn, 0),
 									   fav_reversed ? theme()->accent : theme()->text_primary, 0);
 	}
-	bool by_date = sort_by_date(p) || sort_by_year(p);
+	bool by_date = sort_by_date(p) || sort_by_year(p) || sort_by_rating(p);
 	sort_icon_paint(p);
 	lv_obj_move_foreground(p->corner);
 
@@ -6551,6 +6858,7 @@ void medialist_init(gui_config_t *cfg) {
 	sort_desc_mask = (unsigned)config_get_int("library", "sort_desc", 0);
 	sort_added_mask = (unsigned)config_get_int("library", "sort_added", 0);
 	sort_year_mask = (unsigned)config_get_int("library", "sort_year", 0);
+	sort_rating_mask = (unsigned)config_get_int("library", "sort_rating", 0);
 	artist_records = config_get_int("library", "artist_records", 0) != 0;
 	load_view_settings();
 	fav_reversed = config_get_int("library", "fav_reversed", 0) != 0;
@@ -6589,6 +6897,8 @@ void medialist_init(gui_config_t *cfg) {
 	theme_register_refresh(head_theme_refresh);
 	theme_register_refresh(text_look_refresh);
 	fonts_register_change(grid_fonts_changed);
+	// The format tags are painted per row, in a shade that depends on the theme.
+	theme_register_refresh(rebind_all_panels);
 }
 
 // ---------------------------------------------------------------------------
@@ -6617,7 +6927,7 @@ void medialist_sort_prefs(unsigned *desc_mask, unsigned *added_mask, bool *artis
 	// is described to it as A-Z rather than as a direction it would apply to
 	// the names.
 	if (desc_mask) {
-		*desc_mask = sort_desc_mask & ~sort_year_mask;
+		*desc_mask = sort_desc_mask & ~sort_year_mask & ~sort_rating_mask;
 	}
 	if (added_mask) {
 		*added_mask = sort_added_mask;

@@ -9,6 +9,7 @@
 #include "lvgl/src/misc/lv_timer_private.h"
 
 #include "src/gui/library/browser.h"
+#include "src/system/library/playcount.h"
 #include "src/system/audio/waveform.h"
 #include "src/system/device/ota.h"
 #include "src/system/device/system.h"
@@ -39,6 +40,7 @@
 #include "src/system/streaming/radio.h"
 #include "src/system/net/wifi.h"
 #include "src/system/net/wifitransfer.h"
+#include "src/system/discover/discover.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/listenbrainz/listenbrainz.h"
 #include "src/system/bluetooth/bluetooth.h"
@@ -655,7 +657,8 @@ static bool wifi_in_use(void) {
 		   ytmcache_downloading_id() > 0 || ytmcache_network_wanted() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
 		   subsoniccache_fetching() || subsoniccache_network_wanted() ||
-		   lastfm_network_wanted() || listenbrainz_network_wanted() || ota_busy() || abs_download_busy();
+		   lastfm_network_wanted() || listenbrainz_network_wanted() || ota_busy() || abs_download_busy() ||
+		   discover_busy();
 }
 
 // Pushes the next suspend attempt out by the anti-hammer delay. A radio that has
@@ -1215,6 +1218,9 @@ void power_shutdown(void) {
 	// And where the file browser had got to: its scroll is written on a debounce
 	// too, and the page is not unloaded on the way down.
 	browser_state_flush();
+
+	// And the listening time of the track playing, for the statistics.
+	playcount_flush();
 
 	// The time goes into the RTC before anything else, exactly as the stock
 	// player does on its way out: whatever the clock has learned since it was

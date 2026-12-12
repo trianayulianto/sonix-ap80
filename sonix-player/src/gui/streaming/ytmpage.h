@@ -19,6 +19,11 @@ extern lv_obj_t *ytm_screen;
 // logged in, missing id).
 bool ytmpage_open_album(const char *album_id, const char *title);
 
+// Searches YouTube Music for `query` ("artist title") and plays the first
+// track it finds, followed by YouTube Music's mix for it; the player opens when
+// the music starts. Needs no sign-in. False when there is nothing to search for.
+bool ytmpage_play_search(const char *query);
+
 // The list page, for callers that need to know where back leads.
 extern lv_obj_t *ytm_list_screen;
 

@@ -372,7 +372,11 @@ static lv_obj_t *ntp_label(int y, const lv_font_t *font, lv_color_t color) {
 
 static void ntp_set_text(lv_obj_t *l, const char *text) {
 	if (l && strcmp(lv_label_get_text(l), text ? text : "") != 0) {
-		lv_label_set_text(l, text ? text : "");
+		if (l == ntp_title || l == ntp_artist) {
+			scrolltext_set(l, text ? text : ""); // a long name runs past, as everywhere
+		} else {
+			lv_label_set_text(l, text ? text : "");
+		}
 	}
 }
 
@@ -1156,6 +1160,8 @@ static void ntp_build(void) {
 	ntp_title = ntp_label(title_y, f_title, ntp_ink());
 	int artist_y = title_y + lv_font_get_line_height(f_title) + N(4);
 	ntp_artist = ntp_label(artist_y, f_small, ntp_red_soft());
+	scrolltext_apply(ntp_title);
+	scrolltext_apply(ntp_artist);
 
 	// The bar: red as far as the song has come, grey after, a white knob.
 	int bar_y = artist_y + lv_font_get_line_height(f_small) + N(22);
@@ -1204,6 +1210,24 @@ static void ntp_build(void) {
 	lv_obj_set_x(ntp_total, bar_x + ntp_bar_w / 2);
 	lv_obj_set_width(ntp_total, ntp_bar_w - ntp_bar_w / 2);
 	lv_obj_set_style_text_align(ntp_total, LV_TEXT_ALIGN_RIGHT, 0);
+
+	// On a book with chapters: the chapter between the two times, with the
+	// page's own dotted steps either side.
+	lv_obj_t *chapters = player_chapter_bar_add(ntp_root, f_top, ntp_bar_w * 58 / 100);
+	if (chapters) {
+		lv_obj_set_align(chapters, LV_ALIGN_TOP_MID);
+		lv_obj_set_y(chapters, time_y + lv_font_get_line_height(f_top) / 2 - lv_obj_get_height(chapters) / 2);
+		player_chapter_bar_color(chapters, ntp_shade(74));
+		for (int i = 0; i < 2; i++) {
+			lv_obj_t *step = lv_obj_get_child(chapters, i ? -1 : 0);
+			lv_obj_clean(step); // the usual icon; the dots are drawn instead
+			lv_obj_set_style_radius(step, LV_RADIUS_CIRCLE, 0);
+			lv_obj_set_style_bg_color(step, ntp_ink(), LV_STATE_PRESSED);
+			lv_obj_set_style_bg_opa(step, LV_OPA_20, LV_STATE_PRESSED);
+			lv_obj_add_event_cb(step, ntp_dots_draw_cb, LV_EVENT_DRAW_MAIN_END, NULL);
+			ntp_glyph_set(step, i ? NG_NEXT : NG_PREV, ntp_ink());
+		}
+	}
 
 	// One row of buttons; play and pause in a grey pill in the middle.
 	int row_y = LV_MIN(time_y + lv_font_get_line_height(f_top) + N(46), sh - N(44));

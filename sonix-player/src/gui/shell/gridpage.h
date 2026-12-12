@@ -107,5 +107,18 @@ void gridpage_text_fly_to(lv_obj_t *head, int opa);
 // `src` in capitals or in small letters (UTF-8, the Latin, Greek and Cyrillic
 // letters), as the text look writes its words.
 void gridpage_text_case(char *dst, size_t cap, const char *src, bool upper);
+// A pull down on the tiles, with the page scrolled to its top, that asks for
+// `action` when the finger lets go after a quarter of the screen's height. A
+// disc and a line above the tiles follow the finger: `hint` while it is short
+// of that, `release` past it (translation tags). One page has it at a time.
+void gridpage_attach_pull(lv_obj_t *grid, gui_config_t *cfg, const char *hint, const char *release, void (*action)(void));
+
+// True while that pull is followed, and for one tick afterwards. It starts on
+// a tile, and the tile still gets its CLICKED when the finger lifts, so the
+// grid's tap handlers ask, as they do for the other drags.
+bool gridpage_pull_active(void);
+
+// Turns that pull on or off; off, a press on the tiles is only a press.
+void gridpage_pull_set_enabled(bool on);
 
 #endif /* GRIDPAGE_H */

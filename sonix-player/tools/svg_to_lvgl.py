@@ -156,6 +156,8 @@ ICONS = [
     ("list-x.svg", "list_x", 34),
     ("star-x.svg", "star_x", 34),
     ("search.svg", "search", 34),
+    # The album page's corner button that looks the tags up online.
+    ("tag.svg", "tag", 34),
     ("wifi.svg", "wifi", 46),
     ("bluetooth.svg", "bluetooth", 46),
     # Status bar radios. The wifi glyph is the same arc with none, one, two or
@@ -285,6 +287,9 @@ ICONS = [
     ("arrow-down-up.svg", "arrow_down_up", 34),
     ("star.svg", "star", 32),
     ("star-filled.svg", "star_filled", 32),
+    # Favourites in the player: a heart, so stars mean only the rating.
+    ("heart-outline.svg", "fav", 32),
+    ("heart.svg", "fav_filled", 32),
     ("star.svg", "star_corner", 34),
     # Over the lyrics, beside the star or the ellipsis: look the words up again
     # on LRCLIB, to replace them. The star's size, since the two sit together.
@@ -426,6 +431,7 @@ COLOR_ICONS = [
     ("year.png", "menu_year", SECTION_ICON_SIZE),
     ("favourites.png", "menu_favourites", SECTION_ICON_SIZE),
     ("most-played.png", "menu_most_played", SECTION_ICON_SIZE),
+    ("stats.png", "menu_stats", SECTION_ICON_SIZE),
     ("explorer.png", "menu_explorer", SECTION_ICON_SIZE),
     ("playlist.png", "menu_playlist", SECTION_ICON_SIZE),
     ("streaming.png", "menu_streaming", MAIN_MENU_ICON_SIZE),

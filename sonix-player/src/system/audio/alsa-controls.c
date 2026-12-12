@@ -143,17 +143,27 @@ bool alsa_board_is_cs43131(void) {
 	return answer != 0;
 }
 
-// The AP80 Pro Max's board: dual ES9219, the stock three-choice filter menu
-// (dacfilter.h) and a card with no "NOS_EN" and no "DRE_EN" at all. Unlike
-// the CS43131 above there is no sysfs node to fall back on: the SD build
-// always ships the system-info.json that names the model, and where that is
-// missing the default (CS43198) reading is the safe one -- four filters and
-// both controls present, exactly as before this board existed.
+// ---------------------------------------------------------------------------
+// The AP80 Pro Max's audio board
+//
+// ESS ES9219 (codec_es9219_v2.ko) behind the card x1600_hidizs_ap80max_card.ko.
+// The codec's controls: Left/Right Playback Volume, Mute Output, Soft Mute,
+// Digital Filter, DOP_EN, MQA Enable/Lock and four THD trims. No NOS_EN and no
+// DRE_EN, so those two switches have nothing to drive.
+//
+// "Digital Filter" takes 0..6, but its put handler passes 6 through and turns
+// every other value into 0 before writing the filter-shape bits: the chip is
+// given only two shapes for the three stock menu choices (see dacfilter.h).
+// ---------------------------------------------------------------------------
+
+// The codec module's sysfs entry names the board when sysinfo does not.
+#define ES9219_MODULE_NODE "/sys/module/codec_es9219_v2"
+
 bool alsa_board_is_es9219(void) {
 	static int answer = -1;
 	if (answer < 0) {
 		const sysinfo_model_t *model = sysinfo_model();
-		answer = model ? model->es9219 : 0;
+		answer = model ? model->es9219 : access(ES9219_MODULE_NODE, F_OK) == 0;
 	}
 	return answer != 0;
 }
@@ -411,7 +421,7 @@ int get_dac_filter(void) {
 // The menu's row count on this board, for the settings page to build.
 int alsa_dac_filter_count(void) { return alsa_board_is_es9219() ? DACFILTER_ES9219_CHOICES : DACFILTER_CS_CHOICES; }
 
-// A stored "audio.dac_filter" turned into a valid choice on this board: an
+// A stored filter index turned into a valid choice on this board: an
 // index from another board's menu (3 on the ES9219, anything past 3 on the
 // CS boards) or one never set becomes 0. The config file is not rewritten.
 int alsa_dac_filter_sanitize(int stored) {

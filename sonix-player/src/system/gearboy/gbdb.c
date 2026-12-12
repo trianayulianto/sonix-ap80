@@ -648,6 +648,202 @@ static void walk_dir(walk_t *w, const char *dir, int depth, bool in_gbc_dir) {
 	closedir(d);
 }
 
+// ---------------------------------------------------------------------------
+// The list from the last search
+// ---------------------------------------------------------------------------
+//
+// The walk above reads every folder on the card, which on a full card takes
+// seconds. Its result is kept in list.tsv beside the CRC cache, and the page
+// shows that until the user asks for a new search or the Games folder changes.
+//
+//     #games <TAB> stamp
+//     #bios <TAB> dmg path <TAB> cgb path
+//     colour <TAB> crc <TAB> from_db <TAB> path <TAB> file <TAB> name
+
+#define LIST_FILE "list.tsv"
+
+// FNV-1a over a string, folded into `h`.
+static uint64_t fnv_str(uint64_t h, const char *s) {
+	for (; *s; s++) {
+		h ^= (uint8_t)tolower((unsigned char)*s);
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static uint64_t fnv_num(uint64_t h, long long v) {
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%lld;", v);
+	return fnv_str(h, buf);
+}
+
+// What the Games folder looks like: its own entries and those of every folder
+// directly in it (Games/GB, Games/GBC, ...), told by their modification times,
+// which change when a file is copied in or deleted. Games/Saves is left out, as
+// playing writes there. 0 when the card has no Games folder.
+static uint64_t games_stamp(const char *root) {
+	DIR *d = opendir(root);
+	if (!d) {
+		return 0;
+	}
+	char games[GBROM_PATH_MAX] = "";
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (strcasecmp(de->d_name, "Games") == 0) {
+			snprintf(games, sizeof(games), "%s/%s", root, de->d_name);
+			break;
+		}
+	}
+	closedir(d);
+	struct stat st;
+	if (!games[0] || stat(games, &st) != 0 || !S_ISDIR(st.st_mode)) {
+		return 0;
+	}
+	uint64_t h = fnv_num(1469598103934665603ULL, (long long)st.st_mtime);
+	d = opendir(games);
+	if (!d) {
+		return h;
+	}
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.' || strcasecmp(de->d_name, "Saves") == 0) {
+			continue;
+		}
+		char path[WORK_PATH_MAX];
+		if (snprintf(path, sizeof(path), "%s/%s", games, de->d_name) >= (int)sizeof(path)) {
+			continue;
+		}
+		if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+			h ^= fnv_num(fnv_str(1469598103934665603ULL, de->d_name), (long long)st.st_mtime);
+		}
+	}
+	closedir(d);
+	return h ? h : 1;
+}
+
+static void list_path(char *out, size_t size, const char *root) {
+	snprintf(out, size, "%s/%s/%s", root, CACHE_DIR, LIST_FILE);
+}
+
+static void list_save(const gbrom_t *items, int count, const char *root, const char *dmg, const char *cgb) {
+	ensure_cache_dir(root);
+	char path[WORK_PATH_MAX];
+	char tmp[WORK_PATH_MAX + 8];
+	list_path(path, sizeof(path), root);
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) {
+		fprintf(stderr, "gbdb: the game list cannot be written (%s): %s\n", tmp, strerror(errno));
+		return;
+	}
+	fprintf(f, "#games\t%016llx\n", (unsigned long long)games_stamp(root));
+	fprintf(f, "#bios\t%s\t%s\n", dmg, cgb);
+	for (int i = 0; i < count; i++) {
+		const gbrom_t *r = &items[i];
+		fprintf(f, "%d\t%08X\t%d\t%s\t%s\t%s\n", r->color ? 1 : 0, r->crc, r->from_db ? 1 : 0, r->path, r->file,
+				r->name);
+	}
+	bool ok = fflush(f) == 0;
+	ok = fclose(f) == 0 && ok;
+	if (!ok || rename(tmp, path) != 0) {
+		fprintf(stderr, "gbdb: the game list cannot be saved\n");
+		remove(tmp);
+	}
+}
+
+// Splits `line` at tabs in place, keeping empty fields. Returns how many.
+static int split_tabs(char *line, char **field, int max) {
+	int n = 0;
+	char *p = line;
+	while (n < max) {
+		field[n++] = p;
+		char *tab = strchr(p, '\t');
+		if (!tab) {
+			break;
+		}
+		*tab = '\0';
+		p = tab + 1;
+	}
+	return n;
+}
+
+int gbdb_saved_list(gbrom_t **out) {
+	*out = NULL;
+	char root[GBROM_PATH_MAX];
+	if (!card_root(root, sizeof(root))) {
+		return -1;
+	}
+	char path[WORK_PATH_MAX];
+	list_path(path, sizeof(path), root);
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		return -1;
+	}
+
+	romlist_t list = {0};
+	char dmg[GBROM_PATH_MAX] = "", cgb[GBROM_PATH_MAX] = "";
+	bool stamp_ok = false, gone = false;
+	char line[GBROM_PATH_MAX * 2 + GBROM_NAME_MAX * 2 + 64];
+	while (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = '\0';
+		char *field[6];
+		int n = split_tabs(line, field, 6);
+		if (strcmp(field[0], "#games") == 0 && n >= 2) {
+			stamp_ok = strtoull(field[1], NULL, 16) == (unsigned long long)games_stamp(root);
+			if (!stamp_ok) {
+				break;
+			}
+			continue;
+		}
+		if (strcmp(field[0], "#bios") == 0 && n >= 3) {
+			snprintf(dmg, sizeof(dmg), "%s", field[1]);
+			snprintf(cgb, sizeof(cgb), "%s", field[2]);
+			continue;
+		}
+		if (n < 6 || !field[3][0]) {
+			continue;
+		}
+		// A game deleted since is left out, not shown and failing on a tap.
+		if (access(field[3], R_OK) != 0) {
+			gone = true;
+			continue;
+		}
+		gbrom_t r;
+		memset(&r, 0, sizeof(r));
+		r.color = field[0][0] == '1';
+		r.crc = (uint32_t)strtoul(field[1], NULL, 16);
+		r.from_db = field[2][0] == '1';
+		snprintf(r.path, sizeof(r.path), "%s", field[3]);
+		snprintf(r.file, sizeof(r.file), "%s", field[4]);
+		snprintf(r.name, sizeof(r.name), "%s", field[5]);
+		if (!romlist_push(&list, &r)) {
+			break;
+		}
+	}
+	fclose(f);
+
+	if (!stamp_ok) {
+		free(list.items);
+		fprintf(stderr, "gbdb: the Games folder changed since the last search\n");
+		return -1;
+	}
+	if (dmg[0] && access(dmg, R_OK) != 0) {
+		dmg[0] = '\0';
+	}
+	if (cgb[0] && access(cgb, R_OK) != 0) {
+		cgb[0] = '\0';
+	}
+	pthread_mutex_lock(&root_lock);
+	snprintf(bios_dmg, sizeof(bios_dmg), "%s", dmg);
+	snprintf(bios_cgb, sizeof(bios_cgb), "%s", cgb);
+	pthread_mutex_unlock(&root_lock);
+	if (gone) {
+		list_save(list.items, list.count, root, dmg, cgb);
+	}
+	fprintf(stderr, "gbdb: %d ROM from the saved list\n", list.count);
+	*out = list.items;
+	return list.count;
+}
+
 static int compare_by_name(const void *a, const void *b) {
 	const gbrom_t *x = a, *y = b;
 	int c = strcasecmp(x->name, y->name);
@@ -682,6 +878,7 @@ int gbdb_scan(gbrom_t **out, bool (*progress)(int done, int total, void *user), 
 			walk.dmg, walk.cgb);
 
 	if (list.count == 0) {
+		list_save(NULL, 0, root, walk.dmg, walk.cgb);
 		free(list.items);
 		return 0;
 	}
@@ -788,6 +985,9 @@ int gbdb_scan(gbrom_t **out, bool (*progress)(int done, int total, void *user), 
 	cache_free(&cache);
 
 	qsort(list.items, (size_t)list.count, sizeof(gbrom_t), compare_by_name);
+	if (!stopped) {
+		list_save(list.items, list.count, root, walk.dmg, walk.cgb);
+	}
 
 	if (progress && !stopped) {
 		progress(list.count, list.count, user);
