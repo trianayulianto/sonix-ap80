@@ -226,11 +226,11 @@ typedef enum {
 	ROW_MENU_TRACK_ADD,	   // "add to favourites" on a track
 	ROW_MENU_TRACK_REMOVE, // "remove from favourites" on a track
 	ROW_MENU_ALBUM_ADD,
-	ROW_MENU_ALBUM_REMOVE,
+	ROW_MENU_LIBRARY_REMOVE,
 	ROW_MENU_PLAYLIST_DELETE,
 } row_menu_t;
 
-static row_menu_t row_menu_kind(job_kind_t kind) {
+static row_menu_t row_menu_kind(job_kind_t kind, int index) {
 	switch (kind) {
 	case JOB_SEARCH_TRACKS:
 	case JOB_ALBUM_TRACKS:
@@ -243,9 +243,12 @@ static row_menu_t row_menu_kind(job_kind_t kind) {
 	case JOB_FEATURED:
 		return ROW_MENU_ALBUM_ADD;
 	case JOB_FAV_ALBUMS:
-		return ROW_MENU_ALBUM_REMOVE;
+		return result_albums[index].remove_id[0] ? ROW_MENU_LIBRARY_REMOVE : ROW_MENU_NONE;
 	case JOB_USER_PLAYLISTS:
-		return ROW_MENU_PLAYLIST_DELETE;
+		if (result_playlists[index].can_delete) {
+			return ROW_MENU_PLAYLIST_DELETE;
+		}
+		return result_playlists[index].can_remove ? ROW_MENU_LIBRARY_REMOVE : ROW_MENU_NONE;
 	default:
 		return ROW_MENU_NONE;
 	}
@@ -326,17 +329,22 @@ static void do_album_add(void *user) {
 	ytmsync_album_favorite(result_albums[menu_index].id_text, true, row_added_done, NULL);
 }
 
-static void do_album_remove(void *user) {
+static void do_library_remove(void *user) {
 	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
+	if (menu_index < 0 || menu_index >= result_count ||
+		row_menu_kind(list_kind, menu_index) != ROW_MENU_LIBRARY_REMOVE) {
 		return;
 	}
-	ytmsync_album_favorite(result_albums[menu_index].id_text, false, row_sync_done, (void *)(intptr_t)1);
+	// YTM stores both kinds of favourite as a like on a playlist.
+	const char *id = list_kind == JOB_FAV_ALBUMS ? result_albums[menu_index].remove_id
+												 : result_playlists[menu_index].id;
+	ytmsync_album_favorite(id, false, row_sync_done, (void *)(intptr_t)1);
 }
 
 static void do_playlist_delete(void *user) {
 	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
+	if (menu_index < 0 || menu_index >= result_count ||
+		row_menu_kind(list_kind, menu_index) != ROW_MENU_PLAYLIST_DELETE) {
 		return;
 	}
 	ytmsync_playlist_remove(result_playlists[menu_index].id, row_sync_done, (void *)(intptr_t)1);
@@ -355,15 +363,19 @@ static void ask_track_remove(void *user) {
 	confirm_show("remove_from_favourites_2", message, "remove", do_track_remove, NULL);
 }
 
-static void ask_album_remove(void *user) {
+static void ask_library_remove(void *user) {
 	(void)user;
 	if (menu_index < 0 || menu_index >= result_count) {
+		return;
+	}
+	if (list_kind == JOB_USER_PLAYLISTS) {
+		confirm_show("remove_from_favourites_2", result_playlists[menu_index].name, "remove", do_library_remove, NULL);
 		return;
 	}
 	char message[YTM_TITLE_MAX + 64];
 	snprintf(message, sizeof(message), tr("will_no_longer_be_one_of_2"),
 			 result_albums[menu_index].title);
-	confirm_show("remove_from_favourites_2", message, "remove", do_album_remove, NULL);
+	confirm_show("remove_from_favourites_2", message, "remove", do_library_remove, NULL);
 }
 
 static void ask_playlist_delete(void *user) {
@@ -407,7 +419,8 @@ static void row_menu_cb(lv_event_t *e) {
 	memset(items, 0, sizeof(items));
 	int count = 0;
 
-	switch (row_menu_kind(list_kind)) {
+	row_menu_t kind = row_menu_kind(list_kind, index);
+	switch (kind) {
 	case ROW_MENU_TRACK_ADD:
 		// A track already in favourites is offered for removal, not for
 		// adding again.
@@ -430,9 +443,9 @@ static void row_menu_cb(lv_event_t *e) {
 		items[count].action = do_album_add;
 		count++;
 		break;
-	case ROW_MENU_ALBUM_REMOVE:
+	case ROW_MENU_LIBRARY_REMOVE:
 		items[count].label = "remove_from_favourites";
-		items[count].action = ask_album_remove;
+		items[count].action = ask_library_remove;
 		count++;
 		break;
 	case ROW_MENU_PLAYLIST_DELETE:
@@ -446,8 +459,7 @@ static void row_menu_cb(lv_event_t *e) {
 
 	// A song that can play gets one more entry: the mix that starts from it.
 	// After the favourite action, which stays first on every track row.
-	if ((row_menu_kind(list_kind) == ROW_MENU_TRACK_ADD || row_menu_kind(list_kind) == ROW_MENU_TRACK_REMOVE) &&
-		result_tracks[index].streamable) {
+	if ((kind == ROW_MENU_TRACK_ADD || kind == ROW_MENU_TRACK_REMOVE) && result_tracks[index].streamable) {
 		// Older SD-card language packs predate this key. The popover translates the label.
 		const char *key = "start_mix";
 		items[count].label = strcmp(tr(key), key) == 0 ? "Start Mix" : key;
@@ -478,7 +490,7 @@ static void list_scrolled_cb(lv_event_t *e) {
 
 static lv_obj_t *make_row(const char *name, const char *detail, const char *cover_url, bool dimmed, int index) {
 	return streampage_make_row(&art, list_container, name, detail, cover_url, dimmed, index,
-				   index >= 0 && row_menu_kind(result_kind) != ROW_MENU_NONE, row_clicked_cb, row_menu_cb);
+				   index >= 0 && row_menu_kind(result_kind, index) != ROW_MENU_NONE, row_clicked_cb, row_menu_cb);
 }
 
 // `from` is the first row to create: 0 rebuilds everything, a higher value

@@ -916,6 +916,28 @@ typedef struct {
 	int count;
 } album_sink_t;
 
+static const char *bare_playlist(const char *id) { return strncmp(id, "VL", 2) == 0 ? id + 2 : id; }
+
+// Both saved mixes and albums expose an active Library toggle. Other toggles
+// on the same card (e.g. recommendations) are unrelated to removing the item.
+static int library_remove_id(const json_doc_t *doc, int menu) {
+	int items = json_path(doc, menu, "menuRenderer.items");
+	for (int i = 0; i < json_len(doc, items); i++) {
+		int toggle = json_get(doc, json_at(doc, items, i), "toggleMenuServiceItemRenderer");
+		if (!json_obj_bool(doc, toggle, "isToggled", false)) {
+			continue;
+		}
+		int like = json_path(doc, toggle, "toggledServiceEndpoint.likeEndpoint");
+		int status = json_get(doc, like, "status");
+		int id = json_path(doc, like, "target.playlistId");
+		if (status >= 0 && key_is(doc, status, "INDIFFERENT") && id >= 0 &&
+			doc->toks[id].end - doc->toks[id].start < YTM_ID_MAX) {
+			return id;
+		}
+	}
+	return -1;
+}
+
 // Albums come as list rows (search) or as cards (artist page, new releases).
 static bool album_from_item(const json_doc_t *doc, int item, void *user) {
 	album_sink_t *sink = user;
@@ -931,6 +953,8 @@ static bool album_from_item(const json_doc_t *doc, int item, void *user) {
 	memset(a, 0, sizeof(*a));
 	snprintf(a->id_text, sizeof(a->id_text), "%s", bid);
 	a->id = ytm_id_for(bid);
+	int remove = library_remove_id(doc, json_get(doc, item, "menu"));
+	json_str(doc, remove, a->remove_id, sizeof(a->remove_id));
 
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
@@ -1099,6 +1123,15 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 	ytm_playlist_t *p = &sink->out[sink->count];
 	memset(p, 0, sizeof(*p));
 	snprintf(p->id, sizeof(p->id), "%s", bid); // keeps the "VL" prefix: it is what browse wants
+	int menu = json_get(doc, item, "menu");
+	if (menu >= 0) {
+		const char *id = bare_playlist(bid);
+		int del = find_in(doc, menu, menu, "deletePlaylistEndpoint");
+		int target = json_get(doc, del, "playlistId");
+		p->can_delete = id[0] && target >= 0 && key_is(doc, target, id);
+		int remove = library_remove_id(doc, menu);
+		p->can_remove = id[0] && remove >= 0 && key_is(doc, remove, id);
+	}
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
 		text_of(doc, title, p->name, sizeof(p->name)); // a card
@@ -1795,21 +1828,19 @@ int ytm_favorite_track_ids(long *out, int max) {
 	return n;
 }
 
-// Saving an album means liking its audio playlist (OLAK5uy_...), which only the
-// album page names. Not worth a second request per tap for now.
+// Adding an album from search would need its audio playlist id too.
 bool ytm_favorite_add_album(const char *album_id) {
 	(void)album_id;
 	set_error("%s", tr("ytm_not_supported"));
 	return false;
 }
 
-bool ytm_favorite_remove_album(const char *album_id) {
-	(void)album_id;
-	set_error("%s", tr("ytm_not_supported"));
-	return false;
+bool ytm_favorite_remove_album(const char *playlist_id) {
+	clear_error();
+	char fields[160];
+	snprintf(fields, sizeof(fields), "\"target\":{\"playlistId\":\"%s\"}", bare_playlist(playlist_id));
+	return simple_action("like/removelike", fields);
 }
-
-static const char *bare_playlist(const char *id) { return strncmp(id, "VL", 2) == 0 ? id + 2 : id; }
 
 bool ytm_playlist_delete(const char *playlist_id) {
 	clear_error();
