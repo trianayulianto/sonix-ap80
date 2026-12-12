@@ -8,6 +8,7 @@
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/settings/processespage.h"
+#include "src/gui/settings/settings.h"
 #include "src/gui/shell/fpsmeter.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -249,8 +250,19 @@ static void fps_toggled_cb(lv_event_t *e) {
 	fpsmeter_set_enabled(lv_obj_has_state(fps_switch, LV_STATE_CHECKED));
 }
 
+static void devoptions_off_cb(lv_event_t *e) {
+	(void)e;
+	config_set_int("system", "devoptions_unlocked", 0);
+	config_save();
+	settings_refresh_devoptions();
+	gui_notify_popup("system_devoptions_off");
+	back_btn_cb(NULL);
+}
+
 void devoptions_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(devoptions_screen, cfg, "developer_options");
+
+	settingsrow_action(container, "devoptions_turn_off", devoptions_off_cb, NULL);
 
 	settingsrow_toggle(container, "devoptions_adb", &adb_switch, adb_toggled_cb);
 
