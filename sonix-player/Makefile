@@ -440,7 +440,7 @@ TEST_BINS = build_tests/test_seekpolicy build_tests/test_keymap build_tests/test
 			build_tests/test_streamsync build_tests/test_streamcache_store \
 			build_tests/test_xmltext build_tests/test_streampage_queue \
 			build_tests/test_streampage_prefetch build_tests/test_tubesim \
-			build_tests/test_dacfilter build_tests/test_ytm_auth
+			build_tests/test_dacfilter build_tests/test_ytm_auth build_tests/test_usb_pin
 
 test: $(TEST_BINS)
 	./build_tests/test_seekpolicy
@@ -454,6 +454,7 @@ test: $(TEST_BINS)
 	./build_tests/test_tubesim
 	./build_tests/test_dacfilter
 	./build_tests/test_ytm_auth
+	./build_tests/test_usb_pin
 	python3 ../scripts/check_languages.py
 
 # The headers are prerequisites so that editing one rebuilds the test, but they
@@ -469,6 +470,10 @@ build_tests/test_dacfilter: tests/test_dacfilter.c src/system/audio/dacfilter.c 
 							src/system/audio/dacfilter.h
 	@mkdir -p build_tests
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
+
+build_tests/test_usb_pin: tests/test_usb_pin.c src/system/device/usb_pin.c src/system/device/usb_pin.h
+	@mkdir -p build_tests
+	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^) -Wl,--wrap=fopen,--wrap=mlock,--wrap=munlock,--wrap=mincore
 
 build_tests/test_ytm_auth: tests/test_ytm_auth.c src/system/streaming/ytm_auth.c \
 						   src/system/core/json.c src/system/core/sha1.c \
