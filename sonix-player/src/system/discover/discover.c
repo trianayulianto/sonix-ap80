@@ -195,6 +195,19 @@ static bool name_in(const char (*names)[128], int count, const char *name) {
 	return false;
 }
 
+typedef struct {
+	char (*names)[256];
+	int count;
+} known_artists_t;
+
+static bool collect_artist(const char *name, const char *path, const char *artist, void *user) {
+	(void)path;
+	(void)artist;
+	known_artists_t *known = user;
+	snprintf(known->names[known->count], sizeof(known->names[0]), "%s", name);
+	return ++known->count < KNOWN_MAX;
+}
+
 static bool known_has(const char (*known)[256], int count, const char *name) {
 	for (int i = 0; i < count; i++) {
 		if (strcasecmp(known[i], name) == 0) {
@@ -531,7 +544,9 @@ static void build(const char *seed_artist, bool force) {
 	if (personal) {
 		known = malloc((size_t)KNOWN_MAX * sizeof(known[0]));
 		if (known) {
-			known_count = library_list(LIBRARY_LIST_ARTISTS, known, KNOWN_MAX);
+			known_artists_t artists = {.names = known};
+			library_for_each(LIBRARY_LIST_ARTISTS, LIBRARY_FILTER_NONE, NULL, collect_artist, &artists);
+			known_count = artists.count;
 		}
 		seed_count = played_seeds(seeds, SEEDS_MAX);
 		if (seed_count == 0) {
