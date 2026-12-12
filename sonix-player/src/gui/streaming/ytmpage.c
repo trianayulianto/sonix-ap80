@@ -556,15 +556,9 @@ static void fill_list(int from) {
 			make_row(a->name, a->album_count > 0 ? detail : "", a->image, false, i);
 			break;
 		}
-		case JOB_USER_PLAYLISTS: {
-			const ytm_playlist_t *p = &result_playlists[i];
-			snprintf(detail, sizeof(detail), "%s \xC2\xB7 %d", p->owner, p->track_count);
-			make_row(p->name, detail, p->image, false, i);
-			break;
-		}
+		case JOB_USER_PLAYLISTS:
 		case JOB_SEARCH_PLAYLISTS: {
-			// "Curator • 36". A row that gave no song count drops the number
-			// rather than printing a zero.
+			// Library cards already carry the full subtitle. Search rows may give a separate count.
 			const ytm_playlist_t *p = &result_playlists[i];
 			char count[32] = "";
 			if (p->track_count > 0) {
