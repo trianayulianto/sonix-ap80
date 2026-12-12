@@ -2313,6 +2313,34 @@ static void adopt_internal_settings(const char *card_config) {
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Touch-latency probe (task-05 workstream 1).
+//
+// Logging only, and off unless the config sets player/touch_latency_probe, so a
+// normal build reads one cached bool per frame and pays nothing else. It times
+// lv_timer_handler: the frame cost is what a scroll dropout is made of, and the
+// number that picks the refresh/read knob is this one measured on the device.
+// The knob is deliberately not changed here -- the measurement, not a guess,
+// decides it (the anti-goal this task set). Gestures and scroll feel are
+// untouched while the probe runs.
+// ---------------------------------------------------------------------------
+
+static uint64_t touch_latency_now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+// Cached after the first read: the main loop is the only caller and this is a
+// debug knob, so a change takes effect on the next start.
+static bool touch_latency_probe_on(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		cached = config_get_int("player", "touch_latency_probe", 0);
+	}
+	return cached != 0;
+}
+
 int main(int argc, char **argv) {
 	// Before anything at all -- before the signal guards, before the allocator
 	// is tuned, before a display is opened. thttpd runs this same binary as the
@@ -3036,14 +3064,29 @@ int main(int argc, char **argv) {
 	watchdog_start();
 
 	printf("Entering main event loop...\n");
+	uint64_t probe_worst_ms = 0, probe_sum_ms = 0, probe_frames = 0, probe_report_ms = 0;
 	while (running) {
 		ui_heartbeat++;
+		bool probe = touch_latency_probe_on();
+		uint64_t frame_begin = probe ? touch_latency_now_ms() : 0;
 		uint32_t time_till_next = lv_timer_handler();
-		{
-			static int marked;
-			if (marked < 2) {
-				marked++;
-				fprintf(stderr, "MARK frame %d\n", marked);
+		if (probe) {
+			uint64_t now = touch_latency_now_ms();
+			uint64_t spent = now - frame_begin;
+			if (spent > probe_worst_ms) {
+				probe_worst_ms = spent;
+			}
+			probe_sum_ms += spent;
+			probe_frames++;
+			if (probe_report_ms == 0) {
+				probe_report_ms = now + 1000;
+			}
+			if (now >= probe_report_ms) {
+				fprintf(stderr, "touch-latency: %llu frames/s, worst %llu ms, avg %llu ms\n",
+						(unsigned long long)probe_frames, (unsigned long long)probe_worst_ms,
+						(unsigned long long)(probe_sum_ms / probe_frames));
+				probe_worst_ms = probe_sum_ms = probe_frames = 0;
+				probe_report_ms = now + 1000;
 			}
 		}
 		power_keep_animations_paused();
