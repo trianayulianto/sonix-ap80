@@ -1,4 +1,5 @@
 #include "usb.h"
+#include "usb_pin.h"
 
 #include "src/system/device/adb.h"
 #include "src/system/device/power.h"
@@ -6,7 +7,6 @@
 
 #include <dirent.h>
 #include <errno.h>
-#include <sys/mman.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -614,19 +614,21 @@ static void composite_restore(void) {
 	fprintf(stderr, "usb: composite restore exit code %d\n", rc);
 }
 
-// True while something is mounted on sd_mount (paths resolved, because the
-// firmware reaches the card through symlinks and /proc/mounts lists the
-// canonical one).
-static bool mount_still_up(void) {
+// Never give the host a writable disk on the strength of a failed /proc
+// read. The firmware reaches the card through symlinks; mounts lists the
+// canonical path.
+enum mount_state { MOUNT_UNKNOWN, MOUNT_UP, MOUNT_DOWN };
+
+static enum mount_state card_mount_state(void) {
 	// realpath() takes a buffer of PATH_MAX: given less it may write past it.
 	char wanted[PATH_MAX];
 	if (!realpath(sd_mount, wanted)) {
-		return false;
+		return MOUNT_UNKNOWN;
 	}
 
 	FILE *f = fopen("/proc/mounts", "r");
 	if (!f) {
-		return false;
+		return MOUNT_UNKNOWN;
 	}
 
 	char device[256], point[256];
@@ -638,8 +640,9 @@ static bool mount_still_up(void) {
 		}
 	}
 
+	bool complete = feof(f) && !ferror(f);
 	fclose(f);
-	return found;
+	return found ? MOUNT_UP : complete ? MOUNT_DOWN : MOUNT_UNKNOWN;
 }
 
 // True when the host has ejected the medium: on a removable lun the "safely
@@ -691,91 +694,14 @@ static void storage_reattach_card(void) {
 	btlog_card_attach(sd_mount);
 }
 
-// The player runs from the card it hands to the PC.
-//
-// Its own program file, and every file it has mapped (fonts, pictures), are
-// on that card, and the kernel reads their pages back from it whenever memory
-// runs short and drops them. Once the card is unmounted and the PC writes to
-// it, a page read back comes from blocks that now hold something else -- the
-// program faults and ends, and the boot menu comes up over its last frame.
-//
-// So before the unmount every mapping of a file on the card is locked into
-// memory, and let go only when the card is back. Only those: locking the whole
-// process would pin every thread's stack and the heap as well, megabytes this
-// player does not have. When they cannot all be locked the card is not handed
-// over, which keeps the player running; the PC sees no card.
-#define PIN_MAX 96
-static struct {
-	void *start;
-	size_t len;
-} pinned[PIN_MAX];
-static int pinned_count;
-
-static void card_mappings_unpin(void) {
-	for (int i = 0; i < pinned_count; i++) {
-		munlock(pinned[i].start, pinned[i].len);
-	}
-	pinned_count = 0;
-}
-
-static bool card_mappings_pin(void) {
-	card_mappings_unpin();
-	FILE *maps = fopen("/proc/self/maps", "r");
-	if (!maps) {
-		return false;
-	}
-	size_t prefix = strlen(sd_mount);
-	char line[768];
-	bool ok = true;
-	size_t bytes = 0;
-	while (ok && fgets(line, sizeof(line), maps)) {
-		unsigned long from = 0, to = 0;
-		char perms[8] = "";
-		int path_at = 0;
-		if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &from, &to, perms, &path_at) < 3 || path_at <= 0) {
-			continue;
-		}
-		// A guard with no access is never read, and cannot be locked.
-		if (strncmp(perms, "---", 3) == 0) {
-			continue;
-		}
-		const char *path = line + path_at;
-		// The card as mounted, or as reached through the other name it has
-		// on these players (/mnt/sd_0 beside /data/mnt/sd_0).
-		const char *at = prefix ? strstr(path, sd_mount) : NULL;
-		if (!at && strstr(path, "/mnt/sd_0/")) {
-			at = path;
-		}
-		if (!at || to <= from) {
-			continue;
-		}
-		if (pinned_count >= PIN_MAX) {
-			ok = false;
-			break;
-		}
-		if (mlock((void *)from, to - from) != 0) {
-			fprintf(stderr, "usb: could not keep %.*s in memory: %s\n", (int)strcspn(path, "\n"), path,
-					strerror(errno));
-			ok = false;
-			break;
-		}
-		pinned[pinned_count].start = (void *)from;
-		pinned[pinned_count].len = to - from;
-		pinned_count++;
-		bytes += to - from;
-	}
-	fclose(maps);
-	if (!ok) {
-		card_mappings_unpin();
-		return false;
-	}
-	fprintf(stderr, "usb: %d mapping(s) from the card kept in memory (%zu KB)\n", pinned_count, bytes / 1024);
-	return true;
-}
+static void storage_restore(void);
 
 // Hands the card to the host. Ordering is what the stock player does: stop
 // touching the filesystem, unmount, then export the raw device.
 static void storage_export(void) {
+	if (dac_owns_usb || card_mount_state() != MOUNT_UP) {
+		return;
+	}
 	fprintf(stderr, "usb: host attached, exporting %s\n", sd_device);
 
 	// Said first, not last.
@@ -812,16 +738,17 @@ static void storage_export(void) {
 	playcount_flush(); // listening time not yet written to the statistics
 	library_close();
 	audiobookdb_close();
-	logging_suspend_for_usb();
-	btlog_card_release();
 
-	// Before the card goes: see card_mappings_pin().
-	if (!card_mappings_pin()) {
+	// The executable itself lives on this card. Keep the log on it through
+	// the memory check so a refused export leaves a diagnosis.
+	if (!usb_pin_card(sd_mount)) {
 		fprintf(stderr, "usb: the program could not be kept in memory; the card stays with the player\n");
 		storage_reattach_card();
 		storage_active = false;
 		return;
 	}
+	logging_suspend_for_usb();
+	btlog_card_release();
 
 	if (sysserver_available()) {
 		sysserver_umount(sd_mount);
@@ -839,7 +766,7 @@ static void storage_export(void) {
 	// The loop also gives up if DAC mode takes the controller meanwhile:
 	// carrying on would insert the medium into what is by then the audio
 	// gadget, and the card would appear on the PC in DAC mode.
-	for (int attempt = 0; attempt < 3 && mount_still_up() && !dac_owns_usb; attempt++) {
+	for (int attempt = 0; attempt < 3 && card_mount_state() == MOUNT_UP && !dac_owns_usb; attempt++) {
 		const char *flags = (attempt == 0) ? "" : (attempt == 1) ? "-f " : "-l ";
 		char cmd[512];
 		snprintf(cmd, sizeof(cmd), "umount %s%s", flags, sd_mount);
@@ -848,13 +775,15 @@ static void storage_export(void) {
 		(void)urc;
 		sleep(1);
 	}
-	if (dac_owns_usb) {
-		fprintf(stderr, "usb: DAC mode took the controller; export abandoned\n");
-		storage_active = false; // the supervisor is wanted again
+	if (card_mount_state() != MOUNT_DOWN) {
+		fprintf(stderr, "usb: could not confirm unmount of %s; export abandoned\n", sd_mount);
+		storage_restore();
 		return;
 	}
-	if (mount_still_up()) {
-		fprintf(stderr, "usb: could not unmount %s; exporting anyway (read-mostly card)\n", sd_mount);
+	if (dac_owns_usb) {
+		fprintf(stderr, "usb: DAC mode took the controller; export abandoned\n");
+		storage_restore();
+		return;
 	}
 
 	// With ADB holding the USB controller its gadget must carry the storage
@@ -869,6 +798,10 @@ static void storage_export(void) {
 		snprintf(cmd, sizeof(cmd), "echo %s > " STORAGE_GADGET "/functions/mass_storage.0/lun.0/file", sd_device);
 		int rc = system(cmd);
 		fprintf(stderr, "usb: medium inserted (%s), exit code %d\n", sd_device, rc);
+		if (rc != 0) {
+			storage_restore();
+			return;
+		}
 		export_mode = EXPORT_OWN_GADGET;
 
 		// And then the host is asked to look again. It enumerated a card reader
@@ -894,10 +827,11 @@ static void storage_export(void) {
 // back in place.
 static void storage_restore(void) {
 	fprintf(stderr, "usb: host detached, reclaiming %s\n", sd_device);
+	bool was_exported = export_mode != EXPORT_NONE;
 
 	if (export_mode == EXPORT_ADB_COMPOSITE) {
 		composite_restore();
-	} else {
+	} else if (export_mode == EXPORT_OWN_GADGET) {
 		// Take the medium out; the gadget stays bound (the PC now sees a card
 		// reader with no card, which is exactly the truth).
 		int rc = system("echo '' > " STORAGE_GADGET "/functions/mass_storage.0/lun.0/file");
@@ -909,21 +843,17 @@ static void storage_restore(void) {
 	//
 	// The kernel cached that filesystem's metadata before handing the raw
 	// device to the host; everything the PC wrote since is invisible through
-	// it. Usually there is nothing left mounted, because the export unmounted
-	// it -- but not always, since the export gives up after three attempts and
-	// exports anyway. The loop below would then find the mount point "already
-	// up" and leave it alone, and the player would carry on reading a directory
-	// that no longer describes the card.
+	// it. A mount re-established behind our back would fool the loop below.
 	//
 	// So: drop it first, then mount. Unmounting a mount point that reads fine
 	// costs a syscall; reading a card through a stale one costs the user their
 	// firmware update.
-	if (mount_still_up()) {
+	if (was_exported && card_mount_state() == MOUNT_UP) {
 		fprintf(stderr, "usb: dropping the pre-export mount before reading the card again\n");
 		if (sysserver_available()) {
 			sysserver_umount(sd_mount);
 		}
-		if (mount_still_up()) {
+		if (card_mount_state() == MOUNT_UP) {
 			char cmd[2 * sizeof(sd_mount) + 64];
 			snprintf(cmd, sizeof(cmd), "umount %s 2>/dev/null || umount -l %s", sd_mount, sd_mount);
 			int urc = system(cmd);
@@ -934,7 +864,7 @@ static void storage_restore(void) {
 	// Mount it back, and check rather than hope: a remount that fails silently
 	// leaves the player with no card until a reboot. Try the daemon, then the
 	// syscall, then busybox, until the mount point actually reads.
-	for (int attempt = 0; attempt < 6 && !mount_still_up(); attempt++) {
+	for (int attempt = 0; attempt < 6 && card_mount_state() != MOUNT_UP; attempt++) {
 		if (attempt) {
 			sleep(1);
 		}
@@ -954,15 +884,21 @@ static void storage_restore(void) {
 		int mrc = system(remount);
 		(void)mrc;
 	}
-	fprintf(stderr, "usb: card remounted on %s: %s\n", sd_mount, mount_still_up() ? "yes" : "NO");
+	bool mounted = card_mount_state() == MOUNT_UP;
+	fprintf(stderr, "usb: card remounted on %s: %s\n", sd_mount, mounted ? "yes" : "NO");
 
-	// The card is read from disk again from here on: the program's pages
-	// need not stay pinned any longer.
-	card_mappings_unpin();
-
+	usb_unpin_card();
+	if (!mounted) {
+		// Let the card supervisor retry. Never create the databases on the
+		// bare directory underneath the card.
+		storage_active = false;
+		return;
+	}
 	storage_reattach_card();
-
 	storage_active = false;
+	if (!was_exported) {
+		return;
+	}
 
 	// What the computer changed is looked for now, in the background.
 	library_card_returned(sd_mount);
@@ -1164,6 +1100,9 @@ static void *usb_thread(void *arg) {
 
 		locked_export();
 		exported = storage_active;
+		// A failed pin or unmount must not stop playback and reopen the
+		// databases every second. Try again on the next cable or owner.
+		await_unplug = !exported;
 	}
 
 	return NULL;

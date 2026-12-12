@@ -65,7 +65,7 @@ host_smoke_wait_window() {
 # own log; start the settling interval from that run's event loop, not X11.
 host_smoke_wait_home() {
 	local log=$1
-	wait_for "the simulator event loop in $log" 200 grep -Fqs 'MARK frame 2' "$log"
+	wait_for "the simulator event loop in $log" 200 grep -Fqs 'Entering main event loop...' "$log"
 	# The default splash intercepts taps for up to 1200 ms; the Home glide
 	# (260 ms) also parks the real tiles off-screen while it runs.
 	sleep 1.5

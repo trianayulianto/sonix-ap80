@@ -89,6 +89,7 @@
 #include "src/system/net/tls.h"
 #include "src/system/device/system.h"
 #include "src/system/device/usb.h"
+#include "src/system/device/usb_pin.h"
 #include "src/system/core/utils.h"
 #include "src/system/net/webcgi.h"
 #include "src/system/net/wifi.h"
@@ -707,6 +708,9 @@ static void lock_code_pages(void) {
 		}
 
 		if (mlock((void *)start, (size_t)(stop - start)) == 0) {
+			if (here >= start && here < stop) {
+				usb_pin_keep_code((void *)start, stop - start);
+			}
 			locked += stop - start;
 			regions++;
 		} else {
