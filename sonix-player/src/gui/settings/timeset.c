@@ -38,6 +38,8 @@ static lv_obj_t *roller_year;
 static lv_obj_t *roller_hour;
 static lv_obj_t *roller_minute;
 static lv_obj_t *roller_ampm; // only in the 12-hour format
+// The room inside a date or time card, for sizing the rollers to the panel.
+static int card_inner_width;
 static lv_obj_t *confirm_btn;
 static lv_obj_t *h24_switch;
 static lv_obj_t *tz_value;	// the label at the right of the "Time zone" row
@@ -218,12 +220,26 @@ static void show_hour24(int hour) {
 	}
 }
 
+// Hour and minute as wide as the time card allows: the full width with two
+// rollers, narrower once AM/PM takes a third place in the row.
+#define TIME_ROLLER_W 118
+#define AMPM_ROLLER_W 92
+#define COLON_W 12
+#define CARD_GAP 10
+static void size_time_rollers(bool h24) {
+	int room = card_inner_width - COLON_W - (h24 ? 2 : 3) * CARD_GAP - (h24 ? 0 : AMPM_ROLLER_W);
+	int width = room / 2 < TIME_ROLLER_W ? room / 2 : TIME_ROLLER_W;
+	lv_obj_set_width(roller_hour, width);
+	lv_obj_set_width(roller_minute, width);
+}
+
 static void apply_time_format(int hour24) {
 	if (!roller_hour) {
 		return;
 	}
 
 	bool h24 = clock_use_24h();
+	size_time_rollers(h24);
 	lv_roller_set_options(roller_hour, h24 ? hours_options : hours12_options, LV_ROLLER_MODE_NORMAL);
 	if (roller_ampm) {
 		if (h24) {
@@ -479,7 +495,7 @@ static lv_obj_t *make_card(lv_obj_t *parent) {
 	lv_obj_set_style_border_width(card, 0, 0);
 	lv_obj_set_style_shadow_width(card, 0, 0);
 	lv_obj_set_style_pad_all(card, 14, 0);
-	lv_obj_set_style_pad_gap(card, 10, 0);
+	lv_obj_set_style_pad_gap(card, CARD_GAP, 0);
 	lv_obj_set_scrollable(card, false);
 	lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
 	lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -1099,26 +1115,44 @@ void timeset_init(gui_config_t *cfg) {
 	// Date in one card, time in the next: five rollers side by side would be
 	// too narrow to hit on a 480 px panel, and the two boxed groups read as
 	// "the date" and "the time" at a glance.
+	//
+	// Sized to the card and not to the 480 px panel they were drawn for: at
+	// 360 px day, month and year at their full widths run past both edges.
+	// Day and year keep what their numbers need, the month takes the rest.
+	card_inner_width = cfg->screen_width - 2 * cfg->padding - 2 * 14;
+	int day_w = 86;
+	int year_w = 110;
+	int month_w = card_inner_width - 2 * CARD_GAP - day_w - year_w;
+	if (month_w < 184) {
+		day_w = 62;
+		year_w = 80;
+		month_w = card_inner_width - 2 * CARD_GAP - day_w - year_w;
+	}
+	if (month_w > 184) {
+		month_w = 184;
+	}
 	date_card = make_card(content);
-	roller_day = make_roller(date_card, days_options, 86);
-	roller_month = make_roller(date_card, MONTHS, 184);
-	roller_year = make_roller(date_card, years_options, 110);
+	roller_day = make_roller(date_card, days_options, day_w);
+	roller_month = make_roller(date_card, MONTHS, month_w);
+	roller_year = make_roller(date_card, years_options, year_w);
 
 	time_card = make_card(content);
-	roller_hour = make_roller(time_card, hours_options, 118);
+	roller_hour = make_roller(time_card, hours_options, TIME_ROLLER_W);
 
 	// The colon between the two, like every clock dialog.
 	lv_obj_t *colon = lv_label_create(time_card);
 	lv_label_set_text(colon, ":");
 	lv_obj_add_style(colon, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(colon, &font_ui_32, 0);
+	lv_obj_set_width(colon, COLON_W);
+	lv_obj_set_style_text_align(colon, LV_TEXT_ALIGN_CENTER, 0);
 
-	roller_minute = make_roller(time_card, minutes_options, 118);
+	roller_minute = make_roller(time_card, minutes_options, TIME_ROLLER_W);
 
 	// The third roller always exists and is merely hidden: building and
 	// destroying it on every format change would mean rebuilding its styling too
 	// and re-entering it in the list the theme repaints.
-	roller_ampm = make_roller(time_card, AMPM_OPTIONS, 92);
+	roller_ampm = make_roller(time_card, AMPM_OPTIONS, AMPM_ROLLER_W);
 	lv_obj_set_hidden(roller_ampm, true);
 
 	// Time zone, above "24 hour", because it decides what time the rollers above

@@ -1,5 +1,6 @@
 #include "lrclib.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,8 @@
 
 #ifndef LRCLIB_API
 #define LRCLIB_API "https://lrclib.net/api"
+// Fewer letters than this in a record is a test upload, not lyrics.
+#define LRCLIB_MIN_LETTERS 12
 #endif
 // A search can keep the connection quiet for well over ten seconds while
 // LRCLIB looks, and the TLS handshake on this CPU takes a few more.
@@ -87,6 +90,25 @@ static bool api_get(const char *url, int attempts, int timeout_secs, char **body
 	return false;
 }
 
+// Whether a record's words are words at all. LRCLIB takes submissions from
+// anyone and a fuzzy search turns up the odd test upload ("kmn", "...") for a
+// song it does not really have; those are no lyrics and are left out. The
+// [mm:ss.xx] time tags of synced lines do not count, only what is sung.
+static bool words_real(const char *text) {
+	int letters = 0;
+	bool in_tag = false;
+	for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+		if (*p == '[') {
+			in_tag = true;
+		} else if (*p == ']') {
+			in_tag = false;
+		} else if (!in_tag && (isalnum(*p) || *p >= 0x80)) {
+			letters++;
+		}
+	}
+	return letters >= LRCLIB_MIN_LETTERS;
+}
+
 // One search. Appends the records with words to *list; *instrumental notes one
 // that says the track has none.
 static lrclib_result_t search(const char *query, int attempts, int timeout_secs, lrclib_record_t **list, int *count, bool *instrumental) {
@@ -127,6 +149,11 @@ static lrclib_result_t search(const char *query, int attempts, int timeout_secs,
 				}
 				if (!r->text) {
 					*instrumental |= json_obj_bool(&doc, record, "instrumental", false);
+					continue;
+				}
+				if (!words_real(r->text)) {
+					free(r->text);
+					r->text = NULL;
 					continue;
 				}
 				json_obj_str(&doc, record, "trackName", r->track, sizeof(r->track));

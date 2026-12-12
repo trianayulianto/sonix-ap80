@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "src/gui/library/statspage.h"
 #include "src/gui/library/browser.h"
 #include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/settings/ccsettings.h"
@@ -643,6 +644,8 @@ void gui_init(gui_config_t *cfg) {
 	menustylepage_screen = lv_obj_create(NULL);
 	language_screen = lv_obj_create(NULL);
 	medialist_screen = lv_obj_create(NULL);
+	statspage_screen = lv_obj_create(NULL);
+	statslist_screen = lv_obj_create(NULL);
 	medialist_tracks_screen = lv_obj_create(NULL);
 	medialist_albums_screen = lv_obj_create(NULL);
 	audiobooks_screen = lv_obj_create(NULL);
@@ -768,6 +771,7 @@ void gui_init(gui_config_t *cfg) {
 	search_init(cfg); labels_settle();
 	medialist_init(cfg); labels_settle();
 	playlistpage_init(cfg); labels_settle();
+	statspage_init(cfg); labels_settle();
 	audiobookextras_init(cfg); labels_settle(); // the bookmarks and summary pages
 	audiobooks_init(cfg); labels_settle();
 	chapters_init(cfg); labels_settle();
@@ -805,6 +809,7 @@ void gui_init(gui_config_t *cfg) {
 		medialist_screen,  medialist_tracks_screen, medialist_albums_screen, audiobooks_screen, audiobooksettings_screen,
 		queue_screen,	  chapters_screen,		 details_screen,   audiobookcontrols_screen,
 		lyricsearch_screen, tagsearch_screen,
+		statspage_screen, statslist_screen,
 		wireless_screen,
 		wifisettings_screen,
 		btsettings_screen, btaudio_screen,	 airpodspage_screen, airplay_screen,   streaming_screen,

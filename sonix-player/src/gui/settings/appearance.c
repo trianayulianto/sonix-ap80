@@ -9,13 +9,13 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/settings/bootlogopage.h"
+#include "src/gui/shell/confirm.h"
 #include "src/gui/settings/menustylepage.h"
 #include "src/gui/settings/playerstylepage.h"
 #include "src/gui/settings/wallpaperpage.h"
 #include "src/gui/shell/corners.h"
 #include "src/gui/shell/iconpack.h"
 #include "src/gui/shell/motion.h"
-#include "src/gui/shell/fpsmeter.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/settings/lookpicker.h"
 #include "src/gui/shell/settingsrow.h"
@@ -289,6 +289,7 @@ static void apply_whole_skin(void) {
 		snprintf(skin, sizeof(skin), "%s", theme_skin_name(idx));
 		bool nothing = strcmp(skin, NOTHING_SKIN) == 0 || strcmp(skin, NOTHING_SKIN_LIGHT) == 0;
 		skin_asset(skin, have_iconpack, pack, sizeof(pack));
+		playerstylepage_follow_skin(skin);
 		if (nothing && have_font(NOTHING_FONT)) {
 			snprintf(font, sizeof(font), "%s", NOTHING_FONT);
 		} else {
@@ -334,6 +335,13 @@ typedef struct {
 	void (*set)(bool on);
 } skin_extra_t;
 
+static bool glass_extras_wanted(void) { return theme_glass_menu_wanted() || theme_glass_panel_wanted(); }
+
+static void glass_extras_set(bool on) {
+	theme_set_glass_menu(on);
+	theme_set_glass_panel(on);
+}
+
 static const skin_extra_t SKIN_EXTRAS[] = {
 	// Mosaic: its pages as large words and plain lines instead of tiles and cards.
 	{"Textov\xC3\xBD vzhled", "Text look", "Slova m\xC3\xADsto dla\xC5\xBE" "dic, \xC5\x99\xC3\xA1" "dky bez karet.",
@@ -342,19 +350,11 @@ static const skin_extra_t SKIN_EXTRAS[] = {
 	{"Te\xC4\x8Dkov\xC3\xA9 ovl\xC3\xA1" "dac\xC3\xAD centrum", "Dotted control centre",
 	 "Ikony, n\xC3\xA1zev a jas z te\xC4\x8D" "ek.", "Icons, title and brightness made of dots.",
 	 theme_nothing_dressed, theme_dot_panel_wanted, theme_set_dot_panel},
-	// Glass: the Now Playing page as a frosted card over the blurred sleeve.
-	{"Sklen\xC4\x9Bn\xC3\xBD p\xC5\x99" "ehr\xC3\xA1va\xC4\x8D", "Glass player",
-	 "Pr\xC5\xAFhledn\xC3\xA1 karta p\xC5\x99" "es rozmazan\xC3\xBD obal.", "A frosted card over the blurred cover.",
-	 theme_glass_dressed, theme_glass_player_wanted, theme_set_glass_player},
-	// Glass: the tiled pages as frosted tiles on a soft field of colour.
-	{"Sklen\xC4\x9Bn\xC3\xA9 menu", "Glass menu",
-	 "Pr\xC5\xAFhledn\xC3\xA9 dla\xC5\xBE" "dice na barevn\xC3\xA9m pozad\xC3\xAD.", "Frosted tiles on a field of colour.",
-	 theme_glass_dressed, theme_glass_menu_wanted, theme_set_glass_menu},
-	// Glass: the control centre (swipe down from the top) in frosted cards.
-	{"Sklen\xC4\x9Bn\xC3\xA9 ovl\xC3\xA1" "dac\xC3\xAD centrum", "Glass control centre",
-	 "Sklen\xC4\x9Bn\xC3\xA9 karty a svisl\xC3\xA9 posuvn\xC3\xADky jasu a hlasitosti.",
-	 "Frosted cards and tall brightness and volume sliders.", theme_glass_dressed, theme_glass_panel_wanted,
-	 theme_set_glass_panel},
+	// Glass: the tiled pages as frosted tiles on a soft field of colour, and the
+	// control centre (swipe down from the top) in frosted cards; one switch.
+	{"Sklen\xC4\x9Bn\xC3\xA9 menu a ovl\xC3\xA1" "dac\xC3\xAD centrum", "Glass menu and control centre",
+	 "Pr\xC5\xAFhledn\xC3\xA9 dla\xC5\xBE" "dice a sklen\xC4\x9Bn\xC3\xA9 ovl\xC3\xA1" "dac\xC3\xAD centrum.",
+	 "Frosted tiles and a frosted control centre.", theme_glass_dressed, glass_extras_wanted, glass_extras_set},
 };
 #define SKIN_EXTRA_COUNT ((int)(sizeof(SKIN_EXTRAS) / sizeof(SKIN_EXTRAS[0])))
 
@@ -362,39 +362,8 @@ static lv_obj_t *extra_card[SKIN_EXTRA_COUNT];
 static lv_obj_t *extra_toggle[SKIN_EXTRA_COUNT];
 static lv_obj_t *extra_note[SKIN_EXTRA_COUNT];
 
-static lv_obj_t *skinopts_screen;
-static lv_obj_t *skinopts_row; // on the Appearance page; only while the skin has any
-
-// Nothing's player: one of three, so pills and not switches.
-static lv_obj_t *nplayer_card, *nplayer_pill[3];
-
-static void nplayer_refresh(void) {
-	if (!nplayer_card) {
-		return;
-	}
-	lv_obj_set_hidden(nplayer_card, !(theme_nothing_dressed() && whole_skin_on()));
-	for (int i = 0; i < 3; i++) {
-		settingsrow_pill_active(nplayer_pill[i], theme_nothing_player() == i);
-	}
-}
-
-static void nplayer_cb(lv_event_t *e) {
-	if (switcher_back_drag_active()) {
-		return;
-	}
-	theme_set_nothing_player((int)(intptr_t)lv_event_get_user_data(e));
-	nplayer_refresh();
-}
 
 static void refresh_text_toggle(void) {
-	nplayer_refresh();
-	bool any = theme_nothing_dressed() && whole_skin_on();
-	for (int i = 0; i < SKIN_EXTRA_COUNT; i++) {
-		any = any || (SKIN_EXTRAS[i].offered() && whole_skin_on());
-	}
-	if (skinopts_row) {
-		lv_obj_set_hidden(skinopts_row, !any);
-	}
 	for (int i = 0; i < SKIN_EXTRA_COUNT; i++) {
 		if (!extra_toggle[i]) continue;
 		bool has = SKIN_EXTRAS[i].offered() && whole_skin_on();
@@ -438,6 +407,8 @@ static void whole_toggle_cb(lv_event_t *e) {
 		apply_whole_skin();
 		theme_batch_end();
 		toast_success(appearance_czech() ? "Cel\xC3\xBD skin: barvy, p\xC3\xADsmo a ikony" : "Whole skin: colours, font and icons");
+	} else {
+		playerstylepage_own_choice();
 	}
 	// Switched off, nothing above repaints, so the glass pages of the Glass
 	// skins are put on and taken off here.
@@ -452,12 +423,6 @@ static void whole_toggle_cb(lv_event_t *e) {
 
 
 static lv_obj_t *motion_toggle;
-static lv_obj_t *fps_toggle;
-
-static void fps_toggle_cb(lv_event_t *e) {
-	(void)e;
-	fpsmeter_set_enabled(lv_obj_has_state(fps_toggle, LV_STATE_CHECKED));
-}
 
 static void motion_toggle_cb(lv_event_t *e) {
 	(void)e;
@@ -745,6 +710,10 @@ static void refresh_theme_widgets(void) {
 static void theme_picked(void) {
 	if (whole_skin_on()) {
 		apply_whole_skin();
+		// Every theme stepped to brings its player along, a plain one the
+		// standard player.
+		int idx = theme_get_skin();
+		playerstylepage_follow_skin(idx >= 0 && theme_has_whole_look() ? theme_skin_name(idx) : "");
 		refresh_font_row();
 		refresh_iconpack_row();
 	}
@@ -840,6 +809,78 @@ static lv_obj_t *add_note(lv_obj_t *container, const char *text) {
 	return note;
 }
 
+static void refresh_splash_row(void);
+static void refresh_accent_buttons(void);
+static void refresh_theme_widgets(void);
+
+// The look of a player that has never been set up: Sonix's dark theme with its
+// own accent, font, icons and wallpaper, the skins' extras as they start, and
+// the two style pages as they start. Only what the Appearance pages hold is
+// written; every other setting, and every account, is left alone.
+static void reset_look_action(void *user) {
+	(void)user;
+	theme_batch_begin();
+	theme_set_dynamic_tint(false);
+	theme_set_accent(0);
+	theme_set_preset(0); // out of a skin, and off an accent chosen by hand
+	config_set("ui", "whole_skin", ""); // not chosen yet, as on a new player
+
+	bool wallpaper_moved = theme_get_wallpaper_path()[0] || theme_get_wallpaper_scale() != 100 ||
+						   theme_get_wallpaper_pan_x() != 0 || theme_get_wallpaper_pan_y() != 0;
+	theme_set_wallpaper_transform(100, 0, 0);
+	theme_set_wallpaper_opacity(30);
+	if (wallpaper_moved && !theme_set_wallpaper_file("", lv_display_get_horizontal_resolution(NULL),
+													 lv_display_get_vertical_resolution(NULL))) {
+		// No picture comes with the theme: none is shown, and the choice is
+		// forgotten all the same.
+		theme_apply_wallpaper_pixels(NULL, 0, 0, "");
+	}
+
+	if (fonts_get_custom()[0]) {
+		fonts_custom_count();
+		fonts_set_custom("");
+	}
+	if (iconpack_current()[0]) {
+		iconpack_count();
+		iconpack_set("");
+	}
+	fonts_set_large_text(false);
+	config_set_int("ui", "text_size", FONTS_TEXT_NORMAL);
+
+	theme_set_text_menu(false);
+	theme_set_dot_panel(false);
+	theme_set_nothing_player(THEME_NOTHING_BASIC);
+	theme_set_glass_menu(true);
+	theme_set_glass_panel(true);
+
+	menustylepage_reset_defaults();
+	playerstylepage_reset_defaults();
+
+	motion_set_enabled(true);
+	player_motion_refresh();
+	config_set_int("ui", "splash_style", 0);
+	config_set_bool("ui", "splash_random", true);
+	config_save();
+	theme_batch_end();
+
+	lv_obj_add_state(motion_toggle, LV_STATE_CHECKED);
+	refresh_theme_widgets();
+	refresh_font_row();
+	refresh_iconpack_row();
+	refresh_text_size_pills();
+	refresh_accent_buttons();
+	refresh_splash_row();
+	toast_success(tr("appearance_reset_done"));
+}
+
+static void reset_look_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	confirm_show("appearance_reset_confirm", "appearance_reset_note", "reset", reset_look_action, NULL);
+}
+
 // Four groups, each under its heading, in the order one sets a look up: the
 // theme and its colours, the letters and pictures, how the player and the menus
 // are built, and last the wallpaper and what shows while the player starts.
@@ -871,27 +912,16 @@ void appearance_init(gui_config_t *cfg) {
 	// One switch for the whole look: with it on, a theme brings its font and
 	// icons along (Nothing its own, Sonix the built-in ones).
 	settingsrow_toggle(container, cz ? "Cel\xC3\xBD skin" : "Whole skin", &whole_toggle, whole_toggle_cb);
-	// ...and under it one row to a page of its own with what the skin now on
-	// can do beyond that (the switches out of the way, on their page).
-	skinopts_screen = lv_obj_create(NULL);
-	lv_obj_t *opts = settingsrow_page(skinopts_screen, cfg, cz ? "Mo\xC5\xBEnosti skinu" : "Skin options");
-	for (int i = 0; i < SKIN_EXTRA_COUNT; i++) {
-		extra_card[i] = settingsrow_toggle(opts, cz ? SKIN_EXTRAS[i].name_cz : SKIN_EXTRAS[i].name_en, &extra_toggle[i], skin_extra_cb);
-		const char *note = cz ? SKIN_EXTRAS[i].note_cz : SKIN_EXTRAS[i].note_en;
-		extra_note[i] = note && note[0] ? add_note(opts, note) : NULL;
-	}
-	lv_obj_t *np_pills;
-	nplayer_card = settingsrow_pills(opts, cz ? "P\xC5\x99" "ehr\xC3\xA1va\xC4\x8D" : "Player", &np_pills);
-	nplayer_pill[0] = settingsrow_pill_text(np_pills, cz ? "Z\xC3\xA1kladn\xC3\xAD" : "Basic", THEME_NOTHING_BASIC, nplayer_cb);
-	nplayer_pill[1] = settingsrow_pill_text(np_pills, cz ? "Gramofon" : "Turntable", THEME_NOTHING_RECORD, nplayer_cb);
-	nplayer_pill[2] = settingsrow_pill_text(np_pills, cz ? "Kazeta" : "Cassette", THEME_NOTHING_CASSETTE, nplayer_cb);
-	theme_register_refresh(nplayer_refresh);
-	switcher_attach_back_gesture(skinopts_screen);
-	skinopts_row = settingsrow_add(container, cz ? "Mo\xC5\xBEnosti cel\xC3\xA9ho skinu" : "Whole skin options", NULL,
-								   switch_screen_cb, skinopts_screen);
 	refresh_nothing_toggle();
 	add_note(container, cz ? "Motiv zm\xC4\x9Bn\xC3\xAD i p\xC3\xADsmo a ikony, ne jen barvy."
 						   : "A theme also changes the font and icons, not just the colours.");
+	// What the skin now on brings beyond that: one switch, shown only for it.
+	for (int i = 0; i < SKIN_EXTRA_COUNT; i++) {
+		extra_card[i] = settingsrow_toggle(container, cz ? SKIN_EXTRAS[i].name_cz : SKIN_EXTRAS[i].name_en, &extra_toggle[i], skin_extra_cb);
+		const char *note = cz ? SKIN_EXTRAS[i].note_cz : SKIN_EXTRAS[i].note_en;
+		extra_note[i] = note && note[0] ? add_note(container, note) : NULL;
+	}
+	refresh_text_toggle();
 
 	// The accent colour, as a row of coloured circles with more of them a tap
 	// away, and any colour at all under them: hue and saturation (from
@@ -952,12 +982,6 @@ void appearance_init(gui_config_t *cfg) {
 	}
 	add_note(container, cz ? "Plynul\xC3\xA9 p\xC5\x99" "echody str\xC3\xA1nek a pohyb obalu."
 						   : "Smooth page transitions and cover motion.");
-	settingsrow_toggle(container, cz ? "Po\xC4\x8D\xC3\xADtadlo FPS" : "FPS counter", &fps_toggle, fps_toggle_cb);
-	if (fpsmeter_enabled()) {
-		lv_obj_add_state(fps_toggle, LV_STATE_CHECKED);
-	}
-	add_note(container, cz ? "Sn\xC3\xADmky za sekundu, vlevo dole."
-						   : "Frames per second, bottom left.");
 
 	// ---- Wallpaper and start -----------------------------------------------
 	settingsrow_heading(container, cz ? "Tapeta a spuštění" : "Wallpaper and start");
@@ -971,9 +995,22 @@ void appearance_init(gui_config_t *cfg) {
 	// the accent unless one of the user's own is chosen.
 	settingsrow_add(container, "bootlogo", NULL, switch_screen_cb, bootlogopage_screen);
 
+	// Last, the way back from any of the above.
+	settingsrow_action(container, "sound_reset_defaults", reset_look_cb, NULL);
+
 	refresh_accent_buttons();
 	refresh_text_size_pills();
 	theme_register_refresh(refresh_theme_widgets);
 	theme_register_refresh(refresh_text_size_pills);
 	theme_register_refresh(refresh_accent_buttons);
+
+	// Worn whole, a skin with a player of its own starts with it; with Whole
+	// skin off the player picked by hand stays.
+	int idx = theme_get_skin();
+	if (idx >= 0 && whole_skin_on() && theme_has_whole_look()) {
+		const char *skin = theme_skin_name(idx);
+		if (strncmp(skin, "Nothing", 7) == 0 || strncmp(skin, "Mosaic", 6) == 0 || skin_name_is_glass(skin)) {
+			playerstylepage_follow_skin(skin);
+		}
+	}
 }

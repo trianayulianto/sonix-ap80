@@ -14,6 +14,7 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Tidal and Qobuz** read the app keys from the original HiBy player on your own device; a subscription is still needed.
 - **Not yet confirmed on the AP80 Pro Max**: Bluetooth receiver mode, the SD card showing up on a computer over USB while Sonix runs, and the battery screen when the player is switched off. They are in the program, but have not been checked on this player yet. Reports are welcome.
 - **Only in this port**: YouTube Music, Navidrome / Subsonic, Audiobookshelf, Rockbox DSP effects, PEQdB targets for AutoEq, skins, fonts, icon packs and more. See the [README](README.md).
+- **Also only in this port** (since 2.1): listening statistics, Discover, star ratings with a Top rated playlist, the Cover player layout, and audiobooks from any album folder. They are described in the sections below.
 
 ---
 
@@ -47,13 +48,16 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Split artists and genres** - a track with "A & B" or "A feat. B" shows up under both names. You choose the symbols that split them, and you can add names that must never be split.
 - **Join albums** - tracks of the same album in the same folder become one album, even if the artists are different.
 - **Detect changes** - new tracks are added by themselves when the player starts, when the microSD goes back in, after USB or after Wi-Fi transfer. It can also pick up tracks you retagged.
+- **Check for new music** - pull down on the Music page, or use Settings > Music > Scan options, to run the same check right away. It asks first, adds the new tracks and takes out the deleted ones without scanning again, and says how many changed. The pull can be switched off on the same settings page.
 - **Alternative album view** - the album opens with its big cover on top, with title, artist, genre and year, and the tracks underneath.
 - **Album grid** - Albums, Artists, Album artists and Playlists, and the albums of an artist, a genre or a year, as a grid of covers, two, three or four to a line. An artist shows the cover of one of their albums, a playlist the cover of its first track.
 - **Tapping an artist, a genre or a year** can open its albums instead of its tracks.
 - **Show artist** under the title in the lists you choose.
-- **Quality badge** under the title: lossy, CD, Hi-Res or DSD.
+- **Audio quality** under the title, off by default: any of the quality icon, the format in the colour the LED lights for its sample rate, and details: bit depth and sample rate for a lossless file (24/96), the bitrate for a lossy one (320 kbps). Music > Library > Audio quality.
 - **Go to current track** - the lists open on what is playing.
 - **Favourites** and **Most played** - the player counts how many times you listen to every track.
+- **Star ratings** *(this port)* - rate a track from 1 to 5 stars from its menu. *Top rated* in Playlists lists the tracks with 4 or 5 stars, *All tracks* can be sorted by rating, and *Music > Library > Show ratings* puts the stars in the lists.
+- **Listening statistics** *(this port)* - the *Statistics* tile on the Music page shows listening time and plays per week, month, year and all time, a chart by day, a calendar of the year, and top artists, albums and tracks. It is all counted on the player.
 - **Selection** - long press a track, album or artist to select more, then add them all to the queue, to the favourites or to a playlist, or remove them from a playlist.
 - **Delete tracks** from the card, after asking (turn it on in the settings first).
 - **Playlists** - create, rename, reorder and delete. You can back them up to the card as `.m3u` files that other players can read, and import `.m3u` playlists back, even when some files were moved.
@@ -78,6 +82,7 @@ This is everything Sonix Player can do today. The list comes from the original S
 
 - The cover fills the top of the screen, with the same picture blurred behind the controls.
 - **Three layouts** - Standard, Waveform (the progress bar becomes the waveform of the track) and Alternative.
+- *(this port)* More players in *Settings > Music > Player style*: Square, Carousel, Glass, the Not a Thing turntable and cassette, Mosaic, and **Cover**, where the cover fills the whole screen (double tap plays or pauses, swipe up for a small control bar). With *Whole skin* on, a skin brings its own player.
 - **Cover colour** - the buttons and the bar take the main colour of the cover.
 - **Cover Flow** - swipe up from the bottom edge of the Music page to flip through your albums.
 - **Queue**, **Details** (format, bitrate, size, ReplayGain and more) and **Show album** from the menu.
@@ -125,6 +130,8 @@ This is everything Sonix Player can do today. The list comes from the original S
 
 - **Last.fm** - scrobbles to Last.fm with your own API key, typed on the player (a guide with a QR code shows how to get one) or put in `streaming-keys.ini` on the card.
   > The original Sonix Player for the R1 and R3 Pro II ships with Last.fm switched off; this port has it on.
+- **Discover** *(this port)* - artists you do not have yet, picked from the artists you play most, or artists like the one playing. Tap one to play it on YouTube Music. No account needed.
+  > To find similar artists, Discover sends the names of up to 8 of your most played artists (or the artist playing) to Deezer's public catalogue, `api.deezer.com`. The artist pictures come from Deezer's servers too. Nothing else is sent, and only when you open Discover.
 
 ## Podcasts
 
@@ -144,10 +151,13 @@ This is everything Sonix Player can do today. The list comes from the original S
 ## Audiobooks
 
 > Audiobooks go in the `Audiobooks` folder, in any subfolder. `Audiobooks/Author/Series/...` is used for the author and the series when the tags don't say.
+>
+> *(this port)* The folder is created if it is missing. An album folder anywhere else on the card can be listed as a book too: select albums and tap the book button, or choose *Album as audiobook* in a track's menu. Such albums then show only under Audiobooks (*Hide books from Music*).
 
 - **Library, Series, Authors and Continue**, each sortable. Continue shows the books you started, with the finished ones one tap away.
 - **A book can be one file or a whole folder** - an `.m4b`, an `.mp3` or any other file with chapters, or a folder of files (with `CD 1`, `Disc 2` subfolders too).
 - **Chapters** are read from the file, and the position is remembered for every book.
+- *(this port)* A **chapter line** in every player ("Chapter 3/12", tap for the list) with previous and next chapter buttons. Holding the on-screen arrows, or the player's side buttons, changes chapter.
 - **Speed** from 0.5x to 2.0x without changing the pitch.
 - **Skip buttons** - choose how far back and forward they jump: 10, 30 or 60 seconds. The same sizes are used when a physical skip button is held, or when the wired headset's hold code seeks.
 - **Rewind after pause** by a few seconds, so you don't lose the thread.
@@ -200,7 +210,7 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Skip buttons** - choose **Track change** (a short press changes track, holding seeks) or **Seek** (a short press seeks, holding repeats; on the R1, holding play rewinds). **Seek step** sets the music jump to 10, 30 or 60 seconds; books and podcasts use their own skip sizes.
 - **In-line remote** - on wired headphones: one click play/pause, two clicks next chapter or track, three clicks previous, hold rewind, click then hold fast-forward. USB-C headphones with buttons work too.
 - **Lock the buttons** with the screen off: volume down + power. The power button and the remote always work.
-- **Keyboard** - eleven layouts (English, Italian, German, Spanish, French, Dutch, Polish, Brazilian Portuguese, Czech, Russian, Japanese), as a full keyboard or as a phone keypad (T9). Japanese types romaji as hiragana or katakana, has a ten-key kana pad (tap a key again, or flick it, for the next kana of its row) and offers kanji candidates for the hiragana before the caret.
+- **Keyboard** - twelve layouts (English, Italian, German, Spanish, French, Dutch, Polish, Brazilian Portuguese, Czech, Norwegian, Russian, Japanese), as a full keyboard or as a phone keypad (T9). Japanese types romaji as hiragana or katakana, has a ten-key kana pad (tap a key again, or flick it, for the next kana of its row) and offers kanji candidates for the hiragana before the caret.
 - **Screenshots** - turn them on in Settings > Buttons, then press volume up + power, or hold previous + next together, to save the screen to the card. Only while the screen is on.
 
 ## Screen and appearance

@@ -7,6 +7,7 @@
 #include "src/gui/library/browser.h"
 #include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/shell/gridpage.h"
 #include "src/gui/shell/animpark.h"
 #include "src/gui/shell/gui.h"
 #include "src/gui/shell/icons.h"
@@ -20,6 +21,7 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/topbar.h"
+#include "src/system/core/config.h"
 #include "src/gui/nowplaying/trackmenu.h"
 
 // Diameter of the round back button. Small enough to stay out of the way of
@@ -686,7 +688,7 @@ void back_btn_cb(lv_event_t *e) {
 
 void switch_screen_cb(lv_event_t *e) {
 	// A swipe that started on this button is a swipe, not a tap.
-	if (player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active()) {
+	if (player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active() || gridpage_pull_active()) {
 		return;
 	}
 
@@ -699,10 +701,33 @@ void switch_screen_cb(lv_event_t *e) {
 // loaded, and the artwork backdrop is always the dark treatment, so there it
 // must be light regardless of the theme. Both halves of that condition are
 // tracked, because either can change while the other holds.
+// The chevron can be left out of the player's picture while the button under
+// it keeps working: a tap in the corner still closes the player.
+static int chevron_invisible_in_player = -1; // -1: not read from the config yet
+
+bool back_btn_invisible_in_player(void) {
+	if (chevron_invisible_in_player < 0) {
+		chevron_invisible_in_player = config_get_bool("screen", "player_hide_back", false) ? 1 : 0;
+	}
+	return chevron_invisible_in_player != 0;
+}
+
+void back_btn_invisible_in_player_set(bool invisible) {
+	if (back_btn_invisible_in_player() == invisible) {
+		return;
+	}
+	chevron_invisible_in_player = invisible ? 1 : 0;
+	config_set_bool("screen", "player_hide_back", invisible);
+	config_save();
+	chevron_apply_color();
+}
+
 static void chevron_apply_color(void) {
 	if (!back_btn_icon) {
 		return;
 	}
+	lv_obj_set_style_opa(back_btn_icon, chevron_in_player && back_btn_invisible_in_player() ? LV_OPA_TRANSP : LV_OPA_COVER,
+						 0);
 	if (chevron_in_player && chevron_over_cover) {
 		lv_obj_set_style_image_recolor(back_btn_icon, lv_color_white(), 0);
 		lv_obj_set_style_image_recolor_opa(back_btn_icon, LV_OPA_COVER, 0);

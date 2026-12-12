@@ -8,6 +8,7 @@
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/settings/processespage.h"
+#include "src/gui/shell/fpsmeter.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
@@ -29,6 +30,7 @@ static lv_obj_t *log_path_label;
 static lv_obj_t *bt_log_switch;
 static lv_obj_t *bt_log_name_label;
 static lv_obj_t *bt_log_path_label;
+static lv_obj_t *fps_switch;
 static lv_timer_t *adb_poll_timer;
 
 // Turning ADB on or off happens on its own thread and takes a second or two:
@@ -242,6 +244,11 @@ static void screen_unloaded_cb(lv_event_t *e) {
 	lv_timer_pause(adb_poll_timer);
 }
 
+static void fps_toggled_cb(lv_event_t *e) {
+	(void)e;
+	fpsmeter_set_enabled(lv_obj_has_state(fps_switch, LV_STATE_CHECKED));
+}
+
 void devoptions_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(devoptions_screen, cfg, "developer_options");
 
@@ -274,6 +281,13 @@ void devoptions_init(gui_config_t *cfg) {
 	bt_log_name_label = lv_obj_get_child(bt_card, 0);
 	bt_log_path_label = add_path_label(bt_card);
 	add_note(container, "devoptions_bluetooth_log_note");
+
+	// Frames per second in the bottom left corner, for judging how a page moves.
+	settingsrow_toggle(container, "devoptions_fps_counter", &fps_switch, fps_toggled_cb);
+	if (fpsmeter_enabled()) {
+		lv_obj_add_state(fps_switch, LV_STATE_CHECKED);
+	}
+	add_note(container, "devoptions_fps_counter_note");
 
 	// Opens the page showing RAM and running processes. A navigation row with a
 	// chevron, like the developer options entry on the previous page.

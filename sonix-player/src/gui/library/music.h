@@ -24,6 +24,7 @@ typedef enum {
 	MUSIC_TILE_MOST_PLAYED,
 	MUSIC_TILE_PLAYLISTS,
 	MUSIC_TILE_BROWSE,
+	MUSIC_TILE_STATS,
 	MUSIC_TILE_COUNT,
 } music_tile_t;
 
@@ -48,5 +49,11 @@ const lv_image_dsc_t *music_tile_icon(music_tile_t tile);
 
 // The page's tiles made again from the saved order.
 void music_rebuild_tiles(void);
+
+// Whether pulling down on the tiles checks for new music
+// (libraryscan_check_now). Remembered in [music] pull_to_check, off unless
+// switched on.
+bool music_pull_to_check(void);
+void music_set_pull_to_check(bool on);
 
 #endif /* MUSIC_H */

@@ -29,8 +29,11 @@
 // listened to; the Audiobookshelf book-detail screen takes 108; the
 // playlists' grid takes 109..120; and the rows a grid of three or four columns
 // adds past the first dozen take 121..136 on the name lists and 137..152 on one
-// artist's records -- so the pools never trample each other's requests.
-#define COVERLOADER_SLOTS 153
+// artist's records; the listening statistics take 153..164 for their rows --
+// so the pools never trample each other's requests.
+#define COVERLOADER_STATS_BASE 153
+#define COVERLOADER_STATS_COUNT 12
+#define COVERLOADER_SLOTS 165
 #define COVERLOADER_PLAYLISTS_BASE 109
 #define COVERLOADER_PLAYLISTS_COUNT 12
 #define COVERLOADER_SEARCH_BASE 36

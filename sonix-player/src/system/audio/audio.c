@@ -864,6 +864,12 @@ static int pcm_forced_buffer_ms;
 // than one tick of the timer that advances the queue.
 #define GAPLESS_HOLD_MS 600
 
+// The same, for a held stream kept fed with silence (gapless_keep_fed): it
+// cannot run dry, so the next track is given time to come even when the
+// interface is busy. The check comes round every HOLD_FEED_SLICE_MS.
+#define GAPLESS_FED_HOLD_MS 3000
+#define HOLD_FEED_SLICE_MS 40
+
 // How long a file that is still downloading is waited on before it is declared
 // unreadable. Six seconds in half-second steps: long enough for a slow network
 // to deliver the header, short enough not to look like a freeze -- and the
@@ -906,6 +912,43 @@ static int held_route;
 // When the PCM was taken into hold, so the log says how long the next track
 // took to arrive: the margin gapless works within is the queue held at the end.
 static long held_since_ms;
+// Set when the held PCM was kept across a track switch rather than at the end
+// of a track: what it still has queued is silence. Under held_lock.
+static bool held_after_switch;
+
+static bool pcm_is_bluetooth(snd_pcm_t *pcm);
+
+// Writes `frames` of silence to a PCM with room for them. Zero is silence in
+// every signed format these PCMs are opened in. Returns the frames written.
+static snd_pcm_uframes_t pcm_write_zeros(snd_pcm_t *pcm, snd_pcm_uframes_t frames) {
+	static char zeros[16384];
+	ssize_t frame_bytes = snd_pcm_frames_to_bytes(pcm, 1);
+	if (frame_bytes <= 0 || (size_t)frame_bytes > sizeof(zeros)) {
+		return 0;
+	}
+	snd_pcm_uframes_t block = sizeof(zeros) / (size_t)frame_bytes;
+	snd_pcm_uframes_t done = 0;
+	while (done < frames) {
+		snd_pcm_uframes_t n = frames - done < block ? frames - done : block;
+		snd_pcm_sframes_t w = snd_pcm_writei(pcm, zeros, n);
+		if (w <= 0) {
+			break;
+		}
+		done += (snd_pcm_uframes_t)w;
+	}
+	return done;
+}
+
+// The rate a PCM was opened at, 0 when it cannot say.
+static unsigned int pcm_rate(snd_pcm_t *pcm) {
+	unsigned int rate = 0;
+	snd_pcm_hw_params_t *hw;
+	snd_pcm_hw_params_alloca(&hw);
+	if (snd_pcm_hw_params_current(pcm, hw) < 0 || snd_pcm_hw_params_get_rate(hw, &rate, NULL) < 0) {
+		return 0;
+	}
+	return rate;
+}
 
 void audio_set_gapless(bool enabled) {
 	gapless_enabled = enabled;
@@ -1060,6 +1103,9 @@ static void gapless_release(void) {
 	pthread_mutex_lock(&held_lock);
 	snd_pcm_t *pcm = held_pcm;
 	held_pcm = NULL;
+	// A stream held across a skip carries silence, not a tail worth hearing.
+	bool drop = held_after_switch;
+	held_after_switch = false;
 	pthread_mutex_unlock(&held_lock);
 
 	if (!pcm) {
@@ -1072,7 +1118,11 @@ static void gapless_release(void) {
 	// Drain rather than drop: what is in there is the real tail of the track
 	// that just ended, and it has to be heard. With a deadline, because a
 	// handle that will never drain must not take the thread with it.
-	pcm_drain_bounded(pcm);
+	if (drop) {
+		snd_pcm_drop(pcm);
+	} else {
+		pcm_drain_bounded(pcm);
+	}
 	snd_pcm_close(pcm);
 	pcm_device_open = false;
 }
@@ -1083,6 +1133,49 @@ static bool gapless_holding(void) {
 	bool held = held_pcm != NULL;
 	pthread_mutex_unlock(&held_lock);
 	return held;
+}
+
+// A held stream is never let run dry.
+//
+// The next track arrives through the interface and its decoder has to open
+// the file first, and all that time the held stream plays out what it has
+// queued: at most one buffer, a third of a second at 96 kHz. When the queue
+// runs out first the card stops on an underrun, the next track's first write
+// restarts it, and on a DAC that mutes at every start (the ES9219) the opening
+// of the track stutters and fades in. So while the stream is held and its
+// queue runs low it is topped up with silence: a late next track begins after
+// a moment of silence instead of after a stop and a restart.
+//
+// Playback thread only. Never over Bluetooth, whose hold has rules of its own
+// (bt_hold_usable). True when the held stream is one this keeps fed.
+#define HOLD_FEED_LOW_MS 150
+#define HOLD_FEED_TOP_MS 300
+
+static bool gapless_keep_fed(void) {
+	pthread_mutex_lock(&held_lock);
+	snd_pcm_t *pcm = held_pcm;
+	bool fed = false;
+	if (pcm && !pcm_is_bluetooth(pcm) && snd_pcm_state(pcm) == SND_PCM_STATE_RUNNING) {
+		unsigned int rate = pcm_rate(pcm);
+		snd_pcm_sframes_t queued = 0;
+		snd_pcm_sframes_t avail = snd_pcm_avail_update(pcm);
+		if (rate > 0 && avail > 0 && snd_pcm_delay(pcm, &queued) == 0) {
+			fed = true;
+			snd_pcm_sframes_t low = (snd_pcm_sframes_t)(rate * HOLD_FEED_LOW_MS / 1000);
+			snd_pcm_sframes_t top = (snd_pcm_sframes_t)(rate * HOLD_FEED_TOP_MS / 1000);
+			if (queued < low) {
+				snd_pcm_sframes_t want = top - (queued > 0 ? queued : 0);
+				if (want > avail) {
+					want = avail;
+				}
+				if (want > 0) {
+					pcm_write_zeros(pcm, (snd_pcm_uframes_t)want);
+				}
+			}
+		}
+	}
+	pthread_mutex_unlock(&held_lock);
+	return fed;
 }
 
 // The track ended on its own and the format can be reused, so keep the PCM.
@@ -1165,6 +1258,8 @@ static snd_pcm_t *gapless_take(int channels, int rate, int bits, snd_pcm_uframes
 	pthread_mutex_lock(&held_lock);
 	snd_pcm_t *pcm = held_pcm;
 	held_pcm = NULL;
+	bool after_switch = held_after_switch;
+	held_after_switch = false;
 	pthread_mutex_unlock(&held_lock);
 	if (!pcm) {
 		return NULL;
@@ -1174,6 +1269,7 @@ static snd_pcm_t *gapless_take(int channels, int rate, int bits, snd_pcm_uframes
 				log_ms());
 		pthread_mutex_lock(&held_lock);
 		held_pcm = pcm;
+		held_after_switch = after_switch;
 		pthread_mutex_unlock(&held_lock);
 		gapless_release();
 		return NULL;
@@ -2392,6 +2488,116 @@ static int pcm_wait_or_wake(snd_pcm_t *pcm, int timeout_ms) {
 	return (revents & POLLOUT) ? 1 : 0;
 }
 
+// Whether a stream left for another track stays running (see the end of
+// play_decoded_file): the built-in DAC of a player whose converter mutes at
+// every start. "audio"/"keep_running_on_skip" overrides it, 0 or 1.
+static bool pcm_keeps_running_on_switch(snd_pcm_t *pcm) {
+	const char *name = snd_pcm_name(pcm);
+	if (!name || strcmp(name, AUDIO_DEFAULT_PCM) != 0 || snd_pcm_state(pcm) != SND_PCM_STATE_RUNNING) {
+		return false;
+	}
+	return config_get_int("audio", "keep_running_on_skip", alsa_board_is_es9219() ? 1 : 0) != 0;
+}
+
+// The most of the old track that may still be heard after a switch: what the
+// hardware has already taken and cannot be given back.
+#define SWITCH_LEFTOVER_MAX_MS 120
+
+// Takes back what is queued and not yet played. False when the card cannot
+// give enough of it back, and the stream has to be dropped instead.
+static bool pcm_take_back_queue(snd_pcm_t *pcm) {
+	unsigned int rate = pcm_rate(pcm);
+	if (rate == 0) {
+		return false;
+	}
+	snd_pcm_sframes_t back = snd_pcm_rewindable(pcm);
+	if (back > 0) {
+		snd_pcm_rewind(pcm, (snd_pcm_uframes_t)back);
+	}
+	snd_pcm_sframes_t left = 0;
+	if (snd_pcm_delay(pcm, &left) < 0 || snd_pcm_state(pcm) != SND_PCM_STATE_RUNNING) {
+		return false;
+	}
+	bool ok = left <= (snd_pcm_sframes_t)(rate * SWITCH_LEFTOVER_MAX_MS / 1000);
+	fprintf(stderr, "audio[%ld]: switch: took back %ld frames, %ld left queued%s\n", log_ms(), (long)back, (long)left,
+			ok ? ", stream kept running" : ", dropping it");
+	return ok;
+}
+
+// Silence ahead of the first sound of every stream that starts from empty on
+// the built-in DAC.
+//
+// The AP80's ES9219 driver mutes the converter whenever a stream stops and
+// unmutes it from a delayed work item ten ticks after the next one starts, and
+// the converter then ramps its volume back up from mute and has to lock onto
+// the new clock after a change of rate. The samples that arrive meanwhile are
+// played into a muted or still-rising output: the first fraction of a second of
+// the track is lost, and a quiet opening can come out ragged. Every track that
+// does not continue a held stream starts this way -- a tap in a list, a skip, a
+// shuffle that changes rate from one track to the next, gapless off -- and so
+// do a seek and an unpause, which drop the stream and start it again.
+//
+// So that time is filled with silence instead of music. The track starts that
+// much later, and none of it goes missing.
+//
+// "audio"/"start_silence_ms" sets it on any player; 0 turns it off.
+#define START_SILENCE_ES9219_MS 500
+#define START_SILENCE_MAX_MS 2000
+
+static int start_silence_ms(void) {
+	int ms = (int)config_get_int("audio", "start_silence_ms", alsa_board_is_es9219() ? START_SILENCE_ES9219_MS : 0);
+	if (ms < 0) {
+		return 0;
+	}
+	return ms > START_SILENCE_MAX_MS ? START_SILENCE_MAX_MS : ms;
+}
+
+// Writes the lead-in to `pcm` when it is the built-in DAC, PREPARED and empty.
+// Never on Bluetooth or a USB DAC, whose start is not this codec's, and never
+// under DoP: zero words are not DSD silence, and the marker the DAC locks on
+// would be missing from them.
+//
+// The stream starts on a full buffer (see open_pcm_device_now), so the
+// lead-in is kept a period short of it: these writes go into a stream that is
+// not running and return at once, and the music that follows is what starts it.
+static void pcm_write_start_silence(snd_pcm_t *pcm) {
+	if (!pcm || snd_pcm_state(pcm) != SND_PCM_STATE_PREPARED) {
+		return;
+	}
+	const char *name = snd_pcm_name(pcm);
+	if (!name || strcmp(name, AUDIO_DEFAULT_PCM) != 0 || get_dac_dop()) {
+		return;
+	}
+	int ms = start_silence_ms();
+	if (ms <= 0) {
+		return;
+	}
+
+	snd_pcm_uframes_t buffer = 0, period = 0;
+	if (snd_pcm_get_params(pcm, &buffer, &period) < 0 || buffer == 0 || period >= buffer) {
+		return;
+	}
+	// Something already queued: this is not the start of the stream.
+	snd_pcm_sframes_t avail = snd_pcm_avail(pcm);
+	if (avail < 0 || (snd_pcm_uframes_t)avail < buffer) {
+		return;
+	}
+	unsigned int rate = pcm_rate(pcm);
+	if (rate == 0) {
+		return;
+	}
+
+	snd_pcm_uframes_t want = (snd_pcm_uframes_t)((uint64_t)rate * (uint64_t)ms / 1000u);
+	if (want > buffer - period) {
+		want = buffer - period;
+	}
+	snd_pcm_uframes_t done = pcm_write_zeros(pcm, want);
+	if (done > 0) {
+		fprintf(stderr, "audio[%ld]: %lu ms of silence ahead of the stream while the DAC unmutes\n", log_ms(),
+				(unsigned long)(done * 1000u / rate));
+	}
+}
+
 static snd_pcm_sframes_t pcm_write_recover(snd_pcm_t **pcm, const void *buf, snd_pcm_uframes_t frames, int channels,
 										   int rate, int bits, snd_pcm_uframes_t *period) {
 	for (int attempt = 0; attempt < 8; attempt++) {
@@ -2428,6 +2634,10 @@ static snd_pcm_sframes_t pcm_write_recover(snd_pcm_t **pcm, const void *buf, snd
 					room = true; // ready (1) or error (<0): the writei will say which
 				}
 			}
+		}
+
+		if (room && !pcm_is_bluetooth(*pcm)) {
+			pcm_write_start_silence(*pcm);
 		}
 
 		snd_pcm_sframes_t written;
@@ -3218,12 +3428,17 @@ static int bluetooth_decimation(int sample_rate, int channels, int out_bits, boo
 }
 
 static void play_decoded_file(const char *filepath, decode_format_t format) {
+	// A held stream is still playing while the file opens: top it up first.
+	gapless_keep_fed();
 	decoder_t *dec = decoder_open(filepath, format);
 	if (!dec) {
 		// A busy card (a cover decoding, the library scanning) can make the
 		// first open fail transiently; one more try costs nothing and saves
 		// the track.
-		usleep(200 * 1000);
+		for (int slept = 0; slept < 200; slept += HOLD_FEED_SLICE_MS) {
+			gapless_keep_fed();
+			usleep(HOLD_FEED_SLICE_MS * 1000);
+		}
 		dec = decoder_open(filepath, format);
 	}
 
@@ -3248,7 +3463,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			fprintf(stderr, "audio[%ld]: '%s' is still downloading, waiting instead of giving up\n", log_ms(),
 					filepath);
 		}
-		usleep(DECODER_GROW_RETRY_MS * 1000);
+		for (int slept = 0; slept < DECODER_GROW_RETRY_MS; slept += HOLD_FEED_SLICE_MS) {
+			gapless_keep_fed();
+			usleep(HOLD_FEED_SLICE_MS * 1000);
+		}
 		dec = decoder_open(filepath, format);
 	}
 
@@ -4051,6 +4269,26 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		pcm_handle = NULL;
 	}
 
+	// Switched to another track mid-way: on a DAC that mutes at every start,
+	// the stream is kept running for it instead of being stopped. What it has
+	// queued of this track is taken back, and the hold keeps it fed with
+	// silence until the next track takes it over (or closes it, on a change
+	// of format).
+	if (pcm_handle && !played_to_the_end && !is_paused && !passthrough && pcm_keeps_running_on_switch(pcm_handle)) {
+		pthread_mutex_lock(&audio_mutex);
+		bool switching = play_request;
+		pthread_mutex_unlock(&audio_mutex);
+		if (switching && pcm_take_back_queue(pcm_handle)) {
+			gapless_hold(pcm_handle, channels, out_rate, out_bits, period_size);
+			pthread_mutex_lock(&held_lock);
+			held_after_switch = true;
+			pthread_mutex_unlock(&held_lock);
+			gapless_keep_fed();
+			pcm_handle = NULL;
+			keep_open = true;
+		}
+	}
+
 	if (pcm_handle) {
 		bool was_paused = is_paused;
 		// Asked before the close, because afterwards there is no handle to ask.
@@ -4204,21 +4442,33 @@ static void *playback_thread_func(void *arg) {
 			}
 
 			// With a PCM held open (gapless) the wait is bounded: if the next
-			// track does not arrive soon, what the card has queued runs out and
-			// the PCM must be closed instead of sitting there holding the DAC.
-			struct timespec until;
-			clock_gettime(CLOCK_REALTIME, &until);
-			until.tv_nsec += (long)GAPLESS_HOLD_MS * 1000000L;
-			until.tv_sec += until.tv_nsec / 1000000000L;
-			until.tv_nsec %= 1000000000L;
-
-			if (pthread_cond_timedwait(&audio_cond, &audio_mutex, &until) == ETIMEDOUT) {
+			// track does not arrive soon, the PCM must be closed instead of
+			// sitting there holding the DAC. A stream that is kept fed with
+			// silence (gapless_keep_fed) can wait longer, since it cannot run
+			// dry meanwhile; one that is not is closed before its queue is out.
+			// The wait is cut into short slices so the feeding keeps up.
+			pthread_mutex_unlock(&audio_mutex);
+			bool fed = gapless_keep_fed();
+			pthread_mutex_lock(&audio_mutex);
+			if (play_request || stop_thread || hold_flush_request) {
+				continue;
+			}
+			long limit = fed ? GAPLESS_FED_HOLD_MS : GAPLESS_HOLD_MS;
+			if (log_ms() - held_since_ms >= limit) {
 				// Outside the lock: closing a PCM can mean waiting for the
 				// card to finish, and the interface must not queue behind that.
 				pthread_mutex_unlock(&audio_mutex);
 				gapless_release();
 				pthread_mutex_lock(&audio_mutex);
+				continue;
 			}
+			long slice = fed ? HOLD_FEED_SLICE_MS : limit - (log_ms() - held_since_ms);
+			struct timespec until;
+			clock_gettime(CLOCK_REALTIME, &until);
+			until.tv_nsec += slice * 1000000L;
+			until.tv_sec += until.tv_nsec / 1000000000L;
+			until.tv_nsec %= 1000000000L;
+			pthread_cond_timedwait(&audio_cond, &audio_mutex, &until);
 		}
 		if (stop_thread) {
 			pthread_mutex_unlock(&audio_mutex);

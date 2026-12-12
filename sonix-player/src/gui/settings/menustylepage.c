@@ -125,6 +125,38 @@ static void rounded_corners_cb(lv_event_t *e) {
 	corners_set_enabled(lv_obj_has_state(rounded_corners_toggle, LV_STATE_CHECKED));
 }
 
+static void set_checked(lv_obj_t *toggle, bool on) {
+	if (toggle) {
+		lv_obj_set_state(toggle, LV_STATE_CHECKED, on);
+	}
+}
+
+// Every choice of this page as it is on a player that has never been set up.
+void menustylepage_reset_defaults(void) {
+	theme_set_card_surface(THEME_CARD_TRANSLUCENT);
+	theme_set_card_radius(12);
+	theme_set_border_style(THEME_BORDER_SUBTLE);
+	theme_set_mono_grid_icons(false);
+	topbar_set_transparent(false);
+	config_set_int("screen", "clock_pos", TOPBAR_CLOCK_CENTER);
+	topbar_set_clock_position(TOPBAR_CLOCK_CENTER);
+	config_set_int("screen", "battery_percent", 1);
+	topbar_set_battery_percent(true);
+	config_set_int("screen", "statusbar_always", 0);
+	player_set_statusbar_always(false);
+	corners_set_enabled(false);
+	config_save();
+
+	set_checked(mono_icons_toggle, false);
+	set_checked(topbar_transp_toggle, false);
+	set_checked(battery_percent_toggle, true);
+	set_checked(statusbar_always_toggle, false);
+	set_checked(rounded_corners_toggle, false);
+	if (surface_pill[0]) {
+		refresh_pills();
+	}
+}
+
 void menustylepage_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(menustylepage_screen, cfg, "Menu & bar style");
 

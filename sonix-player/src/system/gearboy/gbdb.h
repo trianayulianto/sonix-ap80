@@ -57,6 +57,13 @@ void gbdb_set_root(const char *sd_root);
 // Returns how many were found, or -1 when there is no root.
 int gbdb_scan(gbrom_t **out, bool (*progress)(int done, int total, void *user), void *user);
 
+// The list the last gbdb_scan() found, kept on the card, without walking it
+// again: games deleted since are left out. -1 when there is none, or when the
+// Games folder (or a folder directly in it) changed since, so that a game
+// copied there is found by a new scan. Sets the boot ROM paths as well.
+// `*out` must be freed with free().
+int gbdb_saved_list(gbrom_t **out);
+
 // <card>/Games/Saves, where the games' battery-backed RAM and save states go.
 // Empty string when there is no card. The pointer is to a static buffer: use it
 // at once, do not keep it.

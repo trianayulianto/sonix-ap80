@@ -53,6 +53,7 @@ static const sysinfo_model_t MODELS[] = {
 		.serial_prefix = "AP80",
 		.pmic_charger = true,
 		.cs43131 = false,
+		.es9219 = true,
 		.tap_wake = false,
 		.one_flank = false,
 		// The skip key beside the LED, the one pointing the same way as play,

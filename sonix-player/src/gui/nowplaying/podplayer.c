@@ -746,8 +746,8 @@ static void refresh(bool force) {
 			lv_obj_set_style_opa(right_icon, LV_OPA_80, 0);
 		} else {
 			bool fav = (fav_key == 1);
-			lv_image_set_src(right_icon, fav ? &icon_star_filled : &icon_star);
-			lv_obj_set_style_image_recolor(right_icon, fav ? lv_color_make(246, 211, 45) : lv_color_white(), 0);
+			lv_image_set_src(right_icon, fav ? &icon_fav_filled : &icon_fav);
+			lv_obj_set_style_image_recolor(right_icon, fav ? lv_color_make(237, 51, 59) : lv_color_white(), 0);
 			lv_obj_set_style_opa(right_icon, fav ? LV_OPA_COVER : LV_OPA_60, 0);
 		}
 	}
@@ -964,6 +964,13 @@ void podplayer_init(lv_obj_t *sheet, gui_config_t *cfg) {
 	lv_obj_set_style_text_color(remaining_label, lv_color_white(), 0);
 	lv_obj_set_style_text_opa(remaining_label, LV_OPA_80, 0);
 	lv_obj_align(remaining_label, LV_ALIGN_RIGHT_MID, 0, 0);
+	// On a book with chapters: the chapter between the clocks, with a
+	// previous and a next chapter button. Light on the glass, as the clocks.
+	lv_obj_t *chapters = player_chapter_bar_add(time_row, &font_ui_16, inner_w * 58 / 100);
+	if (chapters) {
+		player_chapter_bar_color(chapters, lv_color_white());
+		lv_obj_set_style_text_opa(lv_obj_get_child(chapters, 1), LV_OPA_80, 0);
+	}
 	y += TIME_ROW_H + 10;
 
 	// Transport row: [left utility] [prev / -10] [play/pause] [next / +10] [right utility]
@@ -991,7 +998,7 @@ void podplayer_init(lv_obj_t *sheet, gui_config_t *cfg) {
 	next_btn = make_icon_btn(tr_row, 60, 60, &icon_skip_forward_large, next_cb);
 	next_icon = lv_obj_get_child(next_btn, 0);
 
-	right_btn = make_icon_btn(tr_row, 48, 48, &icon_star, right_btn_cb);
+	right_btn = make_icon_btn(tr_row, 48, 48, &icon_fav, right_btn_cb);
 	right_icon = lv_obj_get_child(right_btn, 0);
 	y += TRANSPORT_H + 10;
 

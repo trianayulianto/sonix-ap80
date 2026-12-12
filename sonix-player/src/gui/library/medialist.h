@@ -93,10 +93,20 @@ void medialist_set_go_to_current(bool on);
 bool medialist_allow_delete(void);
 void medialist_set_allow_delete(bool on);
 
-// Whether a track row wears a small badge saying what it is -- lossy, CD,
-// hi-res or DSD -- under its title. Off by default.
+// Whether a track row says what its file is, under its title. Off by default;
+// Music > Library > Audio quality.
 bool medialist_quality_badges(void);
-void medialist_set_quality_badges(bool on);
+
+// What that line says, picked in the setting's pills: the coloured badge, the
+// format (FLAC, MP3, DSD64...) in the colour the LED shows for its rate, and
+// the number that tells the file's quality: bit depth and rate for a lossless
+// file (24/96), the bitrate for a lossy one (320 kbps), the rate for DSD.
+#define MEDIALIST_QUALITY_ICON 1
+#define MEDIALIST_QUALITY_FORMAT 2
+#define MEDIALIST_QUALITY_DETAILS 4
+#define MEDIALIST_QUALITY_ALL (MEDIALIST_QUALITY_ICON | MEDIALIST_QUALITY_FORMAT | MEDIALIST_QUALITY_DETAILS)
+int medialist_quality_parts(void);
+void medialist_set_quality(bool on, int parts);
 
 // "Show artist": the artist under the title of each row, on the lists `lists`
 // picks out -- all the tracks, the albums, a genre's albums and tracks, the
@@ -113,6 +123,12 @@ void medialist_set_quality_badges(bool on);
 bool medialist_show_artist(void);
 int medialist_artist_lists(void);
 void medialist_set_show_artist(bool on, int lists);
+
+// The stars given to each track, on its row in the track lists. Off by default.
+bool medialist_show_ratings(void);
+void medialist_set_show_ratings(bool on);
+// A track's stars changed: the rows on screen show them again.
+void medialist_ratings_changed(void);
 
 // How the player's own list of `kind` narrowed by `filter` is ordered right now:
 // by name or by date, which way round, and an artist's tracks grouped by
@@ -145,8 +161,8 @@ bool medialist_step_back_to_player(void);
 // the tracks strung out. What the search opens an artist with.
 void medialist_open_artist(const char *name);
 
-// An album was renamed (its tags corrected): the album page showing it under
-// `old_value`, when it is on screen, shows it again under `new_value`.
+// An album's tags were corrected: the album page showing it under `old_value`,
+// when it is on screen, is read again under `new_value` (which may be the same).
 void medialist_album_renamed(const char *old_value, const char *new_value);
 
 // Re-reads what is playing and moves the accent mark to whichever rows now

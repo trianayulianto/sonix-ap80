@@ -12,6 +12,7 @@
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/library/music.h"
+#include "src/gui/shell/confirm.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/shell/settingsrow.h"
@@ -201,17 +202,26 @@ static void pick_read_folders(void) {
 	}
 }
 
-// Ticked: the folders saved last time, or every folder when nothing was saved.
+// Ticked: every folder but the ones left out last time, so a folder that is
+// new on the card is ticked. A list kept by an older version is still the
+// chosen folders, until the next scan turns it round.
 static void pick_load_selection(void) {
-	int saved_count = 0;
-	char **saved = library_scan_folders(&saved_count);
+	int skip_count = 0;
+	char **skip = library_scan_skipped_folders(&skip_count);
+	int chosen_count = 0;
+	char **chosen = skip ? NULL : library_scan_folders(&chosen_count);
 	for (int i = 0; i < pick_count; i++) {
-		pick_on[i] = saved_count == 0;
-		for (int j = 0; j < saved_count && !pick_on[i]; j++) {
-			pick_on[i] = strcasecmp(pick_names[i], saved[j]) == 0;
+		bool listed = false;
+		for (int j = 0; j < skip_count && !listed; j++) {
+			listed = strcasecmp(pick_names[i], skip[j]) == 0;
 		}
+		for (int j = 0; j < chosen_count && !listed; j++) {
+			listed = strcasecmp(pick_names[i], chosen[j]) == 0;
+		}
+		pick_on[i] = chosen_count > 0 ? listed : !listed;
 	}
-	library_scan_folders_free(saved, saved_count);
+	library_scan_folders_free(skip, skip_count);
+	library_scan_folders_free(chosen, chosen_count);
 }
 
 static void pick_paint(void) {
@@ -249,23 +259,23 @@ static void pick_cancel_cb(lv_event_t *e) {
 // Every folder ticked is the whole card, the files at its root included.
 static void pick_scan_cb(lv_event_t *e) {
 	(void)e;
-	const char **chosen = malloc((size_t)(pick_count ? pick_count : 1) * sizeof(*chosen));
-	if (!chosen) {
+	const char **skipped = malloc((size_t)(pick_count ? pick_count : 1) * sizeof(*skipped));
+	if (!skipped) {
 		return;
 	}
 	int count = 0;
 	for (int i = 0; i < pick_count; i++) {
-		if (pick_on[i]) {
-			chosen[count++] = pick_names[i];
+		if (!pick_on[i]) {
+			skipped[count++] = pick_names[i];
 		}
 	}
-	if (pick_count > 0 && count == 0) {
-		free(chosen);
+	if (pick_count > 0 && count == pick_count) {
+		free(skipped);
 		toast_error(tr("libraryscan_choose_a_folder"));
 		return;
 	}
-	library_scan_folders_set(chosen, count == pick_count ? 0 : count);
-	free(chosen);
+	library_scan_skipped_set(skipped, count);
+	free(skipped);
 	pick_close();
 	switch_screen(libraryscan_screen);
 }
@@ -463,6 +473,20 @@ typedef struct {
 
 static bool checking;	   // a Detect changes run is under way
 static bool reorganizing;  // library_reorganize() put its notice up
+static bool manual_check;  // that run was asked for by hand (libraryscan_check_now)
+
+// A check asked for by hand says how it went; the ones that run on their own
+// at startup and when the card comes back stay silent.
+static void manual_check_finished(int added, int removed, int updated) {
+	manual_check = false;
+	if (added == 0 && removed == 0 && updated == 0) {
+		toast_success("libraryscan_check_up_to_date");
+		return;
+	}
+	char message[160];
+	lv_snprintf(message, sizeof(message), tr("libraryscan_check_result"), added, removed, updated);
+	toast_success(message);
+}
 
 static void update_note_cb(void *user) {
 	update_note_t *note = user;
@@ -479,6 +503,9 @@ static void update_note_cb(void *user) {
 	case LIBRARY_UPDATE_FINISHED:
 		checking = false;
 		topbar_set_library_check(TOPBAR_LIBRARY_CHECKED);
+		if (manual_check) {
+			manual_check_finished(note->added, note->removed, note->updated);
+		}
 		break;
 
 	case LIBRARY_UPDATE_STOPPED:
@@ -488,6 +515,10 @@ static void update_note_cb(void *user) {
 		} else if (checking) {
 			checking = false;
 			topbar_set_library_check(TOPBAR_LIBRARY_IDLE);
+			if (manual_check) {
+				manual_check = false;
+				toast_error("libraryscan_check_stopped");
+			}
 		}
 		break;
 
@@ -528,6 +559,38 @@ static void update_listener(library_update_event_t event, int added, int removed
 	if (!gui_post(update_note_cb, note)) {
 		free(note);
 	}
+}
+
+// The answer to "Check for new music?". The run tells its listener it has
+// started before library_check_now() returns, so the flag is up first.
+static void check_confirmed(void *user) {
+	(void)user;
+	manual_check = true;
+	if (!library_check_now(sd_root)) {
+		manual_check = false;
+		toast_error("libraryscan_check_stopped");
+		return;
+	}
+	toast_busy_dismissable("libraryscan_checking");
+}
+
+void libraryscan_check_now(void) {
+	// The index lives on the card, and is closed while the card is out or
+	// handed to a computer.
+	if (!gui_card_available() || !library_is_open()) {
+		toast_error("no_card_to_scan");
+		return;
+	}
+	if (checking || library_scan_running()) {
+		toast_plain("libraryscan_check_running");
+		return;
+	}
+	// Nothing to bring up to date: building the library is the scan's job.
+	if (library_track_count() == 0) {
+		libraryscan_choose_folders();
+		return;
+	}
+	confirm_show("libraryscan_check_title", "libraryscan_check_note", "libraryscan_check", check_confirmed, NULL);
 }
 
 // How long after startup the card is looked over: past the first screen and

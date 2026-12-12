@@ -18,6 +18,14 @@ int detect_output(void); // the "Output Port Switch" value for what is plugged i
 // goes to the chip by another way. See alsa-controls.c.
 bool alsa_board_is_cs43131(void);
 
+// True on the Hidizs AP80 Pro Max: an ESS ES9219 instead of the CS43198. Its
+// driver has "Digital Filter" but no NOS_EN and no DRE_EN, and of the filter
+// values it keeps only two (see set_dac_filter()).
+bool alsa_board_is_es9219(void);
+
+// How many digital filters the DAC offers: 4, or 2 on the ES9219.
+int alsa_dac_filter_count(void);
+
 // The route on the OTHER physical socket, where the route is parked before a
 // suspend. Routes 1 and 2 are the two faces of the 3.5 mm one and the driver
 // runs nothing between them, so a partner picked by "any different number"

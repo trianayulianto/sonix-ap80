@@ -24,6 +24,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/device/power.h"
 #include "src/system/library/audiobookdb.h"
+#include "src/system/library/library.h"
 #include "src/system/playback/audiobook.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/playback/sleeptimer.h"
@@ -380,7 +381,8 @@ static void row_bind(row_t *row, int index) {
 
 	lv_obj_set_hidden(row->button, false);
 	lv_obj_set_y(row->button, index * ROW_PITCH);
-	scrolltext_auto_lines(row->label, theme_text_menu()); // the text look cuts no name short
+	// One line that travels when the name is longer, as in the music lists.
+	scrolltext_auto_lines(row->label, true);
 	lv_label_set_text(row->label, name);
 	row_show_glyph(row);
 	row_update_playmark(row);
@@ -816,9 +818,8 @@ static void build_books_page(gui_config_t *cfg) {
 		lv_obj_set_flex_grow(row->label, 1);
 		lv_obj_add_style(row->label, &theme_style_text, 0);
 		lv_obj_set_style_text_font(row->label, &font_ui_24, 0);
-		// Two lines at most: the cap on the height is what makes LV_LABEL_LONG_DOT
-		// cut the name there, with the ellipsis. A cap and not a height, so a
-		// one-line name stays centred.
+		// Made one travelling line when the row is bound (scrolltext_auto_lines);
+		// the cap keeps a name to two lines should it ever be shown still.
 		lv_obj_set_style_max_height(row->label, 2 * lv_font_get_line_height(&font_ui_24) + lv_obj_get_style_text_line_space(row->label, LV_PART_MAIN), 0);
 
 		// Out of the flex layout: it sits in the row's own left padding.
@@ -1301,6 +1302,7 @@ static lv_obj_t *make_pill(lv_obj_t *parent, const char *text, int value, lv_eve
 #define REWIND_CHOICES 4
 
 static lv_obj_t *stop_chapter_switch;
+static lv_obj_t *hide_albums_switch;
 static lv_obj_t *duration_total_pill;
 static lv_obj_t *duration_chapter_pill;
 static settingsrow_duration_t sleep_row;
@@ -1321,6 +1323,12 @@ static void refresh_settings_page(void) {
 		lv_obj_add_state(stop_chapter_switch, LV_STATE_CHECKED);
 	} else {
 		lv_obj_remove_state(stop_chapter_switch, LV_STATE_CHECKED);
+	}
+
+	if (library_hide_audiobook_albums()) {
+		lv_obj_add_state(hide_albums_switch, LV_STATE_CHECKED);
+	} else {
+		lv_obj_remove_state(hide_albums_switch, LV_STATE_CHECKED);
 	}
 
 	// The control centre switches this timer too, so the switch and the
@@ -1350,6 +1358,11 @@ static void duration_pick_cb(lv_event_t *e) {
 	audiobook_set_duration_per_chapter(lv_event_get_user_data(e) != NULL);
 	config_save();
 	refresh_settings_page();
+}
+
+static void hide_albums_cb(lv_event_t *e) {
+	library_set_hide_audiobook_albums(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+	config_save();
 }
 
 static void stop_chapter_cb(lv_event_t *e) {
@@ -1415,6 +1428,11 @@ static void build_settings_page(gui_config_t *cfg) {
 	// Said on the row itself: a scan that finds nothing because the books are
 	// somewhere else looks like a scan that is broken.
 	option_note(container, "audiobook_folder_note");
+
+	// Albums marked as books from the Albums list: kept to this page, or
+	// shown in both places.
+	settingsrow_toggle(container, "audiobook_hide_albums", &hide_albums_switch, hide_albums_cb);
+	option_note(container, "audiobook_hide_albums_note");
 
 	refresh_settings_page();
 	theme_register_refresh(refresh_settings_page);

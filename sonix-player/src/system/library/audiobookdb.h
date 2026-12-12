@@ -29,6 +29,11 @@
 
 // Opens (creating if needed) the database. Safe to call again; false when the
 // file cannot be opened, in which case everything below is a no-op.
+// The card the marked album folders are read from. Taken from the index's
+// own path when it sits on the card; given here as well, because a read-only
+// card keeps its index in /tmp and the marks are still on the card.
+void audiobookdb_set_card_root(const char *root);
+const char *audiobookdb_card_root(void);
 bool audiobookdb_open(const char *db_path);
 void audiobookdb_close(void);
 
@@ -48,6 +53,23 @@ bool audiobookdb_needs_rescan(void);
 // The folder at the root of the card audiobooks are read from. The music
 // scan leaves it out.
 #define AUDIOBOOKDB_FOLDER "Audiobooks"
+
+// Album folders elsewhere on the card that the user marked as audiobooks:
+// the scan reads them as books too, beside the Audiobooks folder. Kept by
+// their path under the card root in .local/audiobook_folders.txt. A path is
+// a file or folder: a file stands for the folder it is in, and a "CD 1"
+// folder for the one above it. The state is -1 for a path that cannot be
+// marked (not on the card, at its root, or in the Audiobooks folder), else
+// 0 or 1.
+int audiobookdb_folder_state(const char *path);
+bool audiobookdb_folder_mark(const char *path, bool marked);
+// The marked folders of the card at `root`, as paths under it, read from its
+// marks file whether or not the index is open. Free with
+// audiobookdb_marked_folders_free().
+int audiobookdb_marked_folders(const char *root, char ***out);
+void audiobookdb_marked_folders_free(char **folders, int count);
+// The Audiobooks folder of the card the index belongs to, "" before it opens.
+const char *audiobookdb_books_root(void);
 
 bool audiobookdb_scan_start(const char *root);
 bool audiobookdb_scan_running(void);

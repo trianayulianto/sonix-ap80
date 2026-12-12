@@ -1,4 +1,5 @@
 #include "library.h"
+#include "listeningstats.h"
 #include "listmatch.h"
 
 #include "src/system/library/audiobookdb.h"
@@ -95,6 +96,19 @@ static const char *const SCHEMA[] = {
 	// rule Last.fm counts a play by, and when last. Keyed by path and kept apart
 	// from MEDIA_TABLE like the favourites, so a rescan does not forget it.
 	"CREATE TABLE IF NOT EXISTS PLAY_COUNTS(path TEXT PRIMARY KEY, plays INT NOT NULL, last_played INT)",
+	// The stars a track was given, 1 to 5; an unrated track has no row. Keyed
+	// by path and apart from MEDIA_TABLE for the same reason as the two above.
+	"CREATE TABLE IF NOT EXISTS RATINGS(path TEXT PRIMARY KEY, stars INT NOT NULL, rated_at INT)",
+	// Listening time and counted plays per track and local day, for the
+	// listening statistics page (adapted from the Rage-os fork of Sonix).
+	// Kept apart from the scan tables, so a rescan never loses them, and the
+	// title, artist and album are written down with the row, so a file that
+	// has gone still shows under its name. `day` is "" when the clock was not
+	// set: that time counts towards All only.
+	"CREATE TABLE IF NOT EXISTS LISTENING_DAYS(path TEXT, day TEXT, name TEXT, artist TEXT, album TEXT,"
+	" album_value TEXT, album_artist TEXT, seconds REAL NOT NULL DEFAULT 0, plays INT NOT NULL DEFAULT 0,"
+	" PRIMARY KEY(path, day))",
+	"CREATE INDEX IF NOT EXISTS listening_day_idx ON LISTENING_DAYS(day)",
 	// A hand correction of a track's synced lyrics, in milliseconds (idea and
 	// table from mr-f0xx's TempoTec V1 fork).
 	"CREATE TABLE IF NOT EXISTS LYRICS_OFFSETS(path TEXT PRIMARY KEY, ms INTEGER NOT NULL)",
@@ -353,6 +367,12 @@ typedef enum {
 } gen_domain_t;
 
 static unsigned generation[GEN_COUNT] = {1, 1, 1};
+
+// The listening statistics: `stats_session` moves whenever the database is
+// opened or closed, so time noted for one card never lands in another's file;
+// `stats_revision` moves with every write the statistics page would show.
+static unsigned stats_session = 1;
+static unsigned stats_revision = 1;
 
 static gen_domain_t domain_of(library_list_t kind) {
 	switch (kind) {
@@ -1188,6 +1208,18 @@ static void albumkey_sql(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 // A row of ALBUM_GROUP_TABLE as an album value: the name, the separator and the key.
 #define ALBUM_GROUP_VALUE "album || char(31) || album_key"
 
+// A row of ALBUM_GROUP_TABLE the album lists show: one with a name, and not a
+// record whose folder is marked as an audiobook while those are kept to the
+// Audiobooks page (temp.HIDDEN_ALBUMS, filled by hidden_albums_fill()).
+#define ALBUM_LISTED "album <> '' AND (album, album_key) NOT IN (SELECT album, album_key FROM temp.HIDDEN_ALBUMS)"
+// The same for the whole list of tracks, which is also what "shuffle all"
+// deals from: a book's chapters are not songs to land on at random. Asked per
+// track against the few rows of temp.HIDDEN_ALBUMS, by its primary key; IS for
+// the key, which an index from before album keys can still have empty.
+#define TRACK_LISTED \
+	"NOT EXISTS (SELECT 1 FROM temp.HIDDEN_ALBUMS h WHERE h.album = MEDIA_TABLE.album" \
+	" AND h.album_key IS MEDIA_TABLE.album_key)"
+
 // When the newest file of the ALBUM_GROUP_TABLE row `g` arrived: how new the
 // album is, for the lists that run by date.
 #define ALBUM_GROUP_NEWEST                                                                                            \
@@ -1743,6 +1775,10 @@ static bool db_open_file(const char *db_path) {
 
 	album_groups_fill();
 	album_keys_fill();
+	// Per connection and never on the card: filled from the marks file each
+	// time the index opens or changes (hidden_albums_fill()).
+	exec("CREATE TEMP TABLE IF NOT EXISTS HIDDEN_ALBUMS(album TEXT COLLATE NOCASE, album_key TEXT,"
+		 " PRIMARY KEY(album, album_key))");
 	return true;
 }
 
@@ -1757,6 +1793,7 @@ bool library_open(const char *db_path) {
 	pthread_mutex_lock(&db_lock);
 	card_names_fold(db_path);
 	links_check();
+	stats_session++;
 	bump_all_generations(); // a different card is a different set of row ids
 	pthread_mutex_unlock(&db_lock);
 
@@ -1764,6 +1801,7 @@ bool library_open(const char *db_path) {
 
 	snprintf(db_file, sizeof(db_file), "%s", db_path);
 	file_identity_read(db_path, &db_identity);
+	library_audiobook_marks_changed();
 
 	printf("library: %s open, %d tracks indexed\n", db_path, library_track_count());
 
@@ -1795,6 +1833,7 @@ void library_close(void) {
 			fprintf(stderr, "library: sqlite3_close returned %d; the handle may be leaking\n", rc);
 		}
 		db = NULL;
+		stats_session++;
 		artist_links = album_artist_links = genre_links = false;
 		bump_all_generations(); // every open list is now looking at nothing
 	}
@@ -1811,7 +1850,7 @@ static int playlist_names_locked(const char *prefix, char ***names_out);
 static const char *const KEPT_TABLES[] = {
 	"FAVOURITES",			"PLAYBACK_STATE",		"PLAYBACK_QUEUE", "PLAYBACK_QUEUE_STATE",
 	"PLAYBACK_QUEUE_QUERY", "PLAYBACK_QUEUE_ALBUM", "PLAYLIST_MIGRATION",   "PLAY_COUNTS",
-	"PLAY_HISTORY",
+	"PLAY_HISTORY",			"LISTENING_DAYS",		"RATINGS",
 };
 
 // Copies one table from the attached damaged file. A table the damage reaches
@@ -1915,6 +1954,7 @@ static bool replace_damaged(void) {
 	if (opened) {
 		links_check();
 	}
+	stats_session++;
 	bump_all_generations();
 	pthread_mutex_unlock(&db_lock);
 
@@ -2035,6 +2075,8 @@ static const char *filter_column(library_filter_t filter) {
 		return "genre";
 	case LIBRARY_FILTER_YEAR:
 		return "year";
+	case LIBRARY_FILTER_RATED:
+		return "stars"; // not a column of the tracks: only says a value is bound
 	default:
 		return NULL;
 	}
@@ -2061,6 +2103,8 @@ static const char *filter_where(library_filter_t filter) {
 		// the track's own, so the tracks are those of the records listed.
 		return "(album, album_key) IN (SELECT g.album, g.album_key FROM ALBUM_GROUP_TABLE g WHERE " ALBUM_GROUP_YEAR
 			   " = CAST(?1 AS INTEGER))";
+	case LIBRARY_FILTER_RATED:
+		return "path IN (SELECT path FROM RATINGS WHERE stars >= CAST(?1 AS INTEGER))";
 	default:
 		return NULL;
 	}
@@ -2270,39 +2314,10 @@ bool library_track_names(const char *path, char *title_out, size_t title_size, c
 	return found;
 }
 
-library_quality_t library_track_quality(const char *path, int *rate_out, int *bits_out) {
-	if (rate_out) {
-		*rate_out = 0;
-	}
-	if (bits_out) {
-		*bits_out = 0;
-	}
-	if (!path || !path[0]) {
-		return LIBRARY_QUALITY_NONE;
-	}
-
-	int format = -1, rate = 0, bits = 0;
-	pthread_mutex_lock(&db_lock);
-	sqlite3_stmt *stmt = NULL;
-	if (db && sqlite3_prepare_v2(db, "SELECT format, sample_rate, bit FROM MEDIA_TABLE WHERE path=? LIMIT 1", -1,
-								 &stmt, NULL) == SQLITE_OK) {
-		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
-		if (sqlite3_step(stmt) == SQLITE_ROW) {
-			format = sqlite3_column_int(stmt, 0);
-			rate = sqlite3_column_int(stmt, 1);
-			bits = sqlite3_column_int(stmt, 2);
-		}
-		sqlite3_finalize(stmt);
-	}
-	pthread_mutex_unlock(&db_lock);
-
-	if (rate_out) {
-		*rate_out = rate;
-	}
-	if (bits_out) {
-		*bits_out = bits;
-	}
-
+// The badge a stored format and its numbers earn. A lossless file whose numbers
+// are unknown earns none rather than a guess: no badge is better than a wrong
+// one.
+static library_quality_t quality_of(int format, int rate, int bits) {
 	switch (format) {
 	case FORMAT_DSD:
 		return LIBRARY_QUALITY_DSD;
@@ -2328,6 +2343,62 @@ library_quality_t library_track_quality(const char *path, int *rate_out, int *bi
 		return LIBRARY_QUALITY_NONE;
 	}
 	return (bits <= 16 && rate <= 44100) ? LIBRARY_QUALITY_CD : LIBRARY_QUALITY_HIFI;
+}
+
+// What the format codes are called on a track row. DSD gets its multiple of
+// 44.1 kHz added when the rate is known: DSD64, DSD128...
+static void format_name(int format, int rate, char *out, size_t size) {
+	static const char *const NAMES[] = {"WAV", "MP3", "FLAC", "OGG", "DSD", "AAC", "OPUS", "WV", "ALAC", "APE"};
+	if (format == FORMAT_DSD && rate >= 44100 * 64) {
+		snprintf(out, size, "DSD%d", rate / 44100);
+	} else if (format >= 0 && format < (int)(sizeof(NAMES) / sizeof(NAMES[0]))) {
+		snprintf(out, size, "%s", NAMES[format]);
+	} else {
+		out[0] = '\0';
+	}
+}
+
+bool library_track_audio(const char *path, library_track_audio_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (!path || !path[0]) {
+		return false;
+	}
+
+	bool found = false;
+	int format = -1, cue_id = 0;
+	sqlite3_int64 size = 0;
+	long duration = 0;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT format, sample_rate, bit, size, duration, cue_id FROM MEDIA_TABLE WHERE path=? LIMIT 1", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			found = true;
+			format = sqlite3_column_int(stmt, 0);
+			out->rate = sqlite3_column_int(stmt, 1);
+			out->bits = sqlite3_column_int(stmt, 2);
+			size = sqlite3_column_int64(stmt, 3);
+			duration = (long)sqlite3_column_int64(stmt, 4);
+			cue_id = sqlite3_column_int(stmt, 5);
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	if (!found) {
+		return false;
+	}
+
+	out->quality = quality_of(format, out->rate, out->bits);
+	out->lossy = out->quality == LIBRARY_QUALITY_LOSSY;
+	out->dsd = format == FORMAT_DSD;
+	format_name(format, out->rate, out->format, sizeof(out->format));
+	// The average over the whole file, tags and cover included. A track of a
+	// CUE sheet is a slice of a bigger file whose length is not stored, so it
+	// has none.
+	if (cue_id == 0 && size > 0 && duration > 0) {
+		out->kbps = (int)(size * 8 / duration / 1000);
+	}
+	return true;
 }
 
 long library_track_duration(const char *path) {
@@ -2565,6 +2636,69 @@ bool library_fav_toggle(const char *path, const char *name, const char *artist) 
 	return now_favourite;
 }
 
+int library_rating(const char *path) {
+	if (!path || !path[0]) {
+		return 0;
+	}
+	int stars = 0;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT stars FROM RATINGS WHERE path = ?1", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			stars = sqlite3_column_int(stmt, 0);
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return stars < 0 ? 0 : stars > LIBRARY_RATING_MAX ? LIBRARY_RATING_MAX : stars;
+}
+
+void library_rating_set(const char *path, int stars) {
+	if (!path || !path[0]) {
+		return;
+	}
+	if (stars < 0) {
+		stars = 0;
+	} else if (stars > LIBRARY_RATING_MAX) {
+		stars = LIBRARY_RATING_MAX;
+	}
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	const char *sql = stars > 0 ? "INSERT INTO RATINGS(path, stars, rated_at) VALUES(?1, ?2, strftime('%s','now'))"
+								  " ON CONFLICT(path) DO UPDATE SET stars = excluded.stars, rated_at = excluded.rated_at"
+								: "DELETE FROM RATINGS WHERE path = ?1";
+	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		if (stars > 0) {
+			sqlite3_bind_int(stmt, 2, stars);
+		}
+		if (sqlite3_step(stmt) != SQLITE_DONE) {
+			fprintf(stderr, "library: rating of '%s' not saved: %s\n", path, sqlite3_errmsg(db));
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+}
+
+int library_rated_count(int stars) {
+	int count = 0;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db,
+								 "SELECT COUNT(*) FROM MEDIA_TABLE WHERE path IN"
+								 " (SELECT path FROM RATINGS WHERE stars >= ?1)",
+								 -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_int(stmt, 1, stars);
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			count = sqlite3_column_int(stmt, 0);
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return count;
+}
+
 void library_note_play(const char *path) {
 	if (!path || !path[0]) {
 		return;
@@ -2591,6 +2725,7 @@ void library_note_play(const char *path) {
 			fprintf(stderr, "library: play of '%s' not counted: %s\n", path, sqlite3_errmsg(db));
 		} else if (sqlite3_changes(db) > 0) {
 			printf("library: play of '%s' counted\n", path);
+			stats_revision++;
 		}
 		sqlite3_finalize(stmt);
 	}
@@ -2808,12 +2943,16 @@ int library_for_each(library_list_t kind, library_filter_t filter, const char *v
 // which would instead be called for every comparison of the sort -- and the
 // album key, so two records of one name do not mix their tracks.
 #define ALBUM_ORDER_KEY "sortkey(album), album_key"
+// Most stars first, the unrated last; each number of stars by title.
+#define TRACK_ORDER_RATING "COALESCE((SELECT r.stars FROM RATINGS r WHERE r.path = MEDIA_TABLE.path), 0) DESC"
 
 static void track_order_sql(char *out, size_t size, library_order_t order, bool in_album, const char *by_name) {
 	if (order == LIBRARY_ORDER_ALBUM) {
 		snprintf(out, size, ALBUM_ORDER_KEY ", " TRACK_ORDER_IN_ALBUM ", %s", by_name);
 	} else if (order == LIBRARY_ORDER_ADDED) {
 		snprintf(out, size, TRACK_ORDER_ADDED ", %s", by_name);
+	} else if (order == LIBRARY_ORDER_RATING) {
+		snprintf(out, size, TRACK_ORDER_RATING ", %s", by_name);
 	} else if (order == LIBRARY_ORDER_YEAR || order == LIBRARY_ORDER_YEAR_DESC) {
 		snprintf(out, size, "%s, " ALBUM_ORDER_KEY ", " TRACK_ORDER_IN_ALBUM ", %s",
 				 order == LIBRARY_ORDER_YEAR ? YEAR_KEY_UP(TRACK_YEAR) : YEAR_KEY_DOWN(TRACK_YEAR), by_name);
@@ -2830,7 +2969,7 @@ int library_for_each_ordered(library_list_t kind, library_filter_t filter, const
 		return 0; // a search is read through a handle
 	}
 
-	char sql[512];
+	char sql[1024];
 	const char *col = filter_column(filter);
 	// Same choice the handles make, for the same reason (see list_sql): the two
 	// expressions order identically, one of them with an index behind it.
@@ -2848,7 +2987,8 @@ int library_for_each_ordered(library_list_t kind, library_filter_t filter, const
 			snprintf(sql, sizeof(sql), "SELECT name, path, artist FROM MEDIA_TABLE WHERE %s ORDER BY %s",
 					 filter_where(filter), order_sql);
 		} else {
-			snprintf(sql, sizeof(sql), "SELECT name, path, artist FROM MEDIA_TABLE ORDER BY %s", order_sql);
+			snprintf(sql, sizeof(sql), "SELECT name, path, artist FROM MEDIA_TABLE WHERE " TRACK_LISTED " ORDER BY %s",
+					 order_sql);
 		}
 	} else {
 		static const struct {
@@ -2869,7 +3009,7 @@ int library_for_each_ordered(library_list_t kind, library_filter_t filter, const
 			// caller one representative track per album to load the art from.
 			snprintf(sql, sizeof(sql),
 					 "SELECT " ALBUM_GROUP_VALUE ", " ALBUM_GROUP_FIRST("m.path") ", NULL FROM ALBUM_GROUP_TABLE g"
-					 " WHERE album <> '' ORDER BY %s",
+					 " WHERE " ALBUM_LISTED " ORDER BY %s",
 					 list_uses_sortkey(kind) ? "sortkey" : "album COLLATE listorder");
 		} else if (list_uses_sortkey(kind)) {
 			snprintf(sql, sizeof(sql), "SELECT %s, NULL, NULL FROM %s WHERE %s <> '' ORDER BY sortkey",
@@ -3049,10 +3189,11 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 			library_list_t kind;
 			const char *table;
 			const char *column;
+			const char *also;
 		} SEARCHED[] = {
-			{LIBRARY_LIST_TRACKS, "MEDIA_TABLE", "name"},
-			{LIBRARY_LIST_ALBUMS, "ALBUM_GROUP_TABLE", "album"},
-			{LIBRARY_LIST_ARTISTS, "ARTIST_TABLE", "artist"},
+			{LIBRARY_LIST_TRACKS, "MEDIA_TABLE", "name", ""},
+			{LIBRARY_LIST_ALBUMS, "ALBUM_GROUP_TABLE", "album", " AND " ALBUM_LISTED},
+			{LIBRARY_LIST_ARTISTS, "ARTIST_TABLE", "artist", ""},
 		};
 		sql[0] = '\0';
 		for (size_t i = 0; i < sizeof(SEARCHED) / sizeof(SEARCHED[0]); i++) {
@@ -3060,13 +3201,15 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 				continue;
 			}
 			if (list_uses_sortkey(kind)) {
-				snprintf(sql, size, "SELECT %s FROM %s WHERE %s <> '' AND foldcase(%s) LIKE ?1 ESCAPE '\\' ORDER BY sortkey",
-						 select, SEARCHED[i].table, SEARCHED[i].column, SEARCHED[i].column);
+				snprintf(sql, size,
+						 "SELECT %s FROM %s WHERE %s <> ''%s AND foldcase(%s) LIKE ?1 ESCAPE '\\' ORDER BY sortkey",
+						 select, SEARCHED[i].table, SEARCHED[i].column, SEARCHED[i].also, SEARCHED[i].column);
 			} else {
 				snprintf(sql, size,
-						 "SELECT %s FROM %s WHERE %s <> '' AND foldcase(%s) LIKE ?1 ESCAPE '\\'"
+						 "SELECT %s FROM %s WHERE %s <> ''%s AND foldcase(%s) LIKE ?1 ESCAPE '\\'"
 						 " ORDER BY %s COLLATE listorder",
-						 select, SEARCHED[i].table, SEARCHED[i].column, SEARCHED[i].column, SEARCHED[i].column);
+						 select, SEARCHED[i].table, SEARCHED[i].column, SEARCHED[i].also, SEARCHED[i].column,
+						 SEARCHED[i].column);
 			}
 		}
 		return;
@@ -3112,7 +3255,7 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 			snprintf(sql, size, "SELECT %s FROM MEDIA_TABLE WHERE %s ORDER BY %s", select, filter_where(filter),
 					 order_sql);
 		} else {
-			snprintf(sql, size, "SELECT %s FROM MEDIA_TABLE ORDER BY %s", select, order_sql);
+			snprintf(sql, size, "SELECT %s FROM MEDIA_TABLE WHERE " TRACK_LISTED " ORDER BY %s", select, order_sql);
 		}
 		return;
 	}
@@ -3122,7 +3265,7 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 	// as the distinct years, since there is no table of them to count.
 	if (kind == LIBRARY_LIST_YEARS) {
 		const char *years =
-			"SELECT g.rowid AS rid, " ALBUM_GROUP_YEAR " AS y FROM ALBUM_GROUP_TABLE g WHERE g.album <> ''";
+			"SELECT g.rowid AS rid, " ALBUM_GROUP_YEAR " AS y FROM ALBUM_GROUP_TABLE g WHERE " ALBUM_LISTED;
 		if (strncmp(select, "COUNT(", 6) == 0) {
 			snprintf(sql, size, "SELECT COUNT(DISTINCT y) FROM (%s) WHERE y IS NOT NULL", years);
 		} else {
@@ -3134,7 +3277,7 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 	// One year's records, by name.
 	if (kind == LIBRARY_LIST_ALBUMS && filter == LIBRARY_FILTER_YEAR && value) {
 		snprintf(sql, size,
-				 "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE album <> '' AND " ALBUM_GROUP_YEAR
+				 "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE " ALBUM_LISTED " AND " ALBUM_GROUP_YEAR
 				 " = CAST(?1 AS INTEGER) ORDER BY %s",
 				 select, list_uses_sortkey(kind) ? "sortkey" : "album COLLATE listorder");
 		return;
@@ -3149,7 +3292,7 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 	if (kind == LIBRARY_LIST_ALBUMS && col && value &&
 		(filter == LIBRARY_FILTER_ARTIST || filter == LIBRARY_FILTER_ALBUM_ARTIST || filter == LIBRARY_FILTER_GENRE)) {
 		snprintf(sql, size,
-				 "SELECT %s FROM ALBUM_GROUP_TABLE WHERE album <> ''"
+				 "SELECT %s FROM ALBUM_GROUP_TABLE WHERE " ALBUM_LISTED
 				 " AND (album, album_key) IN (SELECT album, album_key FROM MEDIA_TABLE WHERE %s)"
 				 " ORDER BY %s",
 				 select, filter_where(filter), list_uses_sortkey(kind) ? "sortkey" : "album COLLATE listorder");
@@ -3163,14 +3306,14 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 	// media_artist_ctime_idx or media_album_artist_ctime_idx, read from the
 	// index alone.
 	if (order == LIBRARY_ORDER_ADDED && kind == LIBRARY_LIST_ALBUMS) {
-		snprintf(sql, size, "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE album <> '' ORDER BY " ALBUM_GROUP_NEWEST
+		snprintf(sql, size, "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE " ALBUM_LISTED " ORDER BY " ALBUM_GROUP_NEWEST
 				 ", %s",
 				 select, list_uses_sortkey(kind) ? "sortkey" : "album COLLATE listorder");
 		return;
 	}
 	// Every record by year, the albums of one year by name.
 	if ((order == LIBRARY_ORDER_YEAR || order == LIBRARY_ORDER_YEAR_DESC) && kind == LIBRARY_LIST_ALBUMS) {
-		snprintf(sql, size, "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE album <> '' ORDER BY %s, %s", select,
+		snprintf(sql, size, "SELECT %s FROM ALBUM_GROUP_TABLE g WHERE " ALBUM_LISTED " ORDER BY %s, %s", select,
 				 order == LIBRARY_ORDER_YEAR ? YEAR_KEY_UP(ALBUM_GROUP_YEAR) : YEAR_KEY_DOWN(ALBUM_GROUP_YEAR),
 				 list_uses_sortkey(kind) ? "sortkey" : "album COLLATE listorder");
 		return;
@@ -3211,12 +3354,13 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 		sql[0] = '\0';
 		return;
 	}
+	const char *also = kind == LIBRARY_LIST_ALBUMS ? " AND " ALBUM_LISTED : "";
 	if (list_uses_sortkey(kind)) {
-		snprintf(sql, size, "SELECT %s FROM %s WHERE %s <> '' ORDER BY sortkey", select, SOURCES[kind].table,
-				 SOURCES[kind].column);
+		snprintf(sql, size, "SELECT %s FROM %s WHERE %s <> ''%s ORDER BY sortkey", select, SOURCES[kind].table,
+				 SOURCES[kind].column, also);
 	} else {
-		snprintf(sql, size, "SELECT %s FROM %s WHERE %s <> '' ORDER BY %s COLLATE listorder", select,
-				 SOURCES[kind].table, SOURCES[kind].column, SOURCES[kind].column);
+		snprintf(sql, size, "SELECT %s FROM %s WHERE %s <> ''%s ORDER BY %s COLLATE listorder", select,
+				 SOURCES[kind].table, SOURCES[kind].column, also, SOURCES[kind].column);
 	}
 }
 
@@ -3413,8 +3557,8 @@ library_index_t *library_index_open_filtered(library_list_t kind, library_filter
 		value = pattern;
 	}
 
-	char count_sql[PLAYLIST_TABLE_MAX + 256];
-	char rows_sql[PLAYLIST_TABLE_MAX + 256];
+	char count_sql[PLAYLIST_TABLE_MAX + 1024];
+	char rows_sql[PLAYLIST_TABLE_MAX + 1024];
 	char rows_select[64];
 	// A second column, for the A-Z buckets counted in this same pass.
 	//
@@ -3519,7 +3663,7 @@ library_index_t *library_index_open_filtered(library_list_t kind, library_filter
 		bool by_name = kind != LIBRARY_LIST_FAVOURITES && kind != LIBRARY_LIST_PLAYLIST && kind != LIBRARY_LIST_YEARS &&
 					   kind != LIBRARY_LIST_MOST_PLAYED &&
 					   order != LIBRARY_ORDER_ALBUM && order != LIBRARY_ORDER_ADDED && order != LIBRARY_ORDER_YEAR &&
-					   order != LIBRARY_ORDER_YEAR_DESC &&
+					   order != LIBRARY_ORDER_YEAR_DESC && order != LIBRARY_ORDER_RATING &&
 					   !(kind == LIBRARY_LIST_TRACKS && filter == LIBRARY_FILTER_ALBUM);
 		ix->buckets_valid = by_name && ix->count > 0;
 	}
@@ -4270,6 +4414,76 @@ bool library_join_albums(void) { return config_get_bool("library", "join_albums"
 void library_set_join_albums(bool on) {
 	config_set_bool("library", "join_albums", on);
 	config_save();
+}
+
+bool library_hide_audiobook_albums(void) { return config_get_bool("library", "hide_audiobook_albums", true); }
+
+void library_set_hide_audiobook_albums(bool on) {
+	config_set_bool("library", "hide_audiobook_albums", on);
+	library_audiobook_marks_changed();
+}
+
+// The records in a folder marked as an audiobook, into temp.HIDDEN_ALBUMS,
+// which the album lists leave out (ALBUM_LISTED); emptied while the switch is
+// off. The marks file sits on the card beside this index: <card>/.local.
+// Call with db_lock.
+static void hidden_albums_fill(void) {
+	if (!db || !exec("DELETE FROM temp.HIDDEN_ALBUMS") || !library_hide_audiobook_albums()) {
+		return;
+	}
+	static const char TAIL[] = "/.local/library.db";
+	size_t len = strlen(db_file);
+	if (len <= sizeof(TAIL) - 1 || strcmp(db_file + len - (sizeof(TAIL) - 1), TAIL) != 0) {
+		return;
+	}
+	char root[sizeof(db_file)];
+	snprintf(root, sizeof(root), "%.*s", (int)(len - (sizeof(TAIL) - 1)), db_file);
+	// A read-only card keeps this index in /tmp; the marks and the tracks are
+	// still the card's.
+	const char *card = audiobookdb_card_root();
+	if (card && card[0]) {
+		snprintf(root, sizeof(root), "%s", card);
+	}
+
+	char **folders = NULL;
+	int count = audiobookdb_marked_folders(root, &folders);
+	sqlite3_stmt *stmt = NULL;
+	if (count > 0 && sqlite3_prepare_v2(db,
+										"INSERT OR IGNORE INTO temp.HIDDEN_ALBUMS(album, album_key)"
+										" SELECT DISTINCT album, album_key FROM MEDIA_TABLE"
+										" WHERE album <> '' AND path >= ?1 AND path < ?2",
+										-1, &stmt, NULL) == SQLITE_OK) {
+		for (int i = 0; i < count; i++) {
+			// Every path under the folder: from "<folder>/" up to "<folder>0",
+			// '0' being the character after '/'.
+			char low[1024];
+			char high[1024];
+			if (snprintf(low, sizeof(low), "%s/%s/", root, folders[i]) >= (int)sizeof(low)) {
+				continue;
+			}
+			snprintf(high, sizeof(high), "%s", low);
+			high[strlen(high) - 1] = '0';
+			sqlite3_bind_text(stmt, 1, low, -1, SQLITE_TRANSIENT);
+			sqlite3_bind_text(stmt, 2, high, -1, SQLITE_TRANSIENT);
+			sqlite3_step(stmt);
+			sqlite3_reset(stmt);
+		}
+		sqlite3_finalize(stmt);
+	}
+	audiobookdb_marked_folders_free(folders, count);
+	int hidden = count > 0 ? count_rows("SELECT COUNT(*) FROM temp.HIDDEN_ALBUMS") : 0;
+	if (hidden > 0) {
+		printf("library: %d album(s) listed under Audiobooks only\n", hidden);
+	}
+}
+
+void library_audiobook_marks_changed(void) {
+	pthread_mutex_lock(&db_lock);
+	if (db) {
+		hidden_albums_fill();
+		bump_generation(GEN_MEDIA);
+	}
+	pthread_mutex_unlock(&db_lock);
 }
 
 bool library_detect_retagged(void) { return config_get_bool("library", "detect_retagged", true); }
@@ -5362,12 +5576,18 @@ static void scan_one_file(const char *child, const char *name, const struct stat
 // as they come, which costs no memory) keeping only the names of the
 // subdirectories, close it, and only then descend. One directory is open at any
 // depth, and what is carried down is names, a few dozen bytes each.
-// The folder filter: the chosen folders at the root of the card, one name per
-// line in scan_folders.txt beside device_config.ini, read when a scan starts.
-// Without that file the '/'-separated [library] scan_folders key is read.
+// The folder filter, kept as the folders at the root of the card the user
+// left out, one name per line in scan_folders_skip.txt beside
+// device_config.ini, read when a scan starts. Everything else is read, so a
+// folder copied to the card later is scanned without being ticked first.
+//
+// Older versions kept the opposite: the chosen folders, in scan_folders.txt or
+// the '/'-separated [library] scan_folders key. That list is turned into the
+// one above the first time a scan starts with the card in (scan_folders_load).
 #define SCAN_FOLDERS_FILE "scan_folders.txt"
-static char **scan_folder_names;
-static int scan_folder_count;
+#define SCAN_SKIP_FILE "scan_folders_skip.txt"
+static char **scan_skip_names;
+static int scan_skip_count;
 
 char **library_scan_folders(int *count) {
 	char **names = NULL;
@@ -5390,32 +5610,100 @@ char **library_scan_folders(int *count) {
 
 void library_scan_folders_free(char **names, int count) { names_free(names, count); }
 
-void library_scan_folders_set(const char *const *names, int count) {
-	// An empty file is the whole card, the same as no file, and keeps the
-	// config key from being read in its place.
-	if (!lines_write(SCAN_FOLDERS_FILE, names, count)) {
-		return;
-	}
+static void scan_folders_clear_old(void) {
+	char path[512];
+	lines_path(SCAN_FOLDERS_FILE, path, sizeof(path));
+	unlink(path);
 	if (config_get("library", "scan_folders", "")[0]) {
 		config_set("library", "scan_folders", "");
 		config_save();
 	}
 }
 
-static void scan_folders_load(void) {
-	library_scan_folders_free(scan_folder_names, scan_folder_count);
-	scan_folder_names = library_scan_folders(&scan_folder_count);
+char **library_scan_skipped_folders(int *count) {
+	char **names = NULL;
+	if (!lines_read(SCAN_SKIP_FILE, &names, count)) {
+		*count = 0;
+	}
+	return names;
 }
 
-// With a filter, only the chosen folders at the root of the card are read.
-static bool scan_folder_chosen(const char *name) {
-	for (int i = 0; i < scan_folder_count; i++) {
-		if (strcasecmp(name, scan_folder_names[i]) == 0) {
+void library_scan_skipped_set(const char *const *names, int count) {
+	// An empty file is the whole card.
+	if (lines_write(SCAN_SKIP_FILE, names, count)) {
+		scan_folders_clear_old();
+	}
+}
+
+static bool name_listed(char **names, int count, const char *name) {
+	for (int i = 0; i < count; i++) {
+		if (strcasecmp(name, names[i]) == 0) {
 			return true;
 		}
 	}
 	return false;
 }
+
+// The old list of chosen folders turned into the folders left out: every
+// folder at the root of the card that is not on it, except one made after the
+// list was saved, which the user never had the chance to tick.
+static void scan_folders_migrate(void) {
+	int chosen_count = 0;
+	char **chosen = library_scan_folders(&chosen_count);
+	if (chosen_count == 0) {
+		library_scan_folders_free(chosen, chosen_count);
+		return;
+	}
+	char list_path[512];
+	lines_path(SCAN_FOLDERS_FILE, list_path, sizeof(list_path));
+	struct stat list_st;
+	time_t saved = stat(list_path, &list_st) == 0 ? list_st.st_mtime : 0;
+
+	DIR *dir = scan_root[0] ? opendir(scan_root) : NULL;
+	if (!dir) {
+		library_scan_folders_free(chosen, chosen_count);
+		return;
+	}
+	char **skip = NULL;
+	int skip_count = 0, capacity = 0;
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.' || playlist_is_junk_name(de->d_name) || name_listed(chosen, chosen_count, de->d_name)) {
+			continue;
+		}
+		char path[768];
+		if (snprintf(path, sizeof(path), "%s/%s", scan_root, de->d_name) >= (int)sizeof(path)) {
+			continue;
+		}
+		struct stat st;
+		if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode) || (saved && st.st_mtime > saved)) {
+			continue;
+		}
+		if (!names_add(&skip, &skip_count, &capacity, de->d_name, strlen(de->d_name))) {
+			break;
+		}
+	}
+	closedir(dir);
+	printf("library: %d chosen scan folder(s) turned into %d left out\n", chosen_count, skip_count);
+	library_scan_skipped_set((const char *const *)skip, skip_count);
+	names_free(skip, skip_count);
+	library_scan_folders_free(chosen, chosen_count);
+}
+
+static void scan_folders_load(void) {
+	names_free(scan_skip_names, scan_skip_count);
+	scan_skip_names = NULL;
+	scan_skip_count = 0;
+	char path[512];
+	lines_path(SCAN_SKIP_FILE, path, sizeof(path));
+	if (access(path, F_OK) != 0) {
+		scan_folders_migrate();
+	}
+	scan_skip_names = library_scan_skipped_folders(&scan_skip_count);
+}
+
+// With a filter, the folders at the root of the card the user left out.
+static bool scan_folder_skipped(const char *name) { return name_listed(scan_skip_names, scan_skip_count, name); }
 
 // Whether a directory entry is a subfolder the walk goes into, by the same
 // rules as in scan_directory() -- or, with `by_type`, as in update_folder(),
@@ -5443,7 +5731,7 @@ static bool walked_subdir(const char *path, const struct dirent *de, int depth, 
 	if (depth == 0 && (strcasecmp(name, AUDIOBOOKDB_FOLDER) == 0 || strcasecmp(name, PODCASTDL_FOLDER) == 0)) {
 		return false;
 	}
-	return !(depth == 0 && scan_folder_count > 0 && !scan_folder_chosen(name));
+	return !(depth == 0 && scan_folder_skipped(name));
 }
 
 // The next batch of a directory's subfolders: the first `skip` of them in
@@ -5547,7 +5835,7 @@ static void scan_directory(const char *path, int depth) {
 							   strcasecmp(de->d_name, PODCASTDL_FOLDER) == 0)) {
 				continue;
 			}
-			if (depth == 0 && scan_folder_count > 0 && !scan_folder_chosen(de->d_name)) {
+			if (depth == 0 && scan_folder_skipped(de->d_name)) {
 				continue;
 			}
 			// Once one is left out, so are the rest: the next batch starts
@@ -5562,8 +5850,8 @@ static void scan_directory(const char *path, int depth) {
 			continue;
 		}
 		folder_sig_add(&sig, de->d_name, false);
-		if (depth == 0 && scan_folder_count > 0) {
-			continue; // loose files at the root belong to no chosen folder
+		if (depth == 0 && scan_skip_count > 0) {
+			continue; // with folders left out, loose files at the root are too
 		}
 
 		if (is_video_file(child, de->d_name)) {
@@ -5634,8 +5922,8 @@ static void prune_names(void);
 
 // A scan: the tables emptied, the card walked, every file read.
 static void full_scan_run(void) {
-	if (scan_folder_count > 0) {
-		printf("library: scanning %s, %d chosen folder(s)\n", scan_root, scan_folder_count);
+	if (scan_skip_count > 0) {
+		printf("library: scanning %s, %d folder(s) left out\n", scan_root, scan_skip_count);
 	} else {
 		printf("library: scanning %s\n", scan_root);
 	}
@@ -5709,6 +5997,7 @@ static void full_scan_run(void) {
 	if (!scan_cancel && !scan_db_failed) {
 		organize_state_put(&rules);
 	}
+	hidden_albums_fill();
 	bump_generation(GEN_MEDIA); // and again at the end, so a list opened mid-scan reloads
 	pthread_mutex_unlock(&db_lock);
 
@@ -6214,7 +6503,7 @@ static void update_folder(const char *path, int depth, walk_t *w) {
 							   strcasecmp(de->d_name, PODCASTDL_FOLDER) == 0)) {
 				continue;
 			}
-			if (depth == 0 && scan_folder_count > 0 && !scan_folder_chosen(de->d_name)) {
+			if (depth == 0 && scan_folder_skipped(de->d_name)) {
 				continue;
 			}
 			// As in scan_directory(): the rest come in later batches.
@@ -6228,7 +6517,7 @@ static void update_folder(const char *path, int depth, walk_t *w) {
 			continue;
 		}
 		folder_sig_add(&sig, de->d_name, false);
-		if (depth == 0 && scan_folder_count > 0) {
+		if (depth == 0 && scan_skip_count > 0) {
 			continue;
 		}
 		overflow |= !namelist_add(&files, de->d_name);
@@ -6242,7 +6531,7 @@ static void update_folder(const char *path, int depth, walk_t *w) {
 		printf("library: %s holds more than %d tracks; Detect changes leaves it to a scan\n", path, SCAN_MAX_SUBDIRS);
 	}
 	if (readable && !scan_cancel && !folder_unchanged(path, &sig)) {
-		bool complete = update_compare(path, !(depth == 0 && scan_folder_count > 0), &files, &dirs, dirs_listed, w);
+		bool complete = update_compare(path, !(depth == 0 && scan_skip_count > 0), &files, &dirs, dirs_listed, w);
 		if (complete && !w->full) {
 			walk_note(w, path, dir_st.st_mtime, &sig);
 		}
@@ -6279,17 +6568,21 @@ static bool in_walked_folders(const char *path) {
 	if (strncmp(path, scan_root, root_len) != 0 || path[root_len] != '/') {
 		return false;
 	}
-	if (scan_folder_count == 0) {
+	if (scan_skip_count == 0) {
 		return true;
 	}
 	const char *rest = path + root_len + 1;
-	for (int i = 0; i < scan_folder_count; i++) {
-		size_t n = strlen(scan_folder_names[i]);
-		if (strncasecmp(rest, scan_folder_names[i], n) == 0 && rest[n] == '/') {
-			return true;
+	const char *slash = strchr(rest, '/');
+	if (!slash) {
+		return false; // a loose file at the root, left out with the folders
+	}
+	for (int i = 0; i < scan_skip_count; i++) {
+		size_t n = strlen(scan_skip_names[i]);
+		if ((size_t)(slash - rest) == n && strncasecmp(rest, scan_skip_names[i], n) == 0) {
+			return false;
 		}
 	}
-	return false;
+	return true;
 }
 
 // Keeps `present` (PLAYLIST_SHOWN) in step with the library, after a scan or a
@@ -6576,7 +6869,7 @@ static void card_names_fold(const char *db_path) {
 
 	// Rows whose path is the key: moved where the new name is free, dropped
 	// where it is taken.
-	static const char *const KEYED[] = {"FAVOURITES", "PLAY_COUNTS", "LYRICS_OFFSETS"};
+	static const char *const KEYED[] = {"FAVOURITES", "PLAY_COUNTS", "LYRICS_OFFSETS", "LISTENING_DAYS", "RATINGS"};
 	// Rows that only remember a path.
 	static const char *const HOLDING[] = {"PLAYBACK_STATE", "PLAYBACK_QUEUE", "PLAY_HISTORY",
 										  "ARTIST_LINK",	"ALBUM_ARTIST_LINK", "GENRE_LINK"};
@@ -6697,11 +6990,12 @@ int library_forget_deleted(const char *const *paths, int count) {
 		" OR (path >= ?1 || '/' AND path < ?1 || '0')";
 	int removed = 0, unfavoured = 0;
 	bool in_transaction = exec("BEGIN");
-	sqlite3_stmt *select = NULL, *del = NULL, *fav = NULL, *plays = NULL;
+	sqlite3_stmt *select = NULL, *del = NULL, *fav = NULL, *plays = NULL, *stars = NULL;
 	sqlite3_prepare_v2(db, SELECT_SQL, -1, &select, NULL);
 	sqlite3_prepare_v2(db, "DELETE FROM MEDIA_TABLE WHERE rowid = ?1", -1, &del, NULL);
 	sqlite3_prepare_v2(db, "DELETE FROM FAVOURITES WHERE path = ?1", -1, &fav, NULL);
 	sqlite3_prepare_v2(db, "DELETE FROM PLAY_COUNTS WHERE path = ?1", -1, &plays, NULL);
+	sqlite3_prepare_v2(db, "DELETE FROM RATINGS WHERE path = ?1", -1, &stars, NULL);
 	for (int i = 0; select && del && i < count; i++) {
 		if (!paths[i] || !paths[i][0]) {
 			continue;
@@ -6723,7 +7017,7 @@ int library_forget_deleted(const char *const *paths, int count) {
 			removed += sqlite3_changes(db);
 			// A favourite or a count of plays of a file deleted on purpose has
 			// nothing left to point at.
-			sqlite3_stmt *const owned[] = {fav, plays};
+			sqlite3_stmt *const owned[] = {fav, plays, stars};
 			for (size_t k = 0; k < sizeof(owned) / sizeof(owned[0]); k++) {
 				if (!owned[k]) {
 					continue;
@@ -6741,6 +7035,7 @@ int library_forget_deleted(const char *const *paths, int count) {
 	sqlite3_finalize(del);
 	sqlite3_finalize(fav);
 	sqlite3_finalize(plays);
+	sqlite3_finalize(stars);
 
 	// A folder that is gone takes what the walk wrote down about it too, so the
 	// next look for changes does not go looking for it.
@@ -6996,7 +7291,7 @@ static int update_added, update_removed, update_replaced;
 static void update_run(void) {
 	uint32_t started_ms = now_ms();
 	printf("library: looking for changes in %s%s\n", scan_root,
-		   scan_folder_count > 0 ? " (the chosen folders)" : "");
+		   scan_skip_count > 0 ? " (some folders left out)" : "");
 	pthread_mutex_lock(&db_lock);
 	if (!prepare_statements() || !prepare_known()) {
 		fprintf(stderr, "library: cannot look for changes, the database is not answering\n");
@@ -7106,6 +7401,7 @@ static void update_run(void) {
 		exec(sql);
 		// The open lists hold the row ids they were built over: the new rows
 		// are not among them, and the removed ones still are.
+		hidden_albums_fill();
 		bump_generation(GEN_MEDIA);
 	}
 	cue_claimed_rows = false;
@@ -7182,6 +7478,7 @@ static void retag_run(void) {
 		}
 		prune_names();
 		links_check();
+		hidden_albums_fill();
 		bump_generation(GEN_MEDIA);
 	}
 	cue_claimed_rows = false;
@@ -7354,6 +7651,7 @@ static bool reorganize_run(void) {
 		if (done) {
 			organize_state_put(&rules);
 		}
+		hidden_albums_fill();
 		sqlite3_db_release_memory(db);
 	}
 	bump_generation(GEN_MEDIA);
@@ -7552,17 +7850,10 @@ void library_set_detect_changes(bool on) {
 
 void library_set_update_listener(library_update_listener_t listener) { update_listener = listener; }
 
-bool library_card_returned(const char *root) {
-	if (!library_is_open() || scan_running) {
-		return false;
-	}
-	// A card filed under other settings -- changed while it was out, or a
-	// run stopped halfway -- is filed again: on its own, or after Detect
-	// changes.
-	bool unfiled = !organized_as_set();
-	if (!library_detect_changes()) {
-		return unfiled && library_organize_check();
-	}
+// The Detect changes run itself, for library_card_returned() and
+// library_check_now(): the caller has already checked that the index is open
+// and nothing is scanning.
+static bool detect_changes_start(const char *root, bool unfiled) {
 	if (library_track_count() == 0) {
 		printf("library: detect changes: nothing indexed yet, a scan builds the library\n");
 		return false;
@@ -7587,6 +7878,27 @@ bool library_card_returned(const char *root) {
 		return false;
 	}
 	return true;
+}
+
+bool library_card_returned(const char *root) {
+	if (!library_is_open() || scan_running) {
+		return false;
+	}
+	// A card filed under other settings -- changed while it was out, or a
+	// run stopped halfway -- is filed again: on its own, or after Detect
+	// changes.
+	bool unfiled = !organized_as_set();
+	if (!library_detect_changes()) {
+		return unfiled && library_organize_check();
+	}
+	return detect_changes_start(root, unfiled);
+}
+
+bool library_check_now(const char *root) {
+	if (!library_is_open() || scan_running) {
+		return false;
+	}
+	return detect_changes_start(root, !organized_as_set());
 }
 
 bool library_log_database(void) { return config_get_bool("library", "log_database", false); }
@@ -8907,7 +9219,7 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 		// can load its artwork the same way the album list does.
 		if (sqlite3_prepare_v2(db,
 							   "SELECT " ALBUM_GROUP_VALUE ", " ALBUM_GROUP_FIRST("m.path")
-							   " FROM ALBUM_GROUP_TABLE g WHERE foldcase(album) LIKE ?"
+							   " FROM ALBUM_GROUP_TABLE g WHERE " ALBUM_LISTED " AND foldcase(album) LIKE ?"
 							   " ESCAPE '\\' ORDER BY album LIMIT ?",
 							   -1, &stmt, NULL) == SQLITE_OK) {
 			sqlite3_bind_text(stmt, 1, like, -1, SQLITE_TRANSIENT);
@@ -8981,4 +9293,230 @@ bool library_set_lyrics_offset(const char *path, int ms) {
 	sqlite3_finalize(stmt);
 	pthread_mutex_unlock(&db_lock);
 	return saved;
+}
+
+// ---------------------------------------------------------------------------
+// Listening statistics. The library mutex protects close/removal as well as
+// these statements. No SQLite handle escapes onto a worker or outlives a card.
+unsigned library_stats_session(void) {
+	pthread_mutex_lock(&db_lock);
+	unsigned value = stats_session;
+	pthread_mutex_unlock(&db_lock);
+	return value;
+}
+
+unsigned library_stats_revision(void) {
+	pthread_mutex_lock(&db_lock);
+	unsigned value = stats_revision + stats_session + generation[GEN_MEDIA];
+	pthread_mutex_unlock(&db_lock);
+	return value;
+}
+
+void library_stats_record(unsigned session, const char *path, const char *day, double seconds, int plays) {
+	if (!path || !path[0] || !day || (strlen(day) != 10 && day[0]) || seconds < 0 || plays < 0)
+		return;
+	if (seconds == 0 && plays == 0)
+		return;
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	if (db && session == stats_session &&
+	    sqlite3_prepare_v2(
+	        db,
+	        "INSERT INTO LISTENING_DAYS(path,day,name,artist,album,album_value,album_artist,seconds,plays)"
+	        " SELECT "
+	        "?1,?2,name,artist,album,album||char(31)||COALESCE(album_key,''),COALESCE(NULLIF(album_artist,'')"
+	        ",artist),?3,?4"
+	        " FROM MEDIA_TABLE WHERE path=?1 LIMIT 1"
+	        " ON CONFLICT(path,day) DO UPDATE SET "
+	        "seconds=seconds+excluded.seconds,plays=plays+excluded.plays,"
+	        " name=excluded.name,artist=excluded.artist,album=excluded.album,album_value=excluded.album_"
+	        "value,album_artist=excluded.album_artist",
+	        -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(stmt, 2, day, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_double(stmt, 3, seconds);
+		sqlite3_bind_int(stmt, 4, plays);
+		if (sqlite3_step(stmt) != SQLITE_DONE)
+			fprintf(stderr, "stats: could not save listening time: %s\n", sqlite3_errmsg(db));
+		else if (sqlite3_changes(db) > 0)
+			stats_revision++;
+	}
+	sqlite3_finalize(stmt);
+	pthread_mutex_unlock(&db_lock);
+}
+
+static void stats_day(struct tm *date, char out[11]) {
+	date->tm_isdst = -1;
+	mktime(date); // normalize across month/year and DST boundaries
+	strftime(out, 11, "%Y-%m-%d", date);
+}
+
+static void stats_dates(stats_period_t period, time_t now, listening_stats_t *out) {
+	struct tm date;
+	localtime_r(&now, &date);
+	date.tm_hour = 12;
+	date.tm_min = date.tm_sec = 0;
+	if (period == STATS_WEEK)
+		date.tm_mday -= (date.tm_wday + 6) % 7;
+	if (period == STATS_MONTH)
+		date.tm_mday = 1;
+	if (period == STATS_YEAR) {
+		date.tm_mon = 0;
+		date.tm_mday = 1;
+	}
+	if (period == STATS_ALL)
+		date.tm_mday -= 6;
+	char day[11];
+	stats_day(&date, day);
+	if (period != STATS_ALL)
+		snprintf(out->from, sizeof(out->from), "%s", day);
+	int month = date.tm_mon;
+	for (int i = 0; i < LISTENING_STATS_BUCKETS; i++) {
+		stats_day(&date, day);
+		if ((period == STATS_MONTH && date.tm_mon != month) || (period == STATS_YEAR && i == 12) ||
+		    ((period == STATS_WEEK || period == STATS_ALL) && i == 7))
+			break;
+		snprintf(out->bucket_keys[i], 11, "%s", day);
+		if (period == STATS_YEAR) {
+			if (i == 0)
+				out->year_first_weekday = date.tm_wday;
+			out->year_month_start[i] = date.tm_yday;
+			out->bucket_keys[i][7] = '\0';
+		}
+		out->bucket_count++;
+		if (period == STATS_YEAR)
+			date.tm_mon++;
+		else
+			date.tm_mday++;
+	}
+	stats_day(&date, day);
+	if (period == STATS_YEAR)
+		out->year_day_count = out->year_month_start[11] + 31;
+	if (period != STATS_ALL)
+		snprintf(out->until, sizeof(out->until), "%s", day);
+}
+
+static void stats_bind(sqlite3_stmt *s, const listening_stats_t *out) {
+	sqlite3_bind_text(s, 1, out->from, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(s, 2, out->until, -1, SQLITE_TRANSIENT);
+}
+static void stats_copy(sqlite3_stmt *s, int col, char *out, size_t size) {
+	const char *text = (const char *)sqlite3_column_text(s, col);
+	snprintf(out, size, "%s", text ? text : "");
+}
+
+void library_stats_read(stats_period_t period, time_t now, listening_stats_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (period < STATS_WEEK || period > STATS_ALL)
+		period = STATS_WEEK;
+	out->period = period;
+	stats_dates(period, now, out);
+	pthread_mutex_lock(&db_lock);
+	out->session = stats_session;
+	if (!db) {
+		pthread_mutex_unlock(&db_lock);
+		return;
+	}
+	out->available = true;
+	sqlite3_stmt *s = NULL;
+	const char *where = "(?1='' OR (day>=?1 AND day<?2))";
+	char sql[4096];
+	snprintf(sql, sizeof(sql),
+	         "SELECT COALESCE(SUM(seconds),0),COALESCE(SUM(plays),0) FROM LISTENING_DAYS WHERE %s", where);
+	if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+		stats_bind(s, out);
+		if (sqlite3_step(s) == SQLITE_ROW) {
+			out->seconds = sqlite3_column_double(s, 0);
+			out->plays = sqlite3_column_int64(s, 1);
+		}
+	}
+	sqlite3_finalize(s);
+	s = NULL;
+	// All retains the existing lifetime counter; dated ranges deliberately do
+	// not invent dates for plays recorded before this feature was installed.
+	if (period == STATS_ALL &&
+	    sqlite3_prepare_v2(db, "SELECT COALESCE(SUM(plays),0) FROM PLAY_COUNTS", -1, &s, NULL) == SQLITE_OK) {
+		if (sqlite3_step(s) == SQLITE_ROW)
+			out->plays = sqlite3_column_int64(s, 0);
+	}
+	sqlite3_finalize(s);
+	s = NULL;
+	const char *bucket = period == STATS_YEAR ? "substr(day,1,7)" : "day";
+	snprintf(sql, sizeof(sql),
+	         "SELECT %s,SUM(seconds) FROM LISTENING_DAYS WHERE day>=?1 AND day<?2 GROUP BY 1", bucket);
+	if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(s, 1, out->bucket_keys[0], -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(s, 2, period == STATS_ALL ? "9999" : out->until, -1, SQLITE_TRANSIENT);
+		while (sqlite3_step(s) == SQLITE_ROW) {
+			const char *key = (const char *)sqlite3_column_text(s, 0);
+			for (int i = 0; i < out->bucket_count; i++)
+				if (key && !strcmp(key, out->bucket_keys[i]))
+					out->daily_seconds[i] = sqlite3_column_double(s, 1);
+		}
+	}
+	sqlite3_finalize(s);
+	s = NULL;
+	if (period == STATS_YEAR) {
+		const char *daily = "SELECT CAST(strftime('%j',day) AS INTEGER), SUM(plays)"
+							" FROM LISTENING_DAYS WHERE day>=?1 AND day<?2 GROUP BY day";
+		if (sqlite3_prepare_v2(db, daily, -1, &s, NULL) == SQLITE_OK) {
+			stats_bind(s, out);
+			while (sqlite3_step(s) == SQLITE_ROW) {
+				int day = sqlite3_column_int(s, 0) - 1;
+				if (day >= 0 && day < out->year_day_count)
+					out->year_daily_plays[day] = sqlite3_column_int64(s, 1);
+			}
+		}
+		sqlite3_finalize(s);
+		s = NULL;
+	}
+	char source[1024], album_source[2048];
+	if (period == STATS_ALL) {
+		snprintf(source, sizeof(source),
+		         "SELECT p.path,m.name,m.artist,m.album,m.album||char(31)||COALESCE(m.album_key,'') "
+		         "album_value,p.plays"
+		         " ,COALESCE(NULLIF(m.album_artist,''),m.artist) album_artist FROM PLAY_COUNTS p JOIN "
+		         "MEDIA_TABLE m ON m.rowid=(SELECT rowid FROM MEDIA_TABLE WHERE path=p.path LIMIT 1)");
+	} else {
+		snprintf(source, sizeof(source),
+		         "SELECT path,MAX(name) name,MAX(artist) artist,MAX(album) album,MAX(album_value) album_value,"
+		         "MAX(album_artist) album_artist,SUM(plays) plays FROM LISTENING_DAYS WHERE %s GROUP BY path",
+		         where);
+		// Use the current album identity for files still in the library after regrouping.
+		snprintf(album_source, sizeof(album_source),
+		         "SELECT d.path,CASE WHEN m.rowid IS NULL THEN d.album ELSE m.album END album,"
+		         "CASE WHEN m.rowid IS NULL THEN d.album_value ELSE m.album||char(31)||COALESCE(m.album_key,'') END"
+		         " album_value,d.album_artist,d.plays FROM (%s) d LEFT JOIN MEDIA_TABLE m ON "
+		         "m.rowid=(SELECT rowid FROM MEDIA_TABLE WHERE path=d.path LIMIT 1)", source);
+	}
+	for (int kind = 0; kind < STATS_KINDS; kind++) {
+		const char *artist = artist_links ? "COALESCE(l.artist,t.artist,'')" : "COALESCE(t.artist,'')";
+		const char *group = kind == STATS_ARTISTS  ? artist
+		                    : kind == STATS_ALBUMS ? "t.album_value COLLATE NOCASE"
+		                                           : "t.path";
+		const char *name = kind == STATS_ARTISTS ? artist : kind == STATS_ALBUMS ? "t.album" : "t.name";
+		snprintf(sql, sizeof(sql),
+		         "SELECT %s,%s,%s,MIN(t.path),SUM(t.plays),COUNT(DISTINCT t.path) FROM (%s) t %s"
+		         " WHERE t.plays>0 GROUP BY %s ORDER BY SUM(t.plays) DESC,1 COLLATE NOCASE LIMIT %d",
+		         name, kind == STATS_ALBUMS ? "MAX(t.album_artist)" : "MAX(t.artist)", group,
+		         kind == STATS_ALBUMS && period != STATS_ALL ? album_source : source,
+		         (kind == STATS_ARTISTS && artist_links) ? "LEFT JOIN ARTIST_LINK l ON l.path=t.path" : "",
+		         group, LISTENING_STATS_TOP);
+		if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+			stats_bind(s, out);
+			while (sqlite3_step(s) == SQLITE_ROW && out->counts[kind] < LISTENING_STATS_TOP) {
+				stats_rank_t *r = &out->ranks[kind][out->counts[kind]++];
+				stats_copy(s, 0, r->title, sizeof(r->title));
+				stats_copy(s, 1, r->artist, sizeof(r->artist));
+				stats_copy(s, 2, r->value, sizeof(r->value));
+				stats_copy(s, 3, r->path, sizeof(r->path));
+				r->plays = sqlite3_column_int64(s, 4);
+				r->tracks = sqlite3_column_int(s, 5);
+			}
+		} else
+			fprintf(stderr, "stats: ranking query: %s\n", sqlite3_errmsg(db));
+		sqlite3_finalize(s);
+		s = NULL;
+	}
+	pthread_mutex_unlock(&db_lock);
 }
