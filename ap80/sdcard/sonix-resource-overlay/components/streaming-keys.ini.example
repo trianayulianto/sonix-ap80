@@ -12,8 +12,5 @@
 api_key =
 api_secret =
 
-; YouTube Music sign-in: your own OAuth client of type
-; "TVs and Limited Input devices" from Google Cloud.
-[youtube]
-client_id =
-client_secret =
+; YouTube Music needs no key: it searches and plays without an account, and
+; signing in imports a browser session (see ap80/BUILD.md), not a client id.

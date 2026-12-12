@@ -4,29 +4,32 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "src/system/streaming/ytm_auth.h"
+
 // YouTube Music.
 //
 // Same shape as qobuz.h -- search, browse, ask for a track's address, write to
 // the account -- so both pages behave the same way. Underneath, three
 // differences explain every odd choice in here.
 //
-// One: there is no username and password.
+// One: there is no username and password, and signing in is not done here.
 //
-// Qobuz still accepts a direct login; YouTube Music closed that to third-party clients
-// years ago. What is left is the OAuth2 device code flow, the same one
-// televisions use: the player asks for a code, shows it on screen, and the user
-// opens link.ytm.com on a phone and types it in. Meanwhile the player polls
-// every two seconds to see whether it has been authorized. It needs a second
-// device, but it is the only path available and the password never passes
-// through here. On a device with no keyboard, typing five characters on a phone
-// beats spelling out a password with the wheel.
+// YouTube closed direct login to third-party clients years ago, and the OAuth
+// device flow's tokens are minted for the Data API -- InnerTube, the API
+// behind music.youtube.com, does not accept them. What it does accept is the
+// browser's own session: the user exports a Cookie header from music.youtube.com
+// and drops it on the card, and every account request is signed with
+// SAPISIDHASH. ytm_auth.h holds that part; ytm_import_session() below moves the
+// exported file into the player's own session file.
 //
-// Two: the token expires and has to be renewed.
+// Two: the session can die under us.
 //
-// The Qobuz token lasts until revoked. The YouTube Music one lasts a week, and comes
-// with a second token (the refresh token) used to get a new one without redoing
-// the whole flow. Renewal happens automatically when a request returns 401,
-// invisible to both the caller and the user.
+// A cookie lasts about two years, not forever: when it is revoked or stale,
+// YouTube starts refusing the signed requests. The player then retries the
+// request anonymously and stops signing for the rest of the run, so a dead
+// session degrades to the signed-out player instead of breaking search and
+// playback. The session file is kept, so a transient refusal does not sign the
+// user out for good.
 //
 // Three: a track's address may not be an address.
 //
@@ -39,15 +42,9 @@
 //   * DASH (application/dash+xml) -- an MPD, a list of segments to download and
 //     reassemble. This is what hi-res returns.
 //
-// Which one arrives cannot be predicted from the requested quality: it also
-// depends on the application keys in use. Never guess -- read
-// `manifestMimeType` and decide afterwards. ytm_stream_t below carries both
-// cases, and ytmcache.c can download either.
-//
-// The application credentials (client_id, client_secret) are not in here: they
-// are read from a file on the device, see streamkeys.h. YouTube Music revokes them from
-// time to time, so when login starts failing that file is the first thing to
-// check, not this code.
+// Which one arrives cannot be predicted from the requested quality. Never
+// guess -- read `manifestMimeType` and decide afterwards. ytm_stream_t below
+// carries both cases, and ytmcache.c can download either.
 //
 // Every function that talks to the network blocks. Call them from a worker
 // thread, never from the GUI thread -- same rule as http.h, radio.c and
@@ -149,8 +146,7 @@ bool ytm_key_for(long id, char *out, size_t size);
 // Session
 // ---------------------------------------------------------------------------
 
-// Reads the application credentials and the stored tokens. Once at startup,
-// after config_init() and streamkeys_init().
+// Reads the stored session. Once at startup, after config_init().
 void ytm_init(void);
 
 // False when the keys file is missing: the service is not broken, it is off,
@@ -159,42 +155,25 @@ bool ytm_configured(void);
 
 bool ytm_logged_in(void);
 
-// True when an OAuth client is in streaming-keys.ini, so signing in is possible.
-bool ytm_can_sign_in(void);
-const char *ytm_display_name(void); // empty when not logged in
+// The cookie session, for the playback reporter (ytmstats.c). False when
+// signed out, and `*out` is cleared.
+bool ytm_auth_copy(ytm_auth_t *out);
+const char *ytm_display_name(void); // empty when not signed in
 
-// Forgets the tokens, both here and in the configuration.
+// Forgets the session, both here and on the card.
 void ytm_logout(void);
+
+// Imports a browser session dropped in the card's root folder (where Wi-Fi
+// Transfer's upload puts it) or beside device_config.ini: browser.json (or
+// ytmusic-browser.json, ytmusicapi's export) or ytmusic-cookie.txt (the raw
+// Cookie header). False with `why` empty when there is no such file; false
+// with `why` set when there is one but it cannot be used. The file is removed
+// once imported. Blocks (reads a file); call from a worker thread.
+bool ytm_import_session(char *why, size_t why_size);
 
 // Why the last call failed, already in a form fit to display. Empty on success.
 // Per thread, like http_last_error().
 const char *ytm_last_error(void);
-
-// --- device code login -----------------------------------------------------
-
-// What is shown on screen while waiting.
-typedef struct {
-	char user_code[16];			 // the five characters to type
-	char verification_url[256];	 // "link.ytm.com" -- already prefixed with https://
-	char device_code[128];		 // internal: only ytm_login_poll() needs it
-	int interval_secs;			 // how often YouTube Music wants to be polled
-	int expires_secs;			 // how long the code stays valid
-} ytm_login_t;
-
-typedef enum {
-	YTM_LOGIN_PENDING = 0, // nobody has typed the code yet: poll again
-	YTM_LOGIN_OK,			 // logged in; tokens already stored
-	YTM_LOGIN_EXPIRED,	 // the code expired: ask for another
-	YTM_LOGIN_ERROR,		 // ytm_last_error() says what went wrong
-} ytm_login_state_t;
-
-// Asks YouTube Music for a code. Blocks. False on error.
-bool ytm_login_begin(ytm_login_t *out);
-
-// Asks whether anyone has authorized that code. Blocks (one request), and must
-// not be called more often than `interval_secs`. On YTM_LOGIN_OK the tokens
-// are already written to the configuration and ytm_logged_in() is true.
-ytm_login_state_t ytm_login_poll(const ytm_login_t *login);
 
 // ---------------------------------------------------------------------------
 // Requests. Each returns how many items it wrote, or -1 on error
@@ -270,13 +249,20 @@ typedef struct {
 	char media_template[YTM_URL_MAX]; // still contains "$Number$"
 	int start_number;
 	int segment_count;
+
+	// Where YouTube's own player reports a play, from playbackTracking in the
+	// player response. Empty when the response carried none. Used by
+	// ytmstats.c to put the track in the account's history; failure there is
+	// silent and never touches playback.
+	char play_url[YTM_URL_MAX];
+	char watch_url[YTM_URL_MAX];
 } ytm_stream_t;
 
 // Asks where the track is. Blocks. False on error.
 //
-// The struct is large (nearly three kilobytes of URLs: signed DASH ones run past
-// five hundred characters each). The caller allocates it, and it must not go on
-// the stack of a small thread.
+// The struct is large (kilobytes of signed URLs: DASH ones run past five
+// hundred characters each, and the two history URLs are of the same order).
+// The caller allocates it, and it must not go on the stack of a small thread.
 bool ytm_track_stream(long track_id, ytm_stream_t *out);
 
 // The URL of a DASH segment: `media_template` with $Number$ substituted. False
