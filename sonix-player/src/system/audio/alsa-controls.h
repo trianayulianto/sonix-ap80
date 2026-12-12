@@ -85,6 +85,7 @@ int get_dac_nos(void);
 // the DAC to look for the DoP marker instead of reading the words as PCM, so
 // leaving it on would turn the next ordinary track into noise.
 void set_dac_dop(int enabled);
+int get_dac_dop(void);
 
 // DSD gain compensation, 0..6, where the number is the compensation in dB and
 // 0 is none.

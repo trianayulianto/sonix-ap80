@@ -631,6 +631,8 @@ void alsa_set_dsd_gain_index(int index) {
 	}
 }
 
+int get_dac_dop(void) { return current_dop < 0 ? 0 : current_dop; }
+
 void set_dac_dop(int enabled) {
 	enabled = enabled ? 1 : 0;
 	if (enabled == current_dop) {
