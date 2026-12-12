@@ -386,11 +386,7 @@ static void ensure_storage_gadget(void) {
 	(void)rc;
 }
 
-// Makes the host enumerate the gadget again, without rebuilding it: the same
-// soft-disconnect toggle DAC mode uses (usbdac.c). Silently does nothing on a
-// controller with no such node, where the medium simply appears the way it
-// always has.
-static void storage_reenumerate(void) {
+static const char *storage_disconnect_node(void) {
 	static const char *const PATHS[] = {
 		"/sys/class/usb_gadget/android0/soft_disconnect",
 		STORAGE_GADGET "/soft_disconnect",
@@ -398,20 +394,11 @@ static void storage_reenumerate(void) {
 	};
 
 	for (int i = 0; PATHS[i]; i++) {
-		if (access(PATHS[i], W_OK) != 0) {
-			continue;
+		if (access(PATHS[i], W_OK) == 0) {
+			return PATHS[i];
 		}
-		char cmd[256];
-		snprintf(cmd, sizeof(cmd), "echo 1 > %s", PATHS[i]);
-		int rc = system(cmd);
-		(void)rc;
-		usleep(300 * 1000);
-		snprintf(cmd, sizeof(cmd), "echo 0 > %s", PATHS[i]);
-		rc = system(cmd);
-		(void)rc;
-		fprintf(stderr, "usb: re-enumerated with the medium in, via %s\n", PATHS[i]);
-		return;
 	}
+	return NULL;
 }
 
 // True when a HOST has actually enumerated the bound gadget -- the check that
@@ -468,28 +455,21 @@ static bool udc_configured(void) {
 	return configured;
 }
 
-// Takes the storage gadget off the USB controller. Used both to hand the
-// controller to ADB and to stop paying for the PHY while the device sits in
-// standby with no cable.
-// Binds the gadget to the controller, or lets go of it. Two writes to one file:
-// the controller's name to take it, an empty line to give it back.
-//
-// Written straight, not through a shell, and for the same reason as first_udc()
-// above: this pair runs on the standby and wake path, which is exactly when
-// music is playing with the screen dark. A fork here is heard.
-static bool gadget_write_udc(const char *text) {
-	FILE *f = fopen(STORAGE_GADGET "/UDC", "w");
+// Write directly: forking a shell is audible on the standby and wake paths.
+// Check close too, since the write to the driver can be buffered.
+static bool gadget_write_line(const char *path, const char *text) {
+	FILE *f = fopen(path, "w");
 	if (!f) {
 		return false;
 	}
 	bool ok = fprintf(f, "%s\n", text) >= 0;
 	if (fclose(f) != 0) {
-		ok = false; // the driver refusing the bind surfaces here, at close
+		ok = false;
 	}
 	return ok;
 }
 
-static void gadget_unbind(void) { gadget_write_udc(""); }
+static void gadget_unbind(void) { gadget_write_line(STORAGE_GADGET "/UDC", ""); }
 
 // Puts the gadget back on the controller. False when there is no gadget to put
 // back -- it has never been built, or something removed it -- and the caller
@@ -499,7 +479,7 @@ static bool gadget_rebind(void) {
 	if (access(STORAGE_GADGET "/UDC", W_OK) != 0 || !first_udc(udc, sizeof(udc))) {
 		return false;
 	}
-	return gadget_write_udc(udc);
+	return gadget_write_line(STORAGE_GADGET "/UDC", udc);
 }
 
 // Called right before ADB's init script starts: two gadgets cannot bind at
@@ -823,30 +803,39 @@ static void storage_export(void) {
 	}
 
 	// With ADB holding the USB controller its gadget must carry the storage
-	// too -- a second gadget can never bind. Otherwise the player's own,
-	// already-bound gadget just gets the medium inserted: one write into
-	// lun.0/file.
+	// too -- a second gadget can never bind.
 	if (adb_gadget_bound()) {
 		composite_export();
 		export_mode = EXPORT_ADB_COMPOSITE;
 	} else {
-		char cmd[512];
-		snprintf(cmd, sizeof(cmd), "echo %s > " STORAGE_GADGET "/functions/mass_storage.0/lun.0/file", sd_device);
-		int rc = system(cmd);
-		fprintf(stderr, "usb: medium inserted (%s), exit code %d\n", sd_device, rc);
-		if (rc != 0) {
+		// Phones may only probe the reader once, so reconnect with the card
+		// already in it. Disconnect while it is still empty: a PC can start
+		// reading as soon as lun.0/file is set, and a reset then cuts that
+		// read short. Without a disconnect node just insert the medium.
+		const char *toggle = storage_disconnect_node();
+		if (toggle) {
+			if (!gadget_write_line(toggle, "1")) {
+				fprintf(stderr, "usb: cannot disconnect the empty reader; export abandoned\n");
+				storage_restore();
+				return;
+			}
+			usleep(300 * 1000);
+		}
+
+		bool inserted =
+			!dac_owns_usb && gadget_write_line(STORAGE_GADGET "/functions/mass_storage.0/lun.0/file", sd_device);
+		if (inserted) {
+			export_mode = EXPORT_OWN_GADGET;
+		}
+		// Restore the link even on insert failure. If only the reconnect
+		// fails, storage_restore must withdraw the medium before remounting.
+		bool online = !toggle || gadget_write_line(toggle, "0");
+		if (!inserted || !online) {
+			fprintf(stderr, "usb: %s failed; export abandoned\n", inserted ? "reader reconnect" : "medium insert");
 			storage_restore();
 			return;
 		}
-		export_mode = EXPORT_OWN_GADGET;
-
-		// And then the host is asked to look again. It enumerated a card reader
-		// with no card in it -- that emptiness is what tells a PC apart from a
-		// wall charger -- and a PC will poll until the medium turns up, but a
-		// phone reads the LUN once, at attach, and never comes back to it. A
-		// short soft-disconnect is a re-plug as far as the host is concerned,
-		// and this time there is a card in the slot.
-		storage_reenumerate();
+		fprintf(stderr, "usb: medium inserted (%s)%s\n", sd_device, toggle ? ", reader reconnected" : "");
 	}
 
 	// What the controller thinks now, for the log: "CONFIGURED" means the PC
