@@ -101,6 +101,7 @@ typedef struct {
 typedef struct {
 	long id;
 	char id_text[YTM_ID_MAX];
+	char remove_id[YTM_ID_MAX]; // audio playlist from the Library menu, not the album browse id
 	char title[YTM_TITLE_MAX];
 	char artist[YTM_NAME_MAX];
 	char cover[YTM_COVER_MAX];
@@ -117,10 +118,9 @@ typedef struct {
 } ytm_artist_t;
 
 typedef struct {
-	// The only thing in all of YouTube Music without a numeric identifier: playlists are
-	// addressed by UUID ("854e65fb-857a-4db3-..."), hence the string here and in
-	// the functions that take it.
-	char id[YTM_ID_MAX];
+	char id[YTM_ID_MAX]; // browse id, including the VL prefix
+	bool can_delete;
+	bool can_remove;
 	char name[YTM_TITLE_MAX];
 	char owner[YTM_NAME_MAX];
 	char image[YTM_COVER_MAX];
@@ -302,7 +302,7 @@ bool ytm_favorite_remove_track(long track_id);
 int ytm_favorite_track_ids(long *out, int max);
 
 bool ytm_favorite_add_album(const char *album_id);
-bool ytm_favorite_remove_album(const char *album_id);
+bool ytm_favorite_remove_album(const char *playlist_id);
 
 bool ytm_playlist_delete(const char *playlist_id);
 bool ytm_playlist_create(const char *name, char *out_id, size_t out_size);
