@@ -49,8 +49,9 @@ lv_obj_t *musicsettings_screen;
 // ---------------------------------------------------------------------------
 // Filters: the CS43198's four digital filters, the same set the stock player
 // exposes (ALSA "Digital Filter" 0..3, decompile FUN_004803e0). The ES9219
-// (AP80 Pro Max) has two, fast and slow roll-off, kept under a key of their
-// own: an index saved for the four-filter list means another filter there.
+// (AP80 Pro Max) has two, linear phase and hybrid fast roll-off (datasheet
+// names; the config and language keys keep their older names), kept under a
+// key of their own: an index saved for the four-filter list means another filter there.
 // ---------------------------------------------------------------------------
 
 static lv_obj_t *dacfilter_screen;

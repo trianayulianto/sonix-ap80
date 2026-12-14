@@ -491,6 +491,24 @@ The statistics come from the Rage-os fork, and the power key, back arrow and
 star rating ideas from Compas player (see Credits). Your sign-ins, keys and
 settings are kept by the update.
 
+New in 2.1.1:
+
+- **Fix: music no longer jumps back on its own with a wired headset remote.**
+  Holding a remote button now seeks until you let go, and a hold that never
+  ends (for example when the plug is pulled mid-press) is dropped instead of
+  moving the music back by 20 seconds.
+- **Fix: MP3 audiobooks with several chapters** get the right chapter start
+  times (from upstream Sonix).
+- **Fix: USB-C headphones keep the sound** when Bluetooth headphones disconnect,
+  instead of the sound moving to the empty 3.5 mm jack (from upstream Sonix).
+- **USB card sharing** is offered to a computer also when the card was put in
+  after the player was switched on.
+- **DAC filter names** now match the ES9219 datasheet: *Linear phase, fast
+  roll-off* (factory) and *Hybrid, fast roll-off*. Your saved choice stays.
+
+The USB card sharing and filter name fixes come from the Jaegerwood fork of
+this port (see Credits). Your sign-ins, keys and settings are kept by the update.
+
 ## How it works
 
 ```
@@ -621,6 +639,9 @@ This fork stands on other people's work. Thank you.
 | Similar artists, artist pictures and fan counts for Discover | [Deezer](https://developers.deezer.com) public API | Deezer | data from the service, no code |
 | Album and track data for Find tags online | [MusicBrainz](https://musicbrainz.org) | the MusicBrainz community | CC0 data |
 | Downloaded lyrics | [LRCLIB](https://lrclib.net) (already used by Sonix) | the LRCLIB community | data from the service |
+| MP3 chapter count fix | Sonix Player pull request 114 | Ed Johnson-Williams | GPL v3 |
+| USB-C headphones keep the sound after Bluetooth disconnects | Sonix Player pull request 201 | prasenjit-mitra | GPL v3 |
+| USB card sharing for a card inserted after start-up, ES9219 filter names from the datasheet | [Jaegerwood/sonix-ap80](https://github.com/Jaegerwood/sonix-ap80) (fork of this port) | Rob Rogers (Jaegerwood) | GPL v3 |
 | `.m4b` files that showed 0:00 | [chrsgrhm/sonix-player](https://github.com/chrsgrhm/sonix-player) | Chris Graham | GPL v3 |
 | Target curves for AutoEq (Diamond β, HiFiEndgame, PEQdB Ultra and the others in the list) | [PEQdB](https://peqdb.com/) studio; the curves' own authors are named there (Diamond: S. Chala, *An Optimized Headphone Target Response Curve*) | PEQdB and the authors of each curve | curve values only, as differences from AutoEq's target |
 | AutoEq targets the differences are taken from | [AutoEq](https://github.com/jaakkopasanen/AutoEq) `targets/` | Jaakko Pasanen | curve values only |

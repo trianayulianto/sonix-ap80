@@ -28,10 +28,6 @@ bool seekpolicy_can_start(seek_status_t status, bool live, double total) {
 
 bool seekpolicy_can_commit(seek_status_t status) { return status != SEEK_STATUS_STOPPED; }
 
-bool seekpolicy_headset_hold_steps(uint32_t now_ms, uint32_t last_repeat_ms) {
-	return (int32_t)(now_ms - last_repeat_ms) <= SEEKPOLICY_HEADSET_STEP_MS;
-}
-
-bool seekpolicy_headset_hold_lost(uint32_t now_ms, uint32_t last_repeat_ms) {
-	return (int32_t)(now_ms - last_repeat_ms) >= SEEKPOLICY_HEADSET_LOST_MS;
+bool seekpolicy_headset_hold_expired(uint32_t now_ms, uint32_t held_since_ms) {
+	return (int32_t)(now_ms - held_since_ms) >= SEEKPOLICY_HEADSET_MAX_MS;
 }

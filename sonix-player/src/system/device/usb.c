@@ -1192,11 +1192,29 @@ static void *usb_thread(void *arg) {
 	return NULL;
 }
 
+// Called at start-up and again whenever a card is mounted (storage's attach):
+// a player started without a card would otherwise never offer USB storage
+// until the next restart. Once a card has been seen, later calls do nothing.
+static pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool start_settled;
+
+static void usb_start_locked(const char *device, const char *mount_point);
+
 void usb_start(const char *device, const char *mount_point) {
-	if (!device || !device[0] || !mount_point || !mount_point[0]) {
-		fprintf(stderr, "usb: no card device/mount known; USB mode disabled\n");
-		return; // host build, or no card: nothing to export
+	pthread_mutex_lock(&start_lock);
+	if (!start_settled) {
+		usb_start_locked(device, mount_point);
 	}
+	pthread_mutex_unlock(&start_lock);
+}
+
+static void usb_start_locked(const char *device, const char *mount_point) {
+	if (!device || !device[0] || !mount_point || !mount_point[0]) {
+		fprintf(stderr, "usb: no card device/mount known; USB mode waits for a card\n");
+		return; // host build, or no card yet: nothing to export
+	}
+	// From here on the answer does not change with the card: decided once.
+	start_settled = true;
 
 	bool any_vbus = false;
 	for (size_t i = 0; i < sizeof(VBUS_CANDIDATES) / sizeof(VBUS_CANDIDATES[0]); i++) {

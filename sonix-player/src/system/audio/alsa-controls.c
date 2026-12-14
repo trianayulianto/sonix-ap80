@@ -444,8 +444,10 @@ int alsa_output_key(void) { return detect_output() * 2 + (want_balance_lineout()
 // filter (0..3):
 //   0 fast roll-off, low latency      1 fast roll-off, phase compensated
 //   2 slow roll-off, low latency      3 slow roll-off, phase compensated
-// On the ES9219 there are two: 0 fast roll-off (written as 0) and 1 slow
-// roll-off (written as 6, the one other value its driver keeps).
+// On the ES9219 there are two. Its datasheet defines only two values of
+// FILTER_SHAPE (register 7, bits 7:5): 000 linear phase fast roll-off and 110
+// hybrid fast roll-off; the rest are reserved. The driver passes 6 through and
+// turns anything else into 0, so index 0 writes 0 and index 1 writes 6.
 static int current_filter = -1;
 
 void set_dac_filter(int filter) {

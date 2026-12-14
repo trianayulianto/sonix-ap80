@@ -986,6 +986,12 @@ static void card_databases_attach(const char *root) {
 	btlog_card_attach(root);
 
 	printf("storage: card databases reopened on %s\n", root);
+
+#ifndef HOST_BUILD
+	// USB storage is set up at start-up only when a card is there; a card that
+	// arrives later brings it up here (a no-op once it runs).
+	usb_start(storage_sd_device(), storage_sd_root());
+#endif
 }
 
 void storage_card_files_recheck(void) {
@@ -1636,18 +1642,52 @@ static bool mapped_action_repeats(keymap_button_t button) {
 #define SEEK_REPEAT_MS 250	 // and another step every quarter second
 
 // A seek whose release never arrives -- a lost value-0, or the node gone away
-// -- must not stay open for ever: after this long the scrub is committed and
-// the hold is dropped. A headset hold is re-armed only by the driver's 200 ms
-// repeat (SEEKPOLICY_HEADSET_LOST_MS after the last one), never by the app's
-// own step timer, so its deadline runs as soon as the repeats stop. A case
-// button has no such evidence: the app owns its repeat timer, so the cap is
-// long enough that a deliberate hold is never cut short.
+// -- must not stay open for ever: after this long the hold is dropped. A hold
+// that ends this way did not end under the thumb, so its scrub is cancelled,
+// not landed: the music carries on from where it is, and the bar goes back to
+// it. A case button is also asked at every step whether it is still down (see
+// key_still_down()), so this is only the last resort there; a headset hold has
+// nothing to ask and is cut off sooner (SEEKPOLICY_HEADSET_MAX_MS).
 #define SEEK_DEADLINE_BUTTON_MS 60000
 
-// A headset hold whose deadline committed early: the remaining value-1 repeats
-// are the same physical hold, not a new one. If its release is lost the latch
-// is dropped after this long, so the button is not dead for the session.
+// A headset hold that was cut off: if the button is in fact still down, its
+// release is still to come and must not be taken for anything. If the release
+// is lost too, the latch is dropped after this long, so the button is not dead
+// for the session.
 #define HEADSET_HOLD_CONSUMED_MS 5000
+
+// Whether the headset socket has a plug in it, as the sound switch says. The
+// remote's driver stops reading as soon as the plug comes out, without ending
+// a hold that was open, so a hold with nothing in the socket is no hold. A
+// board without the switch counts as plugged: nothing to go by.
+static bool headset_plugged(void) {
+	FILE *f = fopen("/sys/class/switch/headset/state", "r");
+	if (!f) {
+		return true;
+	}
+	int state = 1;
+	if (fscanf(f, "%d", &state) != 1) {
+		state = 1;
+	}
+	fclose(f);
+	return state != 0;
+}
+
+// Whether the input core still has `code` down on this node. A release that
+// was lost on the way to this reader (the event queue overflowing, say) is
+// still known there. When it cannot be asked, the key counts as down.
+static bool key_still_down(int fd, int code) {
+	enum { BITS = 8 * sizeof(unsigned long) };
+	unsigned long keys[KEY_MAX / BITS + 1];
+	if (code < 0 || code > KEY_MAX) {
+		return true;
+	}
+	memset(keys, 0, sizeof(keys));
+	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
+		return true;
+	}
+	return (keys[code / BITS] >> (code % BITS)) & 1UL;
+}
 
 static double seek_seconds(bool forward) {
 	return (double)(forward ? seek_forward_seconds : seek_back_seconds);
@@ -2019,8 +2059,6 @@ static void *input_thread_func(void *arg) {
 	// start a second scrub or a second commit on release.
 	int headset_hold_consumed = -1;
 	uint32_t headset_hold_consumed_until = 0;
-	// When the driver last said the held headset hold code is still down.
-	uint32_t headset_repeat_at = 0;
 
 	for (;;) {
 		// The deadline is whatever the held key is waiting for; with nothing
@@ -2076,19 +2114,19 @@ static void *input_thread_func(void *arg) {
 			now = now_ms();
 
 			// A seek whose release never arrived -- the node went away, or the
-			// value-0 was lost -- is committed here rather than left to freeze
-			// the position for good. The hold is then dropped: a later value-1
-			// is a new press, not a continuation of this one.
+			// value-0 was lost -- is dropped here rather than left to freeze
+			// the position for good, and dropped without moving the music:
+			// nobody let go of it at this point. A later value-1 is a new
+			// press, not a continuation of this one.
 			if (seeked && (int32_t)(now - seek_deadline) >= 0) {
-				// A headset hold that outlives the deadline is not a new hold
-				// when the driver's next value-1 arrives: remember the code
-				// and swallow its repeats until the physical release.
+				// The button may still be down: its release, when it comes,
+				// belongs to this hold.
 				if (info->headset && (held == KEY_FASTFORWARD || held == KEY_REWIND)) {
 					headset_hold_consumed = held;
 					headset_hold_consumed_until = now + HEADSET_HOLD_CONSUMED_MS;
 				}
-				printf("input: %s seek hold %d ended without a release\n", node, held);
-				device_state_scrub_commit();
+				printf("input: %s seek hold %d ended without a release; the seek is dropped\n", node, held);
+				device_state_scrub_cancel();
 				seeked = false;
 				held_repeated = false;
 				deferred = false;
@@ -2124,22 +2162,39 @@ static void *input_thread_func(void *arg) {
 				}
 				bool seeking = key_seeks_held(held, info->headset);
 				bool seek_started = false;
-				// A headset hold steps only while the driver's repeats keep
-				// coming: the timer firing says nothing about the key.
-				bool headset_quiet = info->headset && seeking && seeked &&
-									 !seekpolicy_headset_hold_steps(now, headset_repeat_at);
-				if (headset_quiet) {
-					seek_started = true; // still the same hold, just no step
-				} else if (!suppressed) {
+				// Before another step, whether the hold is still there at all.
+				// A case button whose release this reader never got, but which
+				// the input core has seen come up, ends here as if released. A
+				// headset hold whose plug has left the socket will never get
+				// its release: it is dropped without a seek.
+				if (seeking && seeked && !info->headset && !key_still_down(fd, held)) {
+					printf("input: %s key %d is up, its release was not read; the seek lands\n", node, held);
+					device_state_scrub_commit();
+					seeked = false;
+					held_repeated = false;
+					deferred = false;
+					seek_deadline = 0;
+					held = -1;
+					continue;
+				}
+				if (seeking && seeked && info->headset && !headset_plugged()) {
+					printf("input: %s headset unplugged during hold %d; the seek is dropped\n", node, held);
+					device_state_scrub_cancel();
+					seeked = false;
+					held_repeated = false;
+					deferred = false;
+					seek_deadline = 0;
+					held = -1;
+					continue;
+				}
+				if (!suppressed) {
 					seek_started = repeat_held(held, info->headset);
 				}
 				if (seeking && seek_started) {
 					// From here the release has nothing left to do: the press
 					// became a seek and must not also change track. A headset's
-					// deadline is moved by the driver's value-1 repeats alone
-					// (see the press path), so it is left alone here. A case
-					// button repeats on this thread's timer, which is not
-					// evidence about the physical key: it gets one long cap.
+					// deadline was set when the hold began (see the press
+					// path). A case button gets one long cap.
 					if (!info->headset && !seeked) {
 						seek_deadline = now + SEEK_DEADLINE_BUTTON_MS;
 					}
@@ -2226,17 +2281,16 @@ static void *input_thread_func(void *arg) {
 					headset_hold_consumed = -1; // the release was lost; this is a new press
 				}
 				if (held == ev.code) {
-					// The driver's 200 ms repeat: still held, and the only thing
-					// that keeps an open headset seek alive.
-					headset_repeat_at = now_ms();
-					if (seeked) {
-						seek_deadline = headset_repeat_at + SEEKPOLICY_HEADSET_LOST_MS;
-					}
+					continue; // the same hold: the input core passes no repeats, but nothing is lost
+				}
+				if (!headset_plugged()) {
+					// The remote's line as the plug moves in the socket, not a
+					// thumb on the button.
+					printf("input: %s headset hold %d ignored, no plug in the socket\n", node, ev.code);
 					continue;
 				}
 				held = ev.code;
 				held_since = now_ms();
-				headset_repeat_at = held_since;
 				deferred = false;
 				seeked = false;
 				held_repeated = false;
@@ -2245,7 +2299,7 @@ static void *input_thread_func(void *arg) {
 					seeked = true;
 					held_repeated = true;
 					next_repeat = now_ms() + SEEK_REPEAT_MS;
-					seek_deadline = headset_repeat_at + SEEKPOLICY_HEADSET_LOST_MS;
+					seek_deadline = held_since + SEEKPOLICY_HEADSET_MAX_MS;
 					printf("input: %s headset hold %d -> %s\n", node, ev.code,
 						   seekpolicy_headset_forward(ev.code) ? "forward" : "back");
 				} else {
@@ -2431,9 +2485,14 @@ static void *input_thread_func(void *arg) {
 	}
 
 	// A node that disappears mid-hold (the headset unplugged) has no release to
-	// commit the scrub, and no reader to wait out the click window.
+	// end the scrub, and no reader to wait out the click window. Nobody let go
+	// of a headset hold here, so its scrub is dropped; a case button's lands.
 	if (seeked) {
-		device_state_scrub_commit();
+		if (info->headset) {
+			device_state_scrub_cancel();
+		} else {
+			device_state_scrub_commit();
+		}
 	}
 	if (hook_clicks_pending(&hook)) {
 		hook_clicks_cancel(&hook);

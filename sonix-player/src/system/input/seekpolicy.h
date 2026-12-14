@@ -36,18 +36,22 @@ bool seekpolicy_can_start(seek_status_t status, bool live, double total);
 // Only a commit needs somewhere to seek to: a pause is still on the track.
 bool seekpolicy_can_commit(seek_status_t status);
 
-// A headset hold is only known to be down while the driver keeps repeating its
-// value-1, about every 200 ms. The app's own step timer is no evidence of that:
-// if the release is lost (a jack being plugged in can send a hold with no
-// release at all), a hold judged by the timer never ends, and the scrub runs
-// the position back to zero and keeps it there while the music plays on.
+// How long a headset hold may scrub.
 //
-// So a held headset key steps only while a repeat has arrived recently, and
-// the hold is over once none has arrived for a while. Times are in ms from the
-// same clock; the subtraction is wrap-safe.
-#define SEEKPOLICY_HEADSET_STEP_MS 450
-#define SEEKPOLICY_HEADSET_LOST_MS 1000
-bool seekpolicy_headset_hold_steps(uint32_t now_ms, uint32_t last_repeat_ms);
-bool seekpolicy_headset_hold_lost(uint32_t now_ms, uint32_t last_repeat_ms);
+// The shipped earpods driver reports a hold once: a single value-1 after its
+// 500 ms hold time, then nothing until the button comes up and the value-0
+// arrives. (It does re-send value-1 every 200 ms internally, but the input
+// core passes a key event on only when the key's state changes, so those
+// never reach the reader.) So while the key is down there is no evidence of
+// it at all, and the step timer is what moves the scrub on.
+//
+// A release can be lost -- the driver stops reading the remote the moment the
+// plug leaves the socket, and sends nothing for a hold that was open -- and a
+// hold that never ends would run the position back to zero. So a hold is cut
+// off after this long, and a hold that is cut off, or whose headset is pulled
+// out, is dropped rather than landed: the music stays where it is playing.
+// Times are in ms from the same clock; the subtraction is wrap-safe.
+#define SEEKPOLICY_HEADSET_MAX_MS 30000
+bool seekpolicy_headset_hold_expired(uint32_t now_ms, uint32_t held_since_ms);
 
 #endif /* SEEKPOLICY_H */
