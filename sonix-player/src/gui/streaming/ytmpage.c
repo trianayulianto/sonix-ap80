@@ -114,7 +114,7 @@ typedef struct {
 	long id;   // numeric identifier: artists only
 	int index; // which track playback starts from; which showcase for the featured lists
 	int offset; // which entry this page starts at: 0 = new list
-	bool library_album;
+	bool from_library;
 	ytm_signin_step_t login_step;
 } job_t;
 
@@ -1408,9 +1408,9 @@ static void *worker_main(void *arg) {
 		int want = YTM_MAX_HELD - off;
 		// TV controls page size. Clipping a 100-row response to 50 would
 		// skip half the songs when following the continuation.
-		bool account_list = job.kind == JOB_FAV_TRACKS || job.kind == JOB_FAV_ALBUMS ||
-							job.kind == JOB_USER_PLAYLISTS || job.kind == JOB_PLAYLIST_TRACKS || job.library_album;
-		if (want > YTM_PAGE_LIMIT && !(account_list && ytm_oauth_logged_in())) {
+		bool library_or_playlist = job.from_library || job.kind == JOB_FAV_TRACKS || job.kind == JOB_FAV_ALBUMS ||
+								   job.kind == JOB_USER_PLAYLISTS || job.kind == JOB_PLAYLIST_TRACKS;
+		if (want > YTM_PAGE_LIMIT && !(library_or_playlist && ytm_oauth_logged_in())) {
 			want = YTM_PAGE_LIMIT;
 		}
 
@@ -1463,8 +1463,8 @@ static void *worker_main(void *arg) {
 			break;
 
 		case JOB_ALBUM_TRACKS:
-			n = job.library_album ? ytm_library_album_tracks(job.id_text, off, result_tracks + off, want)
-								  : ytm_album_tracks(job.id_text, off, result_tracks + off, want);
+			n = job.from_library ? ytm_library_album_tracks(job.id_text, off, result_tracks + off, want)
+								 : ytm_album_tracks(job.id_text, off, result_tracks + off, want);
 			snprintf(result_title, sizeof(result_title), "%.150s", job.text);
 			break;
 		case JOB_ARTIST_ALBUMS:
@@ -1472,9 +1472,8 @@ static void *worker_main(void *arg) {
 			snprintf(result_title, sizeof(result_title), "%.150s", job.text);
 			break;
 		case JOB_PLAYLIST_TRACKS:
-			// The only list requested by text rather than by number: YouTube Music
-			// playlists are named by UUID.
-			n = ytm_playlist_tracks(job.id_text, off, result_tracks + off, want);
+			n = job.from_library ? ytm_library_playlist_tracks(job.id_text, off, result_tracks + off, want)
+								 : ytm_playlist_tracks(job.id_text, off, result_tracks + off, want);
 			snprintf(result_title, sizeof(result_title), "%.150s", job.text);
 			break;
 
@@ -1584,7 +1583,7 @@ static void *worker_main(void *arg) {
 			break;
 		}
 
-		if (account_list || job.kind == JOB_SEARCH_PLAYLISTS) {
+		if (library_or_playlist || job.kind == JOB_SEARCH_PLAYLISTS) {
 			result_more = n > 0 && ytm_more_pages();
 		} else {
 			result_more = n == YTM_PAGE_LIMIT;
@@ -1691,6 +1690,7 @@ static void list_nav_commit(void) {
 		// step forward: the whole job is compared, not only the kind, or two
 		// albums in a row would not stack.
 		bool same = have_current_list && current_list_job.kind == inflight_job.kind &&
+					current_list_job.from_library == inflight_job.from_library &&
 					current_list_job.id == inflight_job.id &&
 					strcmp(current_list_job.id_text, inflight_job.id_text) == 0 &&
 					strcmp(current_list_job.text, inflight_job.text) == 0;
@@ -1822,7 +1822,7 @@ static void row_clicked_cb(lv_event_t *e) {
 	case JOB_ARTIST_ALBUMS:
 	case JOB_FEATURED:
 		job.kind = JOB_ALBUM_TRACKS;
-		job.library_album = list_kind == JOB_FAV_ALBUMS;
+		job.from_library = list_kind == JOB_FAV_ALBUMS;
 		snprintf(job.id_text, sizeof(job.id_text), "%s", result_albums[index].id_text);
 		snprintf(job.text, sizeof(job.text), "%s", result_albums[index].title);
 		run(&job, "loading");
@@ -1838,6 +1838,7 @@ static void row_clicked_cb(lv_event_t *e) {
 	case JOB_SEARCH_PLAYLISTS:
 	case JOB_USER_PLAYLISTS:
 		job.kind = JOB_PLAYLIST_TRACKS;
+		job.from_library = list_kind == JOB_USER_PLAYLISTS;
 		snprintf(job.id_text, sizeof(job.id_text), "%s", result_playlists[index].id);
 		snprintf(job.text, sizeof(job.text), "%s", result_playlists[index].name);
 		run(&job, "loading");

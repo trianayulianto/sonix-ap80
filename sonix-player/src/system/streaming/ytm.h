@@ -138,8 +138,9 @@ bool ytm_login_begin(ytm_login_t *code);
 ytm_login_state_t ytm_login_poll(ytm_login_t *code);
 void ytm_login_cancel(void);
 
-// Album opened from the OAuth library (TV gives an audio-playlist browse ID).
+// Open items from the account library, not the public search results.
 int ytm_library_album_tracks(const char *id, int offset, ytm_track_t *out, int max);
+int ytm_library_playlist_tracks(const char *id, int offset, ytm_track_t *out, int max);
 
 // The cookie session, for the playback reporter (ytmstats.c). False when
 // signed out, and `*out` is cleared.

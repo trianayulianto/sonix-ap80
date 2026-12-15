@@ -174,6 +174,33 @@ static void library(void) {
 	assert(sent == queued);
 }
 
+static void playlist_tracks(void) {
+	ytm_playlist_t p;
+	ytm_track_t t;
+	char key[YTM_ID_MAX];
+	expect(TV, "FEmusic_liked_playlists", 200, GRID(CARD("VLPLprivate")));
+	assert(ytm_user_playlists(0, &p, 1) == 1);
+	expect(TV, "\"browseId\":\"VLPLprivate\"", 200, "{\"contents\":{\"playlistVideoListRenderer\":{"
+		"\"contents\":[" SONG("31") "],\"continuations\":[{\"nextContinuationData\":{\"continuation\":\"more-private\"}}]}}}");
+	assert(ytm_library_playlist_tracks(p.id, 0, &t, 1) == 1 && ytm_more_pages());
+	assert(t.streamable && t.track_number == 1 && ytm_key_for(t.id, key, sizeof(key)) && !strcmp(key, "track31"));
+	expect(TV, "\"continuation\":\"more-private\"", 200,
+		"{\"continuationContents\":{\"playlistVideoListContinuation\":{\"contents\":[" SONG("32") "]}}}");
+	assert(ytm_library_playlist_tracks(p.id, 1, &t, 1) == 1 && !ytm_more_pages());
+	assert(t.track_number == 2 && !strcmp(t.title, "Song 32"));
+
+	// A denied private read must not retry anonymously or look like an empty list.
+	expect(TV, "\"browseId\":\"VLPLprivate\"", 403, "{}");
+	assert(ytm_library_playlist_tracks("PLprivate", 0, &t, 1) < 0 && ytm_oauth_logged_in());
+
+	// A playlist opened from search stays on the public client even with OAuth.
+	expect(WEB, "\"browseId\":\"VLPLpublic\"", 200,
+		"{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"public01\"}}}");
+	assert(ytm_playlist_tracks("PLpublic", 0, &t, 1) == 1 && ytm_oauth_logged_in());
+	assert(ytm_key_for(t.id, key, sizeof(key)) && !strcmp(key, "public01"));
+	assert(sent == queued);
+}
+
 static void pages(void) {
 	ytm_album_t a;
 	ytm_track_t t;
@@ -250,6 +277,10 @@ static void cookies(void) {
 	expect(COOKIE, "VLLM", 200, "{\"musicPlaylistShelfRenderer\":{\"contents\":[]}}");
 	assert(ytm_import_session(why, sizeof(why)) && ytm_cookie_logged_in());
 	assert(!ytm_oauth_logged_in() && access("browser.json", F_OK));
+	ytm_track_t track;
+	expect(COOKIE, "\"browseId\":\"VLPLprivate\"", 200,
+		"{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"cookie01\"}}}");
+	assert(ytm_library_playlist_tracks("VLPLprivate", 0, &track, 1) == 1);
 	for (int i = 0; i < 3; i++) {
 		ytm_init();
 		expect(COOKIE, "browseId", 200, CHALLENGE);
@@ -266,6 +297,8 @@ int main(void) {
 	assert(mkdtemp(folder) && !chdir(folder));
 	ytm_init();
 	assert(!ytm_can_sign_in() && !ytm_logged_in());
+	ytm_track_t track;
+	assert(ytm_library_playlist_tracks("VLPLprivate", 0, &track, 1) < 0 && !strcmp(ytm_last_error(), "ytm_not_signed_in"));
 	cookies();
 	ytm_logout();
 	write_file("streaming-keys.ini", "[youtube]\nclient_id = unit+id\nclient_secret = test&only\n");
@@ -273,6 +306,7 @@ int main(void) {
 	assert(ytm_can_sign_in());
 	login();
 	library();
+	playlist_tracks();
 	pages();
 	refresh();
 	assert(sent == queued);

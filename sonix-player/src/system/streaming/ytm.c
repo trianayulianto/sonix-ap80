@@ -1292,20 +1292,6 @@ static int tracks_of_browse(const char *browse_id, int offset, ytm_track_t *out,
 	return sink.count;
 }
 
-int ytm_playlist_tracks(const char *playlist_id, int offset, ytm_track_t *out, int max) {
-	clear_error();
-	if (!playlist_id || !playlist_id[0]) {
-		ytm_set_error("%s", tr("ytm_playlist_without_id"));
-		return -1;
-	}
-	char id[YTM_ID_MAX + 4];
-	snprintf(id, sizeof(id), "%s%s", strncmp(playlist_id, "VL", 2) == 0 ? "" : "VL", playlist_id);
-	if (!strcmp(id, "VLLM") && ytm_oauth_logged_in()) {
-		return ytm_favorite_tracks(offset, out, max);
-	}
-	return tracks_of_browse(id, offset, out, max);
-}
-
 static bool need_login(void) {
 	if (ytm_logged_in()) {
 		return false;
@@ -1342,16 +1328,37 @@ int ytm_library_album_tracks(const char *id, int offset, ytm_track_t *out, int m
 	return web_album_tracks(true, id, offset, out, max);
 }
 
-// "Liked music" is a playlist named LM.
-int ytm_favorite_tracks(int offset, ytm_track_t *out, int max) {
+static int playlist_tracks(bool from_library, const char *playlist_id, int offset, ytm_track_t *out, int max) {
 	clear_error();
-	if (need_login()) {
+	if (!playlist_id || !playlist_id[0]) {
+		ytm_set_error("%s", tr("ytm_playlist_without_id"));
 		return -1;
 	}
-	if (ytm_oauth_logged_in()) {
-		return tv_list("VLLM", offset, max, (ytm_tv_list_t){.tracks = out});
+	char id[YTM_ID_MAX + 4];
+	snprintf(id, sizeof(id), "VL%s", bare_playlist(playlist_id));
+	// Search and My Playlists share the same ID format. Only Liked Songs
+	// identifies an account list by ID alone.
+	if (from_library || !strcmp(id, "VLLM")) {
+		if (need_login()) {
+			return -1;
+		}
+		if (ytm_oauth_logged_in()) {
+			return tv_list(id, offset, max, (ytm_tv_list_t){.tracks = out});
+		}
 	}
-	return tracks_of_browse("VLLM", offset, out, max);
+	return tracks_of_browse(id, offset, out, max);
+}
+
+int ytm_playlist_tracks(const char *id, int offset, ytm_track_t *out, int max) {
+	return playlist_tracks(false, id, offset, out, max);
+}
+
+int ytm_library_playlist_tracks(const char *id, int offset, ytm_track_t *out, int max) {
+	return playlist_tracks(true, id, offset, out, max);
+}
+
+int ytm_favorite_tracks(int offset, ytm_track_t *out, int max) {
+	return ytm_library_playlist_tracks("VLLM", offset, out, max);
 }
 
 int ytm_favorite_albums(int offset, ytm_album_t *out, int max) {
