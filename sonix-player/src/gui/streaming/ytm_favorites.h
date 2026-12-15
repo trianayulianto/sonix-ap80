@@ -9,7 +9,8 @@
 void ytm_favorites_new_list(void);
 void ytm_favorites_menu(popover_item_t *item, const ytm_track_t *track, bool liked_list);
 void ytm_favorites_star(long track_id);
-void ytm_favorites_collection(lv_obj_t *anchor, const char *id, const char *target, const char *title,
-							  bool playlist, bool want);
+void ytm_favorites_album(lv_obj_t *anchor, const ytm_album_t *album, bool want);
+void ytm_favorites_playlist(lv_obj_t *anchor, const ytm_playlist_t *playlist, bool want);
+void ytm_confirm_playlist_delete(const char *title, void (*on_delete)(void *), void *user);
 
 #endif

@@ -1,5 +1,6 @@
 #include "ytm_favorites.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,7 +67,8 @@ static void show_result(void *user) {
 static void finished(bool ok, const char *error, void *user) {
 	action_t *action = user;
 	if (!ok) {
-		snprintf(action->error, sizeof(action->error), "%s", error && *error ? error : tr("ytm_change_refused"));
+		const char *fallback = action->preparing ? "ytm_unreadable_reply" : "ytm_change_refused";
+		snprintf(action->error, sizeof(action->error), "%s", error && *error ? error : tr(fallback));
 	}
 	if (!gui_post(show_result, action)) {
 		free(action);
@@ -120,7 +122,34 @@ static void confirm_remove(void *user) {
 	confirm_show("remove_from_favourites_2", message, "remove", submit, user);
 }
 
+void ytm_confirm_playlist_delete(const char *title, void (*on_delete)(void *), void *user) {
+	char message[YTM_TITLE_MAX + 64];
+	snprintf(message, sizeof(message), tr("ytm_delete_playlist_confirm_note"), title);
+	confirm_show("delete_the_playlist", message, "delete", on_delete, user);
+}
+
+static void delete_confirmed(void *user) {
+	// The dialog runs its callback on a later tick. Never transfer approval
+	// to another row, even on the same screen and account.
+	if ((uintptr_t)user != menu_serial || selection.menu != menu_serial ||
+		selection.change.playlist_action != YTM_PLAYLIST_OWNED ||
+		!lv_obj_is_valid(selection.anchor) || !lv_obj_is_visible(selection.anchor)) {
+		return;
+	}
+	action_t tap = selection;
+	tap.change.delete_confirmed = true;
+	submit(&tap);
+}
+
+static void confirm_delete(void *user) {
+	ytm_confirm_playlist_delete(selection.title, delete_confirmed, user);
+}
+
 static popover_item_t menu_item(void) {
+	if (selection.change.playlist_action == YTM_PLAYLIST_OWNED) {
+		return (popover_item_t){.label = "delete_playlist", .action = confirm_delete,
+								.user = (void *)(uintptr_t)selection.menu};
+	}
 	bool want = selection.change.want;
 	return (popover_item_t){.label = want ? "medialist_add_to_favourites" : "remove_from_favourites",
 							.action = want ? submit : confirm_remove, .user = &selection};
@@ -140,24 +169,30 @@ static void show_menu(action_t *action) {
 	popover_show(action->anchor, &item, 1);
 }
 
-void ytm_favorites_collection(lv_obj_t *anchor, const char *id, const char *target, const char *title,
-							  bool playlist, bool want) {
+void ytm_favorites_album(lv_obj_t *anchor, const ytm_album_t *album, bool want) {
 	action_t tap = capture(want);
 	tap.menu = ++menu_serial;
 	tap.anchor = anchor;
-	tap.change.playlist = playlist;
-	snprintf(tap.title, sizeof(tap.title), "%s", title);
-	if (strlen(id) >= sizeof(tap.change.id) || strlen(target) >= sizeof(tap.change.target)) {
-		gui_notify_popup(tr("ytm_change_refused"));
-		return;
-	}
-	strcpy(tap.change.id, id);
-	strcpy(tap.change.target, target);
-	if (playlist && tap.change.oauth) {
+	strcpy(tap.title, album->title);
+	strcpy(tap.change.id, album->id_text);
+	strcpy(tap.change.target, want ? album->audio_id : album->remove_id);
+	show_menu(&tap);
+}
+
+void ytm_favorites_playlist(lv_obj_t *anchor, const ytm_playlist_t *playlist, bool want) {
+	action_t tap = capture(want);
+	tap.menu = ++menu_serial;
+	tap.anchor = anchor;
+	tap.change.playlist = true;
+	strcpy(tap.title, playlist->name);
+	strcpy(tap.change.id, playlist->id);
+	if (tap.change.oauth) {
 		// The grid alone cannot distinguish a saved playlist from our own.
+		tap.change.owner_only = playlist->owner_only;
 		tap.preparing = true;
 		submit(&tap);
 	} else {
+		strcpy(tap.change.target, playlist->id);
 		show_menu(&tap);
 	}
 }

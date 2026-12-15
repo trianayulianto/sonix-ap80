@@ -13,6 +13,7 @@
 #define TV_API "https://music.youtube.com/youtubei/v1/"
 #define TV_VERSION "7.20250923.13.00"
 #define TV_AGENT "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+#define PLAYLIST_API "https://www.googleapis.com/youtube/v3/playlists"
 
 // The selected tab is authoritative. Other tabs can contain complete grids,
 // including their own next-page tokens, even when the current one is empty.
@@ -107,6 +108,7 @@ static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int 
 		strcpy(p->name, title);
 		strcpy(p->owner, artist);
 		p->can_save = ytm_can_check_playlist_favorite(id) && !ytm_playlist_restricted(doc, tile);
+		p->owner_only = !p->can_save && ytm_user_playlist_id(ytm_bare_playlist(id));
 		ytm_cover(doc, header, p->image, sizeof(p->image));
 	}
 	return true;
@@ -154,18 +156,10 @@ static int parse_page(const json_doc_t *doc, ytm_tv_list_t list, int offset, int
 	return count || !json_len(doc, rows) ? count : -1;
 }
 
-// A read and a write have the same authentication contract. Only a definite
-// login challenge can replay a request, never a timeout or an unknown reply.
-static char *tv_call(const char *url, const char *hl, const char *gl, const char *fields,
-					 unsigned version, bool *refreshed, json_doc_t *doc) {
-	char body[YTM_CONT_MAX + 256];
-	int n = snprintf(body, sizeof(body),
-		"{\"context\":{\"client\":{\"clientName\":\"TVHTML5\",\"clientVersion\":\"" TV_VERSION "\","
-		"\"hl\":\"%s\",\"gl\":\"%s\"},\"user\":{}},%s}", hl, gl, fields);
-	if (n < 0 || (size_t)n >= sizeof(body)) {
-		ytm_set_error("%s", tr("ytm_unreadable_reply"));
-		return NULL;
-	}
+// Only a login challenge can replay a request. The detail, ownership check
+// and confirmed write share one login generation and one refresh budget.
+static char *oauth_call(const char *url, const char *method, const char *body,
+						unsigned version, bool *refreshed, json_doc_t *doc) {
 	char access[YTM_ACCESS_MAX] = "";
 	for (int attempt = 0; attempt < 2; attempt++) {
 		const char *error;
@@ -174,9 +168,13 @@ static char *tv_call(const char *url, const char *hl, const char *gl, const char
 			return NULL;
 		}
 		char headers[YTM_ACCESS_MAX + 256];
-		snprintf(headers, sizeof(headers), "User-Agent: " TV_AGENT "\r\nOrigin: https://music.youtube.com\r\n"
-				 "Authorization: Bearer %s\r\nX-Goog-Request-Time: %ld\r\n", access, (long)time(NULL));
-		http_req_t req = {.method = "POST", .body = body, .content_type = "application/json", .extra_headers = headers,
+		if (body) {
+			snprintf(headers, sizeof(headers), "User-Agent: " TV_AGENT "\r\nOrigin: https://music.youtube.com\r\n"
+					 "Authorization: Bearer %s\r\nX-Goog-Request-Time: %ld\r\n", access, (long)time(NULL));
+		} else {
+			snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\n", access);
+		}
+		http_req_t req = {.method = method, .body = body, .content_type = "application/json", .extra_headers = headers,
 						  .want_error_body = true, .allow_empty_body = true, .no_redirect = true};
 		char *text = NULL;
 		int status = 0;
@@ -191,13 +189,21 @@ static char *tv_call(const char *url, const char *hl, const char *gl, const char
 			ytm_set_error("%s", tr("ytm_not_signed_in"));
 			return NULL;
 		}
-		if (status == 200) {
+		if (!doc && status >= 200 && status < 300) {
+			if (status == 204 && !len) {
+				return text;
+			}
+			free(text);
+			ytm_set_error("%s", tr("ytm_change_refused"));
+			return NULL;
+		}
+		if (status == 200 && doc) {
 			if (strlen(text) != len || !json_parse(text, doc)) {
 				free(text);
 				ytm_set_error("%s", tr("ytm_unreadable_reply"));
 				return NULL;
 			}
-			if (!ytm_login_required(doc)) {
+			if (!body || !ytm_login_required(doc)) {
 				return text;
 			}
 			json_free(doc);
@@ -214,6 +220,19 @@ static char *tv_call(const char *url, const char *hl, const char *gl, const char
 		}
 	}
 	return NULL;
+}
+
+static char *tv_call(const char *url, const char *hl, const char *gl, const char *fields,
+					 unsigned version, bool *refreshed, json_doc_t *doc) {
+	char body[YTM_CONT_MAX + 256];
+	int n = snprintf(body, sizeof(body),
+		"{\"context\":{\"client\":{\"clientName\":\"TVHTML5\",\"clientVersion\":\"" TV_VERSION "\","
+		"\"hl\":\"%s\",\"gl\":\"%s\"},\"user\":{}},%s}", hl, gl, fields);
+	if (n < 0 || (size_t)n >= sizeof(body)) {
+		ytm_set_error("%s", tr("ytm_unreadable_reply"));
+		return NULL;
+	}
+	return oauth_call(url, "POST", body, version, refreshed, doc);
 }
 
 int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int max,
@@ -297,6 +316,56 @@ bool ytm_tv_like(const char *hl, const char *gl, const char *key, const char *id
 	return ok;
 }
 
+// A public playlist can be readable and even editable without being ours.
+// Look up the selected ID in mine=true, never by title or author display name.
+static bool owns_playlist(ytm_collection_favorite_t *action, const char *id) {
+	char page[512] = "";
+	// Bound the work on the single account worker even if page tokens cycle.
+	for (int i = 0; i < 20; i++) {
+		char encoded[3 * sizeof(page) + 4], url[1800];
+		http_url_encode(page, encoded, sizeof(encoded));
+		snprintf(url, sizeof(url), PLAYLIST_API "?part=id&mine=true&maxResults=50%s%s",
+				 page[0] ? "&pageToken=" : "", encoded);
+		json_doc_t doc;
+		char *text = oauth_call(url, "GET", NULL, action->generation, &action->refreshed, &doc);
+		if (!text) {
+			return false;
+		}
+		int root = json_root(&doc);
+		int items = ytm_unique_member(&doc, root, "items");
+		int next = ytm_unique_member(&doc, root, "nextPageToken");
+		bool valid = json_get(&doc, root, "error") < 0 && items >= 0 && doc.toks[items].type == JSON_ARRAY && next != -2;
+		bool found = false;
+		for (int j = 0; valid && j < json_len(&doc, items); j++) {
+			int key = ytm_unique_member(&doc, json_at(&doc, items, j), "id");
+			valid = key >= 0 && doc.toks[key].type == JSON_STRING;
+			if (valid && ytm_token_is(&doc, key, id)) {
+				valid = !found;
+				found = true;
+			}
+		}
+		if (valid && !found && next != -1) {
+			char token[sizeof(page)];
+			valid = next >= 0 && doc.toks[next].end - doc.toks[next].start < (int)sizeof(token) &&
+					json_str(&doc, next, token, sizeof(token)) && token[0] && strcmp(token, page);
+			if (valid) {
+				strcpy(page, token);
+			}
+		}
+		json_free(&doc);
+		free(text);
+		if (valid && found) {
+			return true;
+		}
+		if (!valid || next == -1) {
+			ytm_set_error("%s", tr(valid ? "ytm_not_supported" : "ytm_unreadable_reply"));
+			return false;
+		}
+	}
+	ytm_set_error("%s", tr("ytm_unreadable_reply"));
+	return false;
+}
+
 bool ytm_tv_favorite_target(const char *hl, const char *gl, ytm_collection_favorite_t *action,
 							char target[YTM_ID_MAX]) {
 	char fields[96];
@@ -309,12 +378,42 @@ bool ytm_tv_favorite_target(const char *hl, const char *gl, ytm_collection_favor
 		return false;
 	}
 	target[0] = '\0';
-	bool ok = ytm_detail_target(&doc, action, target) && ytm_session_current(action->generation);
+	bool editable;
+	bool ok = ytm_detail_target(&doc, action, target, &editable) && ytm_session_current(action->generation);
 	json_free(&doc);
 	free(text);
 	if (!ok) {
 		target[0] = '\0';
-		ytm_set_error("%s", tr("ytm_change_refused"));
+		ytm_set_error("%s", tr(action->playlist ? "ytm_not_supported" : "ytm_change_refused"));
+		return false;
 	}
-	return ok;
+	if (action->playlist) {
+		if (editable && !owns_playlist(action, target)) {
+			target[0] = '\0';
+			return false;
+		}
+		action->playlist_action = editable ? YTM_PLAYLIST_OWNED : YTM_PLAYLIST_FAVORITE;
+	}
+	return true;
+}
+
+bool ytm_playlist_delete_confirmed(ytm_collection_favorite_t *action) {
+	bool confirmed = action->delete_confirmed;
+	action->delete_confirmed = false;
+	if (!confirmed || action->playlist_action != YTM_PLAYLIST_OWNED || !action->oauth ||
+		!action->playlist || action->want || !ytm_valid_id(action->id) || !ytm_user_playlist_id(action->target) ||
+		strcmp(action->target, ytm_bare_playlist(action->id))) {
+		ytm_set_error("%s", tr("ytm_not_supported"));
+		return false;
+	}
+	action->playlist_action = YTM_PLAYLIST_UNCHECKED;
+	char url[sizeof(PLAYLIST_API) + YTM_ID_MAX + 4];
+	snprintf(url, sizeof(url), PLAYLIST_API "?id=%s", action->target);
+	char *text = oauth_call(url, "DELETE", NULL, action->generation, &action->refreshed, NULL);
+	if (!text) {
+		return false;
+	}
+	free(text);
+	ytm_set_error("%s", "");
+	return true;
 }

@@ -63,6 +63,10 @@ bool ytm_audio_playlist(const char *id) {
 	return ytm_valid_id(id) && !strncmp(id, "OLAK5", 5) && id[5];
 }
 
+bool ytm_user_playlist_id(const char *bare) {
+	return ytm_valid_id(bare) && !strncmp(bare, "PL", 2) && bare[2];
+}
+
 static bool target_from_like(const json_doc_t *doc, int cmd, const char *status, char id[YTM_ID_MAX]) {
 	int state = ytm_unique_member(doc, cmd, "status");
 	int target = ytm_unique_member(doc, cmd, "target");
@@ -113,9 +117,11 @@ static int tv_button_like(const json_doc_t *doc, int toggle, const char *key) {
 	return ytm_unique_member(doc, command, "likeEndpoint");
 }
 
-bool ytm_detail_target(const json_doc_t *doc, const ytm_collection_favorite_t *action, char target[YTM_ID_MAX]) {
+bool ytm_detail_target(const json_doc_t *doc, const ytm_collection_favorite_t *action,
+					   char target[YTM_ID_MAX], bool *editable) {
+	*editable = false;
 	int root = json_root(doc);
-	int content = json_get(doc, root, "contents");
+	int content = ytm_unique_member(doc, root, "contents");
 	int columns = ytm_find_in(doc, content, content, "twoColumnRenderer");
 	if (json_get(doc, root, "error") >= 0 || columns < 0 ||
 		ytm_find_in(doc, content, columns, "twoColumnRenderer") >= 0) {
@@ -124,15 +130,33 @@ bool ytm_detail_target(const json_doc_t *doc, const ytm_collection_favorite_t *a
 	if (action->playlist) {
 		int right = ytm_unique_member(doc, columns, "rightColumn");
 		int list = ytm_unique_member(doc, right, "playlistVideoListRenderer");
-		int editable = ytm_unique_member(doc, list, "isEditable");
-		if (editable < 0 || doc->toks[editable].type != JSON_BOOL || json_bool(doc, editable, true) ||
-			ytm_playlist_restricted(doc, columns) || ytm_playlist_restricted(doc, json_get(doc, root, "microformat"))) {
+		int flag = ytm_unique_member(doc, list, "isEditable");
+		int id = ytm_unique_member(doc, list, "playlistId");
+		const char *bare = ytm_bare_playlist(action->id);
+		if (flag < 0 || doc->toks[flag].type != JSON_BOOL || id == -2 ||
+			(id >= 0 && !ytm_token_is(doc, id, bare))) {
+			return false;
+		}
+		if (json_bool(doc, flag, false)) {
+			// Collaborators can also edit. Only a matching library detail can
+			// be checked against the authenticated user's own playlists.
+			if (action->want || id < 0 || !ytm_user_playlist_id(bare)) {
+				return false;
+			}
+			*editable = true;
+			// A competing like target in the left column must still fail below.
+			strcpy(target, bare);
+		} else if (action->owner_only || ytm_playlist_restricted(doc, columns) ||
+				   ytm_playlist_restricted(doc, json_get(doc, root, "microformat"))) {
 			return false;
 		}
 	}
 	int left = ytm_unique_member(doc, columns, "leftColumn");
 	int metadata = ytm_unique_member(doc, left, "entityMetadataRenderer");
 	int buttons = ytm_unique_member(doc, metadata, "buttons");
+	if (left == -2 || metadata == -2 || buttons == -2) {
+		return false;
+	}
 	for (int i = 0; i < json_len(doc, buttons); i++) {
 		int toggle = ytm_unique_member(doc, json_at(doc, buttons, i), "toggleButtonRenderer");
 		if (toggle == -2) {

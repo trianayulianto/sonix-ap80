@@ -241,7 +241,8 @@ static row_menu_t row_menu_kind(job_kind_t kind, int index) {
 		return ytm_oauth_logged_in() && result_playlists[index].can_save ? ROW_MENU_PLAYLIST : ROW_MENU_NONE;
 	case JOB_USER_PLAYLISTS:
 		if (ytm_oauth_logged_in()) {
-			return result_playlists[index].can_save ? ROW_MENU_PLAYLIST : ROW_MENU_NONE;
+			const ytm_playlist_t *p = &result_playlists[index];
+			return p->can_save || p->owner_only ? ROW_MENU_PLAYLIST : ROW_MENU_NONE;
 		}
 		if (result_playlists[index].can_delete) {
 			return ROW_MENU_PLAYLIST_DELETE;
@@ -288,10 +289,7 @@ static void ask_playlist_delete(void *user) {
 	if (menu_index < 0 || menu_index >= result_count) {
 		return;
 	}
-	char message[YTM_TITLE_MAX + 64];
-	snprintf(message, sizeof(message), tr("ytm_delete_playlist_confirm_note"),
-			 result_playlists[menu_index].name);
-	confirm_show("delete_the_playlist", message, "delete", do_playlist_delete, NULL);
+	ytm_confirm_playlist_delete(result_playlists[menu_index].name, do_playlist_delete, NULL);
 }
 
 // "Start mix": one request for what to play after this song, then straight into
@@ -330,19 +328,12 @@ static void row_menu_cb(lv_event_t *e) {
 	case ROW_MENU_TRACK_REMOVE:
 		ytm_favorites_menu(&items[count++], &result_tracks[index], kind == ROW_MENU_TRACK_REMOVE);
 		break;
-	case ROW_MENU_ALBUM: {
-		const ytm_album_t *album = &result_albums[index];
-		bool add = list_kind != JOB_FAV_ALBUMS;
-		ytm_favorites_collection(lv_event_get_current_target(e), album->id_text,
-								 add ? album->audio_id : album->remove_id, album->title, false, add);
+	case ROW_MENU_ALBUM:
+		ytm_favorites_album(lv_event_get_current_target(e), &result_albums[index], list_kind != JOB_FAV_ALBUMS);
 		return;
-	}
-	case ROW_MENU_PLAYLIST: {
-		const ytm_playlist_t *playlist = &result_playlists[index];
-		ytm_favorites_collection(lv_event_get_current_target(e), playlist->id, playlist->id, playlist->name,
-								 true, list_kind == JOB_SEARCH_PLAYLISTS);
+	case ROW_MENU_PLAYLIST:
+		ytm_favorites_playlist(lv_event_get_current_target(e), &result_playlists[index], list_kind == JOB_SEARCH_PLAYLISTS);
 		return;
-	}
 	case ROW_MENU_PLAYLIST_DELETE:
 		items[count].label = "delete_playlist";
 		items[count].action = ask_playlist_delete;

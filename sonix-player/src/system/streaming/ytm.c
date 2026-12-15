@@ -30,7 +30,8 @@
 //     works for everything except the account's own library; signed in, the
 //     browser's cookie session rides along (see ytm_auth.h) -- an OAuth token
 //     is never sent to WEB_REMIX.
-//   * account library under Google OAuth: TVHTML5 (ytm_tv.c).
+//   * account library under Google OAuth: TVHTML5, plus the Data API
+//     for ownership and deletion of the user's own playlists (ytm_tv.c).
 //   * player (where is the audio): a client whose stream URLs are plain --
 //     no signature cipher, no 'n' parameter to run through YouTube's
 //     JavaScript, no PO token, no SABR. Which clients still qualify changes
@@ -1789,15 +1790,17 @@ static bool collection_session(const ytm_collection_favorite_t *action) {
 
 bool ytm_collection_favorite_prepare(ytm_collection_favorite_t *action) {
 	clear_error();
-	action->prepared = false;
+	action->playlist_action = YTM_PLAYLIST_UNCHECKED;
+	action->delete_confirmed = false;
+	action->target[0] = '\0';
 	if (!collection_session(action)) {
 		return false;
 	}
 	if (!action->oauth || !action->playlist || !ytm_can_check_playlist_favorite(action->id)) {
-		return collection_refused();
+		ytm_set_error("%s", tr("ytm_not_supported"));
+		return false;
 	}
-	action->prepared = ytm_tv_favorite_target(hl, region(), action, action->target);
-	return action->prepared;
+	return ytm_tv_favorite_target(hl, region(), action, action->target);
 }
 
 bool ytm_collection_favorite_set(ytm_collection_favorite_t *action) {
@@ -1805,7 +1808,7 @@ bool ytm_collection_favorite_set(ytm_collection_favorite_t *action) {
 	if (!collection_session(action)) {
 		return false;
 	}
-	if (!ytm_valid_id(action->id)) {
+	if (!ytm_valid_id(action->id) || action->delete_confirmed || action->playlist_action == YTM_PLAYLIST_OWNED) {
 		return collection_refused();
 	}
 	const char *target = action->target;
@@ -1820,8 +1823,9 @@ bool ytm_collection_favorite_set(ytm_collection_favorite_t *action) {
 			target = ytm_bare_playlist(target);
 		}
 	} else if (action->playlist) {
-		if (!action->prepared || !ytm_can_check_playlist_favorite(action->id) || !ytm_valid_id(target) ||
-			strcmp(target, ytm_bare_playlist(action->id))) {
+		if (action->playlist_action != YTM_PLAYLIST_FAVORITE || action->owner_only ||
+			!ytm_can_check_playlist_favorite(action->id) ||
+			!ytm_valid_id(target) || strcmp(target, ytm_bare_playlist(action->id))) {
 			return collection_refused();
 		}
 	} else if (!action->want) {

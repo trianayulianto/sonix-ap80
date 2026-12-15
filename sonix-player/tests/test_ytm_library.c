@@ -27,7 +27,10 @@ long config_get_int(const char *section, const char *key, long fallback) {
 	return fallback;
 }
 
-typedef enum { DEVICE, TOKEN, REFRESH, WEB, COOKIE, TV } route_t;
+typedef enum { DEVICE, TOKEN, REFRESH, WEB, COOKIE, TV, MINE, DELETE_LIST } route_t;
+#define PLAYLIST_API "https://www.googleapis.com/youtube/v3/playlists"
+#define OWN_LIST PLAYLIST_API "?part=id&mine=true&maxResults=50"
+#define DELETE_URL PLAYLIST_API "?id=PLmy_list-123"
 static struct {
 	route_t route;
 	const char *field;
@@ -57,8 +60,16 @@ bool __wrap_http_request(const char *url, const http_req_t *req, char **out, siz
 	int i = sent++;
 	route_t route = replies[i].route;
 	const char *headers = req->extra_headers ? req->extra_headers : "";
-	assert(!strcmp(req->method, "POST"));
-	assert(strstr(req->body, replies[i].field));
+	bool data_api = route == MINE || route == DELETE_LIST;
+	if (data_api) {
+		assert(!strcmp(url, replies[i].field));
+		assert(!strcmp(req->method, route == MINE ? "GET" : "DELETE"));
+		assert(!req->body && req->allow_empty_body && bearer && strstr(headers, bearer));
+		assert(!strstr(headers, "Cookie:") && !strstr(headers, "Origin:") && !strstr(headers, "client_secret"));
+	} else {
+		assert(!strcmp(req->method, "POST"));
+		assert(strstr(req->body, replies[i].field));
+	}
 	assert(route == WEB || req->no_redirect);
 	if (route == DEVICE || route == TOKEN || route == REFRESH) {
 		assert(!strcmp(url, route == DEVICE ? "https://oauth2.googleapis.com/device/code" : "https://oauth2.googleapis.com/token"));
@@ -70,7 +81,7 @@ bool __wrap_http_request(const char *url, const http_req_t *req, char **out, siz
 		if (route != DEVICE && replies[i].status == 200 && !cancel_poll) {
 			bearer = route == TOKEN ? "Authorization: Bearer first\r\n" : "Authorization: Bearer replacement\r\n";
 		}
-	} else {
+	} else if (!data_api) {
 		json_doc_t doc;
 		assert(json_parse(req->body, &doc));
 		if (strstr(url, "/like/")) {
@@ -96,10 +107,10 @@ bool __wrap_http_request(const char *url, const http_req_t *req, char **out, siz
 			assert(strstr(headers, "X-Goog-Request-Time: ") && strstr(req->body, "7.20250923.13.00"));
 		}
 		assert(!strstr(headers, "client_secret"));
-		if (replace_session) {
-			replace_session = false;
-			ytm_session_load();
-		}
+	}
+	if (replace_session && (route == TV || route == DELETE_LIST)) {
+		replace_session = false;
+		ytm_session_load();
 	}
 	*status = replies[i].status;
 	if (!*status) {
@@ -473,6 +484,7 @@ static void collections(void) {
 		"\"metadata\":{\"tileMetadataRenderer\":{\"title\":\"Owned\"}}}}"));
 	ytm_playlist_t library_rows[2];
 	assert(ytm_user_playlists(0, library_rows, 2) == 2 && !library_rows[0].can_save && !library_rows[1].can_save);
+	assert(!library_rows[0].owner_only && library_rows[1].owner_only && !library_rows[1].can_delete);
 	assert(sent == queued);
 	a = collection(lists[0].id, true, true);
 	expect(TV, "VL" PLAYLIST, 200, DETAIL(BUTTON("false", PLAYLIST, PLAYLIST), LOCKED));
@@ -547,6 +559,105 @@ static void collections(void) {
 	ytm_init();
 }
 
+#define EDITABLE "\"isEditable\":true,\"playlistId\":\"PLmy_list-123\""
+#define MINE_DETAIL DETAIL("", EDITABLE)
+#define OWNED "{\"items\":[{\"id\":\"PLother\"},{\"id\":\"PLmy_list-123\"}]}"
+
+static ytm_collection_favorite_t owned_menu(void) {
+	ytm_collection_favorite_t a = collection("VLPLmy_list-123", true, false);
+	expect(TV, "\"browseId\":\"VLPLmy_list-123\"", 200, MINE_DETAIL);
+	expect(MINE, OWN_LIST, 200, OWNED);
+	assert(ytm_collection_favorite_prepare(&a) && sent == queued);
+	assert(a.playlist_action == YTM_PLAYLIST_OWNED && !strcmp(a.target, "PLmy_list-123"));
+	return a;
+}
+
+static void owned_playlists(void) {
+	// Being able to edit a playlist (e.g. as a collaborator) is not ownership.
+	const char *not_mine[] = {"{\"items\":[]}", "{\"items\":[{\"id\":\"PLmy_list-1234\"}]}",
+		"{\"items\":[{\"id\":\"PLmy_list-123\",\"id\":\"PLother\"}]}",
+		"{\"items\":[{\"id\":\"PLmy_list-123\"},{\"id\":\"PLmy_list-123\"}]}",
+		"{\"items\":[],\"nextPageToken\":false}",
+		"{\"error\":{},\"items\":[{\"id\":\"PLmy_list-123\"}]}", "{}"};
+	ytm_collection_favorite_t a = collection("PLmy_list-123", true, false);
+	for (size_t i = 0; i < sizeof(not_mine) / sizeof(not_mine[0]); i++) {
+		expect(TV, "VLPLmy_list-123", 200, MINE_DETAIL);
+		expect(MINE, OWN_LIST, 200, not_mine[i]);
+		assert(!ytm_collection_favorite_prepare(&a) && sent == queued);
+		assert(a.playlist_action == YTM_PLAYLIST_UNCHECKED && strcmp(ytm_last_error(), "ytm_change_refused"));
+		assert(!ytm_playlist_delete_confirmed(&a));
+	}
+	const char *ambiguous[] = {DETAIL("", "\"isEditable\":true,\"playlistId\":\"PLother\""),
+		DETAIL("", EDITABLE ",\"playlistId\":\"PLother\""), DETAIL("", "\"isEditable\":true"),
+		DETAIL(BUTTON("true", "PLmy_list-123", "PLmy_list-123"), EDITABLE)};
+	for (size_t i = 0; i < sizeof(ambiguous) / sizeof(ambiguous[0]); i++) {
+		expect(TV, "VLPLmy_list-123", 200, ambiguous[i]);
+		assert(!ytm_collection_favorite_prepare(&a) && sent == queued);
+	}
+	a.want = true; // search cannot offer deletion
+	expect(TV, "VLPLmy_list-123", 200, MINE_DETAIL);
+	assert(!ytm_collection_favorite_prepare(&a) && sent == queued);
+	a.want = false;
+	a.owner_only = true;
+	expect(TV, "VLPLmy_list-123", 200, DETAIL(BUTTON("true", "PLmy_list-123", "PLmy_list-123"), LOCKED));
+	assert(!ytm_collection_favorite_prepare(&a) && sent == queued);
+	expect(TV, "VLPLmy_list-123", 200, DETAIL("", EDITABLE ",\"privacyStatus\":\"PRIVATE\""));
+	expect(MINE, OWN_LIST, 200, "{\"items\":[{\"id\":\"PLother\"}],\"nextPageToken\":\"a+b=\"}");
+	expect(MINE, OWN_LIST "&pageToken=a%2Bb%3D", 200, OWNED);
+	assert(ytm_collection_favorite_prepare(&a) && a.playlist_action == YTM_PLAYLIST_OWNED);
+	assert(!ytm_collection_favorite_set(&a) && !ytm_playlist_delete_confirmed(&a) && sent == queued);
+	a.delete_confirmed = true;
+	expect(DELETE_LIST, DELETE_URL, 204, "");
+	assert(ytm_playlist_delete_confirmed(&a) && sent == queued);
+	assert(!ytm_playlist_delete_confirmed(&a)); // one confirmation, one write
+
+	a = collection("VLPLmy_list-123", true, false);
+	expect(TV, "VLPLmy_list-123", 200, DETAIL("", EDITABLE ",\"privacyStatus\":\"PUBLIC\""));
+	expect(MINE, OWN_LIST, 200, OWNED);
+	assert(ytm_collection_favorite_prepare(&a) && a.playlist_action == YTM_PLAYLIST_OWNED);
+	a.delete_confirmed = true;
+	expect(DELETE_LIST, DELETE_URL, 204, "");
+	assert(ytm_playlist_delete_confirmed(&a) && sent == queued);
+
+	a = owned_menu();
+	a.delete_confirmed = true;
+	strcpy(a.target, "PLdifferent");
+	assert(!ytm_playlist_delete_confirmed(&a) && sent == queued);
+	a = owned_menu();
+	a.delete_confirmed = true;
+	ytm_init();
+	assert(!ytm_playlist_delete_confirmed(&a) && sent == queued);
+
+	int statuses[] = {0, 200, 204, 302, 403, 404, 500};
+	for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+		a = owned_menu();
+		a.delete_confirmed = true;
+		expect(DELETE_LIST, DELETE_URL, statuses[i], "{\"error\":{}}");
+		assert(!ytm_playlist_delete_confirmed(&a) && sent == queued && ytm_oauth_logged_in());
+	}
+	a = owned_menu();
+	a.delete_confirmed = true;
+	expect(DELETE_LIST, DELETE_URL, 204, "");
+	replace_session = true;
+	assert(!ytm_playlist_delete_confirmed(&a) && sent == queued);
+	a = owned_menu();
+	a.delete_confirmed = true;
+	expect(DELETE_LIST, DELETE_URL, 401, "");
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(DELETE_LIST, DELETE_URL, 204, "");
+	assert(ytm_playlist_delete_confirmed(&a) && a.refreshed && sent == queued);
+	a = collection("PLmy_list-123", true, false);
+	expect(TV, "VLPLmy_list-123", 200, MINE_DETAIL);
+	expect(MINE, OWN_LIST, 401, "");
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(MINE, OWN_LIST, 200, OWNED);
+	assert(ytm_collection_favorite_prepare(&a) && a.refreshed);
+	a.delete_confirmed = true;
+	expect(DELETE_LIST, DELETE_URL, 401, "");
+	assert(!ytm_playlist_delete_confirmed(&a) && sent == queued && !ytm_logged_in());
+	ytm_init();
+}
+
 static void cookies(void) {
 	char why[100];
 	write_file("browser.json", "{\"Cookie\":\"SAPISID=fixture\"}");
@@ -607,6 +718,7 @@ int main(void) {
 	favorites();
 	favorite_ids();
 	collections();
+	owned_playlists();
 	refresh();
 	assert(sent == queued);
 	assert(!unlink(SESSION) && !unlink("streaming-keys.ini") && !chdir("/") && !rmdir(folder));

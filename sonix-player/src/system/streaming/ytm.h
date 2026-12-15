@@ -89,6 +89,7 @@ typedef struct {
 	bool can_delete;
 	bool can_remove;
 	bool can_save; // candidate only: the selected TV detail must confirm the action
+	bool owner_only; // restricted TV tile: check ownership, never offer unlike
 	char name[YTM_TITLE_MAX];
 	char owner[YTM_NAME_MAX];
 	char image[YTM_COVER_MAX];
@@ -293,17 +294,26 @@ bool ytm_favorite_set_track(long track_id, bool want, unsigned generation);
 // one request per page, not per track. Returns how many it wrote, or -1.
 int ytm_favorite_track_ids(long *out, int max);
 
+typedef enum {
+	YTM_PLAYLIST_UNCHECKED,
+	YTM_PLAYLIST_FAVORITE,
+	YTM_PLAYLIST_OWNED,
+} ytm_playlist_action_t;
+
 typedef struct {
 	char id[YTM_ID_MAX]; // selected row's browse ID
 	char target[YTM_ID_MAX]; // catalogue audio ID, or playlist target verified by prepare
 	unsigned generation;
-	bool playlist, want, oauth, refreshed, prepared;
+	bool playlist, want, oauth, refreshed, owner_only;
+	ytm_playlist_action_t playlist_action;
+	bool delete_confirmed; // only the Delete dialog can request a destructive write
 } ytm_collection_favorite_t;
 
 // For OAuth playlists, prepare checks eligibility before the GUI offers the
 // action. Reuse the same request to carry the session and refresh budget to set.
 bool ytm_collection_favorite_prepare(ytm_collection_favorite_t *action);
 bool ytm_collection_favorite_set(ytm_collection_favorite_t *action);
+bool ytm_playlist_delete_confirmed(ytm_collection_favorite_t *action);
 
 // Adds use the catalogue's audio ID. OAuth removals resolve the library card;
 // the cookie path keeps its existing Library-menu target.

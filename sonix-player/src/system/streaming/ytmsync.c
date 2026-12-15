@@ -8,6 +8,10 @@
 // already uses.
 
 static bool collection_favorite(void *selection, bool prepare) {
+	ytm_collection_favorite_t *action = selection;
+	if (!prepare && action->delete_confirmed) {
+		return ytm_playlist_delete_confirmed(action);
+	}
 	return prepare ? ytm_collection_favorite_prepare(selection) : ytm_collection_favorite_set(selection);
 }
 
