@@ -20,6 +20,11 @@ sonix-player/scan_folders.txt
 streaming-keys.ini
 streaming-keys.key
 streaming-keys.bin
+ytmusic_session.ini
+ytmusic_session.ini.tmp
+ytmusic-cookie.txt
+ytmusic-browser.json
+browser.json
 
 sonix-player/audio-target
 

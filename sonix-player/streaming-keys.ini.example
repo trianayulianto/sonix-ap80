@@ -19,3 +19,8 @@ api_secret =
 [lastfm]
 api_key =
 api_secret =
+
+; YouTube Music Google device login (optional; cookie import still works).
+[youtube]
+client_id =
+client_secret =

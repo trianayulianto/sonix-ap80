@@ -24,6 +24,10 @@
 //     client_id = ...
 //     client_secret = ...
 //
+//     [youtube]
+//     client_id = ...
+//     client_secret = ...
+//
 //     [podcast]
 //     api_key = ...
 //     api_secret = ...
@@ -63,6 +67,10 @@ const char *streamkeys_qobuz_app_id(void);
 const char *streamkeys_qobuz_app_secret(void);
 const char *streamkeys_tidal_client_id(void);
 const char *streamkeys_tidal_client_secret(void);
+
+// YouTube Music device-flow application credentials.
+const char *streamkeys_youtube_client_id(void);
+const char *streamkeys_youtube_client_secret(void);
 
 // Podcast Index. This pair identifies this player rather than a HiBy
 // application: it is requested free on podcastindex.org, and each request is

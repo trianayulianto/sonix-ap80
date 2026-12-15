@@ -7,9 +7,7 @@
 // The YouTube Music account session: a browser's Cookie header, and the
 // SAPISIDHASH the web client signs each request with.
 //
-// YouTube's OAuth tokens are minted for the Data API; InnerTube, the API behind
-// music.youtube.com, trusts the browser's own session instead. So signing in
-// means importing a session exported from a browser -- ytmusicapi's
+// The optional WEB_REMIX login uses an export from a browser: ytmusicapi's
 // browser.json, or the Cookie header on its own -- and sending, per request:
 //
 //     Cookie: <the browser's cookie>
@@ -17,7 +15,7 @@
 //     X-Goog-AuthUser: 0
 //
 // The hash is recomputed every time: it carries the current minute. This file
-// is only the parsing and the signing; ytm.c owns the session file and decides
+// is only the parsing and the signing; ytm_session.c owns the session file and decides
 // when a request is signed.
 //
 // The origin is fixed. The hash is only valid for the origin it was signed for,

@@ -18,10 +18,14 @@ bin="$repo/sonix-player/sonix_player"
 mkdir -p "$out/sonix/resource"
 cp "$here/sdcard/sonix.sh" "$out/sonix.sh"
 cp "$bin" "$out/sonix/sonix_player"
-# Sonix's own resources (fonts, language, gui, components) ...
-cp -r "$repo/sonix-packer/assets/R3PII/usr/resource/sonix/." "$out/sonix/resource/"
-# ... then the AP80 extras on top (system-info.json, custom fonts, icon packs, skins)
-cp -r "$here/sdcard/sonix-resource-overlay/." "$out/sonix/resource/"
+# Copy the player resources, then the AP80 overlay. A developer can have a
+# filled-in streaming-keys.ini right beside the example. Never stage that copy.
+for resources in "$repo/sonix-packer/assets/R3PII/usr/resource/sonix" "$here/sdcard/sonix-resource-overlay"; do
+    tar -C "$resources" --exclude='streaming-keys.ini' --exclude='streaming-keys.bin' \
+        --exclude='streaming-keys.key' --exclude='ytmusic_session.ini*' --exclude='browser.json' \
+        --exclude='ytmusic-browser.json' --exclude='ytmusic-cookie.txt' -cf - . |
+        tar -C "$out/sonix/resource" -xf -
+done
 
 # A note in .rockbox: where Rockbox goes, and why the folder alone does not add
 # ROCKBOX to the boot menu. The menu keeps its last choice there, or in sonix/.
@@ -59,7 +63,8 @@ if bad:
 # An update replaces every file that is in the package. A user's own settings,
 # keys and sign-ins must therefore never be in it.
 PRIVATE = ("device_config.ini", "ebook_config.ini", "tidal_session.ini",
-           "ytmusic_session.ini", "lastfm.session", "listenbrainz.session",
+           "ytmusic_session.ini", "ytmusic_session.ini.tmp", "browser.json",
+           "ytmusic-browser.json", "ytmusic-cookie.txt", "lastfm.session", "listenbrainz.session",
            "audiobookshelf_profiles.ini", "streaming-keys.ini",
            "streaming-keys.bin", "streaming-keys.key", "boot_direct.txt",
            "rb_bl_mode.txt", "library.db")

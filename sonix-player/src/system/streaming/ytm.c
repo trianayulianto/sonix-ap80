@@ -1,6 +1,7 @@
 #include "ytm.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -15,18 +16,20 @@
 #include "src/system/core/lang.h"
 #include "src/system/device/system.h"
 #include "src/system/net/http.h"
-#include "src/system/streaming/ytm_auth.h"
+#include "ytm_session.h"
+#include "ytm_tv.h"
 
 // YouTube Music, spoken to the way its own clients do: InnerTube, the JSON API
 // behind music.youtube.com and the apps (youtubei/v1/...).
 //
-// Two kinds of request, two client identities:
+// Three clients, each with its own authentication:
 //
 //   * catalogue (search, browse): WEB_REMIX, the music.youtube.com web client.
 //     Its answers are the "renderer" trees the website draws from. Anonymous
 //     works for everything except the account's own library; signed in, the
 //     browser's cookie session rides along (see ytm_auth.h) -- an OAuth token
-//     is for the Data API and is not accepted here.
+//     is never sent to WEB_REMIX.
+//   * account library under Google OAuth: TVHTML5 (ytm_tv.c).
 //   * player (where is the audio): a client whose stream URLs are plain --
 //     no signature cipher, no 'n' parameter to run through YouTube's
 //     JavaScript, no PO token, no SABR. Which clients still qualify changes
@@ -49,13 +52,6 @@
 
 #define COVER_PX_DEFAULT 320
 #define AUTH_HEADERS_MAX (YTM_AUTH_COOKIE_MAX + 512)
-
-// The two names the account session can be dropped in as. See
-// ytm_import_session(). ytmusicapi writes browser.json; the longer name is
-// what the instructions used to ask for and still works.
-#define IMPORT_JSON "browser.json"
-#define IMPORT_JSON_LONG "ytmusic-browser.json"
-#define IMPORT_COOKIE "ytmusic-cookie.txt"
 
 // ---------------------------------------------------------------------------
 // state
@@ -92,16 +88,6 @@ static const char *region(void) {
 static char player_clients[128];
 static int cover_px = COVER_PX_DEFAULT;
 
-// The imported browser session. session_refused is set when a signed request
-// was refused and the same request succeeded anonymously: the cookie is stale
-// or revoked, and the rest of this run stays anonymous rather than paying for
-// a failed signed request before every anonymous one. The file is left alone,
-// so a transient refusal does not sign the user out for good.
-static ytm_auth_t session;
-static char display_name[YTM_NAME_MAX];
-static bool session_refused;
-static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
-
 static __thread char last_error[256];
 
 // The visitor id YouTube hands every anonymous client (responseContext.
@@ -113,8 +99,7 @@ static pthread_mutex_t visitor_lock = PTHREAD_MUTEX_INITIALIZER;
 
 const char *ytm_last_error(void) { return last_error; }
 
-static void set_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void set_error(const char *fmt, ...) {
+void ytm_set_error(const char *fmt, ...) {
 	va_list args;
 	va_start(args, fmt);
 	vsnprintf(last_error, sizeof(last_error), fmt, args);
@@ -214,88 +199,6 @@ bool ytm_key_for(long id, char *out, size_t size) {
 	return found;
 }
 
-// ---------------------------------------------------------------------------
-// session (a browser cookie, exported from the user's own machine)
-//
-// There is no direct login: YouTube closed that to third-party clients, and
-// the OAuth device flow minted tokens InnerTube does not accept. What works is
-// the browser's own session -- the same thing ytmusicapi asks users to export.
-// ytm_auth.h holds the format and the request signing; this section reads and
-// writes the file on the card, next to device_config.ini.
-// ---------------------------------------------------------------------------
-
-#define SESSION_FILE "ytmusic_session.ini"
-
-static void session_path(char *out, size_t size) {
-	out[0] = '\0';
-	const char *cfg = config_path();
-	if (!cfg || !cfg[0]) {
-		return;
-	}
-	const char *slash = strrchr(cfg, '/');
-	if (slash) {
-		snprintf(out, size, "%.*s/%s", (int)(slash - cfg), cfg, SESSION_FILE);
-	} else {
-		snprintf(out, size, "%s", SESSION_FILE);
-	}
-}
-
-// Called with session_lock held.
-static void save_session_locked(void) {
-	char path[600], tmp[640];
-	session_path(path, sizeof(path));
-	if (!path[0]) {
-		return;
-	}
-	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-	FILE *f = fopen(tmp, "w");
-	if (!f) {
-		return;
-	}
-	fprintf(f, "cookie=%s\nuser=%s\n", session.cookie, display_name);
-	bool ok = fclose(f) == 0;
-	if (!ok || rename(tmp, path) != 0) {
-		remove(tmp);
-	}
-}
-
-static void load_session(void) {
-	char path[600];
-	session_path(path, sizeof(path));
-	FILE *f = path[0] ? fopen(path, "r") : NULL;
-	if (!f) {
-		return;
-	}
-	char cookie[YTM_AUTH_COOKIE_MAX] = "";
-	static char line[YTM_AUTH_COOKIE_MAX + 64];
-	while (fgets(line, sizeof(line), f)) {
-		char *nl = strchr(line, '\n');
-		if (nl) {
-			*nl = '\0';
-		}
-		char *eq = strchr(line, '=');
-		if (!eq) {
-			continue;
-		}
-		*eq = '\0';
-		const char *v = eq + 1;
-		if (strcmp(line, "cookie") == 0) {
-			snprintf(cookie, sizeof(cookie), "%s", v);
-		} else if (strcmp(line, "user") == 0) {
-			snprintf(display_name, sizeof(display_name), "%s", v);
-		}
-	}
-	fclose(f);
-	// An older file holds OAuth tokens instead, with no cookie: it loads as
-	// "signed out", which is exactly what it is now.
-	if (cookie[0]) {
-		ytm_auth_t loaded;
-		if (ytm_auth_from_cookie(cookie, &loaded, NULL, 0)) {
-			session = loaded;
-		}
-	}
-}
-
 void ytm_init(void) {
 	snprintf(web_remix_version, sizeof(web_remix_version), "%s",
 			 config_get("ytmusic", "web_remix_version", WEB_REMIX_VERSION_DEFAULT));
@@ -310,108 +213,12 @@ void ytm_init(void) {
 		cover_px = COVER_PX_DEFAULT;
 	}
 
-	load_session();
-
-	printf("ytmusic: %s, player clients %s\n", ytm_logged_in() ? "cookie session" : "anonymous",
-		   player_clients);
+	ytm_session_load();
+	printf("ytmusic: %s, player clients %s\n", ytm_logged_in() ? "saved session" : "anonymous", player_clients);
 }
 
-// Always usable: searching and playing need no session at all.
+// Search and playback also work without credentials.
 bool ytm_configured(void) { return true; }
-
-bool ytm_logged_in(void) {
-	pthread_mutex_lock(&session_lock);
-	bool logged_in = session.cookie[0] && session.sapisid[0] && !session_refused;
-	pthread_mutex_unlock(&session_lock);
-	return logged_in;
-}
-
-bool ytm_auth_copy(ytm_auth_t *out) {
-	if (!out) {
-		return false;
-	}
-	pthread_mutex_lock(&session_lock);
-	bool logged_in = session.cookie[0] && session.sapisid[0] && !session_refused;
-	if (logged_in) {
-		*out = session;
-	} else {
-		memset(out, 0, sizeof(*out));
-	}
-	pthread_mutex_unlock(&session_lock);
-	return logged_in;
-}
-
-const char *ytm_display_name(void) { return display_name; }
-
-void ytm_logout(void) {
-	pthread_mutex_lock(&session_lock);
-	memset(&session, 0, sizeof(session));
-	session_refused = false;
-	display_name[0] = '\0';
-	save_session_locked();
-	pthread_mutex_unlock(&session_lock);
-}
-
-// The session file the user dropped on the card, if any, becomes the session.
-// Returns false with `why` empty when there is no such file: that is not an
-// error, just nothing to import.
-//
-// Two places are searched: the card's root, which is what Wi-Fi Transfer's
-// upload puts a file in, and the folder holding device_config.ini, which is
-// the card root on a card-installed player but /usr/data on the stock
-// firmware. The first match wins.
-bool ytm_import_session(char *why, size_t why_size) {
-	if (why && why_size) {
-		why[0] = '\0';
-	}
-	char dirs[2][512];
-	int dir_count = 0;
-	const char *sd = storage_sd_root();
-	if (sd && sd[0]) {
-		snprintf(dirs[dir_count++], sizeof(dirs[0]), "%s", sd);
-	}
-	const char *cfg = config_path();
-	if (cfg && cfg[0]) {
-		const char *slash = strrchr(cfg, '/');
-		if (slash) {
-			char dir[512];
-			snprintf(dir, sizeof(dir), "%.*s", (int)(slash - cfg), cfg);
-			if (dir_count == 0 || strcmp(dir, dirs[0]) != 0) {
-				snprintf(dirs[dir_count++], sizeof(dirs[0]), "%s", dir);
-			}
-		}
-	}
-	if (dir_count == 0) {
-		snprintf(dirs[dir_count++], sizeof(dirs[0]), ".");
-	}
-	static const char *const NAMES[] = {IMPORT_JSON, IMPORT_JSON_LONG, IMPORT_COOKIE};
-	for (int d = 0; d < dir_count; d++) {
-		for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
-			char path[640];
-			snprintf(path, sizeof(path), "%s/%s", dirs[d], NAMES[i]);
-			if (access(path, F_OK) != 0) {
-				continue;
-			}
-			ytm_auth_t loaded;
-			if (!ytm_auth_read_file(path, &loaded, why, why_size)) {
-				return false;
-			}
-			pthread_mutex_lock(&session_lock);
-			session = loaded;
-			session_refused = false;
-			snprintf(display_name, sizeof(display_name), "YouTube");
-			save_session_locked();
-			pthread_mutex_unlock(&session_lock);
-			// Consumed: a session sitting in the card root is a session any
-			// other program that reads the card gets too. The player's own
-			// copy is enough.
-			remove(path);
-			printf("ytmusic: session imported from %s\n", path);
-			return true;
-		}
-	}
-	return false;
-}
 
 // ---------------------------------------------------------------------------
 // small text helpers
@@ -435,39 +242,24 @@ static void json_escape(const char *s, char *out, size_t size) {
 }
 
 // ---------------------------------------------------------------------------
-// signing account requests
-// ---------------------------------------------------------------------------
-
-// The Cookie/Authorization headers for a catalogue request, or false when
-// anonymous.
-static bool auth_headers(char *out, size_t size) {
-	if (out && size) {
-		out[0] = '\0';
-	}
-	ytm_auth_t snapshot;
-	if (!ytm_auth_copy(&snapshot)) {
-		return false;
-	}
-	return ytm_auth_headers(&snapshot, (long)time(NULL), out, size);
-}
-
-// A signed request was refused and the anonymous retry worked. Stop signing
-// for the rest of this run: a stale cookie would otherwise cost a rejected
-// request before every anonymous one.
-static void refuse_session(void) {
-	pthread_mutex_lock(&session_lock);
-	session_refused = true;
-	pthread_mutex_unlock(&session_lock);
-}
-
-// ---------------------------------------------------------------------------
 // InnerTube requests
 // ---------------------------------------------------------------------------
+
+static void remember_visitor(const json_doc_t *doc) {
+	char visitor[256] = "";
+	int rc = json_get(doc, json_root(doc), "responseContext");
+	if (rc >= 0 && json_obj_str(doc, rc, "visitorData", visitor, sizeof(visitor)) && visitor[0]) {
+		pthread_mutex_lock(&visitor_lock);
+		snprintf(visitor_id, sizeof(visitor_id), "%s", visitor);
+		pthread_mutex_unlock(&visitor_lock);
+	}
+}
 
 // POSTs `{"context":{...WEB_REMIX...}, <fields>}` to music.youtube.com.
 // `fields` is the rest of the object body, without the braces, may be "".
 // On success *doc is parsed and *text owns the response (free both).
-static bool music_call(const char *endpoint, const char *query, const char *fields, char **text, json_doc_t *doc) {
+static bool web_call(const char *endpoint, const char *query, const char *fields, char **text, json_doc_t *doc,
+					 bool account, const ytm_auth_t *probe) {
 	*text = NULL;
 	char url[2600];
 	snprintf(url, sizeof(url), YTM_MUSIC_API "%s?prettyPrint=false%s%s", endpoint, query && query[0] ? "&" : "",
@@ -476,7 +268,7 @@ static bool music_call(const char *endpoint, const char *query, const char *fiel
 	size_t body_size = strlen(fields ? fields : "") + 512;
 	char *body = malloc(body_size);
 	if (!body) {
-		set_error("%s", tr("out_of_memory"));
+		ytm_set_error("%s", tr("out_of_memory"));
 		return false;
 	}
 	snprintf(body, body_size,
@@ -487,7 +279,7 @@ static bool music_call(const char *endpoint, const char *query, const char *fiel
 	char *headers = malloc(AUTH_HEADERS_MAX);
 	if (!headers) {
 		free(body);
-		set_error("%s", tr("out_of_memory"));
+		ytm_set_error("%s", tr("out_of_memory"));
 		return false;
 	}
 	http_req_t req = {0};
@@ -498,64 +290,64 @@ static bool music_call(const char *endpoint, const char *query, const char *fiel
 	req.want_error_body = true;
 	size_t len = 0;
 	int status = 0;
-	bool signed_in = ytm_logged_in();
-	bool retried = false;
-	for (int attempt = 0; attempt < 2; attempt++) {
-		int n = snprintf(headers, AUTH_HEADERS_MAX,
-						 "User-Agent: " WEB_REMIX_UA "\r\nOrigin: https://music.youtube.com\r\nReferer: "
-						 "https://music.youtube.com/\r\nX-Youtube-Client-Name: 67\r\nX-Youtube-Client-Version: "
-						 "%s\r\n",
-						 web_remix_version);
-		if (signed_in && attempt == 0 && n > 0 && (size_t)n < AUTH_HEADERS_MAX) {
-			auth_headers(headers + n, AUTH_HEADERS_MAX - (size_t)n);
-		}
-		bool ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, YTM_TIMEOUT_SECS, &status);
-		if (!ok || !*text) {
-			const char *why = http_last_error();
-			set_error("%s", why && why[0] ? why : tr("ytm_cannot_reach_ytm"));
-			free(*text);
-			*text = NULL;
-			free(headers);
-			free(body);
-			return false;
-		}
-		if (status < 400) {
-			break;
-		}
-		if (signed_in && attempt == 0 && (status == 401 || status == 403)) {
-			// A stale cookie must cost one request, not every request: ask
-			// again anonymously, and stop signing this run if that works.
-			free(*text);
-			*text = NULL;
-			retried = true;
-			continue;
-		}
-		set_error(tr("ytm_answered_with"), status);
-		free(*text);
-		*text = NULL;
+	ytm_auth_t snapshot;
+	unsigned version = 0;
+	const ytm_auth_t *cookie = probe;
+	if (!cookie && ytm_cookie_copy(&snapshot, &version)) {
+		cookie = &snapshot;
+	}
+	int n = snprintf(headers, AUTH_HEADERS_MAX,
+					 "User-Agent: " WEB_REMIX_UA "\r\nOrigin: https://music.youtube.com\r\nReferer: "
+					 "https://music.youtube.com/\r\nX-Youtube-Client-Name: 67\r\nX-Youtube-Client-Version: "
+					 "%s\r\n", web_remix_version);
+	bool signed_in = cookie && n > 0 && (size_t)n < AUTH_HEADERS_MAX &&
+					 ytm_auth_headers(cookie, (long)time(NULL), headers + n, AUTH_HEADERS_MAX - (size_t)n);
+	if ((account || cookie) && !signed_in) {
 		free(headers);
 		free(body);
+		ytm_set_error("%s", tr("ytm_not_signed_in"));
 		return false;
+	}
+	req.no_redirect = signed_in;
+	req.allow_empty_body = true;
+	bool ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, YTM_TIMEOUT_SECS, &status);
+	// Only public catalogue reads can fall back to anonymous. Nothing on
+	// this path can invalidate the separate TV bearer.
+	if (signed_in && !account && (status == 401 || status == 403)) {
+		free(*text);
+		*text = NULL;
+		headers[n] = '\0';
+		ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, YTM_TIMEOUT_SECS, &status);
 	}
 	free(headers);
 	free(body);
-	if (retried) {
-		refuse_session();
+	bool refused = false;
+	if (account && !probe && !ytm_session_current(version)) {
+		ytm_set_error("%s", tr("ytm_not_signed_in"));
+	} else if (account && status == 401) {
+		refused = true;
+	} else if (!ok || !*text) {
+		ytm_set_error("%s", tr("ytm_cannot_reach_ytm"));
+	} else if (status >= 400) {
+		ytm_set_error(tr("ytm_answered_with"), status);
+	} else if (!json_parse(*text, doc)) {
+		ytm_set_error("%s", tr("ytm_unreadable_reply"));
+	} else if (account && ytm_login_required(doc)) {
+		json_free(doc);
+		refused = true;
+	} else {
+		remember_visitor(doc);
+		return true;
 	}
-	if (!json_parse(*text, doc)) {
-		set_error("%s", tr("ytm_unreadable_reply"));
-		free(*text);
-		*text = NULL;
-		return false;
+	if (refused) {
+		if (!probe) {
+			ytm_session_refuse(false, version);
+		}
+		ytm_set_error("%s", tr("ytm_login_rejected"));
 	}
-	char visitor[256] = "";
-	int rc = json_get(doc, json_root(doc), "responseContext");
-	if (rc >= 0 && json_obj_str(doc, rc, "visitorData", visitor, sizeof(visitor)) && visitor[0]) {
-		pthread_mutex_lock(&visitor_lock);
-		snprintf(visitor_id, sizeof(visitor_id), "%s", visitor);
-		pthread_mutex_unlock(&visitor_lock);
-	}
-	return true;
+	free(*text);
+	*text = NULL;
+	return false;
 }
 
 // A fresh visitor id: any cheap catalogue call hands one out.
@@ -565,7 +357,7 @@ static void renew_visitor(void) {
 	pthread_mutex_lock(&visitor_lock);
 	visitor_id[0] = '\0';
 	pthread_mutex_unlock(&visitor_lock);
-	if (music_call("browse", NULL, "\"browseId\":\"FEmusic_home\"", &text, &doc)) {
+	if (web_call("browse", NULL, "\"browseId\":\"FEmusic_home\"", &text, &doc, false, NULL)) {
 		json_free(&doc);
 		free(text);
 	}
@@ -621,7 +413,10 @@ static int tok_end(const json_doc_t *doc, int tok) {
 
 // The value of the first `key` found inside `tok` (at any depth), after token
 // `from` (exclusive; pass `tok` to search all). -1 when absent.
-static int find_in(const json_doc_t *doc, int tok, int from, const char *key) {
+int ytm_find_in(const json_doc_t *doc, int tok, int from, const char *key) {
+	if (tok < 0) {
+		return -1;
+	}
 	int end = tok_end(doc, tok);
 	for (int i = from + 1; i < end; i++) {
 		if (is_key(doc, i) && key_is(doc, i, key)) {
@@ -633,17 +428,49 @@ static int find_in(const json_doc_t *doc, int tok, int from, const char *key) {
 
 static bool find_str(const json_doc_t *doc, int tok, const char *key, char *out, size_t size) {
 	out[0] = '\0';
-	int v = find_in(doc, tok, tok, key);
+	int v = ytm_find_in(doc, tok, tok, key);
 	return v >= 0 && json_str(doc, v, out, size) && out[0];
 }
 
+// Account endpoints sometimes return a sign-in page with HTTP 200. An
+// incidental login button inside an authenticated page is not a refusal.
+bool ytm_login_required(const json_doc_t *doc) {
+	int root = json_root(doc);
+	int groups = json_path(doc, root, "responseContext.serviceTrackingParams");
+	bool anonymous = false;
+	for (int i = 0; i < json_len(doc, groups); i++) {
+		int params = json_get(doc, json_at(doc, groups, i), "params");
+		for (int j = 0; j < json_len(doc, params); j++) {
+			int param = json_at(doc, params, j);
+			char key[32], value[8];
+			if (json_obj_str(doc, param, "key", key, sizeof(key)) &&
+				(!strcmp(key, "logged_in") || !strcmp(key, "yt_li")) &&
+				json_obj_str(doc, param, "value", value, sizeof(value))) {
+				if (!strcmp(value, "1")) {
+					return false;
+				}
+				anonymous |= !strcmp(value, "0");
+			}
+		}
+	}
+	return anonymous || (ytm_find_in(doc, root, root, "signInEndpoint") >= 0 &&
+						 ytm_find_in(doc, root, root, "messageRenderer") >= 0);
+}
+
 // The concatenated text of a {"runs":[{"text":..},..]} or {"simpleText":..}.
-static void text_of(const json_doc_t *doc, int obj, char *out, size_t size) {
+void ytm_text(const json_doc_t *doc, int obj, char *out, size_t size) {
 	out[0] = '\0';
+	if (obj >= 0 && doc->toks[obj].type == JSON_STRING) {
+		json_str(doc, obj, out, size);
+		return;
+	}
 	if (obj < 0 || doc->toks[obj].type != JSON_OBJECT) {
 		return;
 	}
 	int simple = json_get(doc, obj, "simpleText");
+	if (simple < 0) {
+		simple = json_get(doc, obj, "content");
+	}
 	if (simple >= 0) {
 		json_str(doc, simple, out, size);
 		return;
@@ -661,9 +488,12 @@ static void text_of(const json_doc_t *doc, int obj, char *out, size_t size) {
 
 // The largest thumbnail inside `tok`, resized to cover_px when it is a
 // googleusercontent one (those take size parameters after '=').
-static void cover_in(const json_doc_t *doc, int tok, char *out, size_t size) {
+void ytm_cover(const json_doc_t *doc, int tok, char *out, size_t size) {
 	out[0] = '\0';
-	int thumbs = find_in(doc, tok, tok, "thumbnails");
+	if (tok < 0) {
+		return;
+	}
+	int thumbs = ytm_find_in(doc, tok, tok, "thumbnails");
 	int n = json_len(doc, thumbs);
 	if (n <= 0) {
 		return;
@@ -684,7 +514,7 @@ static void cover_in(const json_doc_t *doc, int tok, char *out, size_t size) {
 }
 
 // "3:45" or "1:02:03" -> seconds; 0 when not a duration.
-static int parse_duration(const char *s) {
+int ytm_duration(const char *s) {
 	int total = 0, parts = 0;
 	const char *p = s;
 	while (*p) {
@@ -693,8 +523,14 @@ static int parse_duration(const char *s) {
 		}
 		int v = 0;
 		while (isdigit((unsigned char)*p)) {
+			if (v > (INT_MAX - (*p - '0')) / 10) {
+				return 0;
+			}
 			v = v * 10 + (*p - '0');
 			p++;
+		}
+		if (total > (INT_MAX - v) / 60) {
+			return 0;
 		}
 		total = total * 60 + v;
 		parts++;
@@ -711,7 +547,7 @@ static int parse_duration(const char *s) {
 static bool browse_target(const json_doc_t *doc, int tok, char *page_type, size_t pt_size, char *browse_id,
 						  size_t id_size) {
 	page_type[0] = browse_id[0] = '\0';
-	int be = find_in(doc, tok, tok, "browseEndpoint");
+	int be = ytm_find_in(doc, tok, tok, "browseEndpoint");
 	if (be < 0) {
 		return false;
 	}
@@ -741,17 +577,17 @@ static void for_each_renderer(const json_doc_t *doc, const char *name, renderer_
 
 // One remembered "next page" per thread, tagged with what list it belongs to.
 static __thread char cont_owner[300];
-static __thread char cont_token[1024];
+static __thread char cont_token[YTM_CONT_MAX];
 static __thread bool cont_is_command; // continuationCommand (body) vs nextContinuationData (URL)
 
 static void remember_continuation(const json_doc_t *doc, const char *owner) {
 	cont_owner[0] = cont_token[0] = '\0';
 	int root = json_root(doc);
-	int ncd = find_in(doc, root, root, "nextContinuationData");
+	int ncd = ytm_find_in(doc, root, root, "nextContinuationData");
 	if (ncd >= 0 && json_obj_str(doc, ncd, "continuation", cont_token, sizeof(cont_token))) {
 		cont_is_command = false;
 	} else {
-		int cc = find_in(doc, root, root, "continuationCommand");
+		int cc = ytm_find_in(doc, root, root, "continuationCommand");
 		if (cc >= 0 && json_obj_str(doc, cc, "token", cont_token, sizeof(cont_token))) {
 			cont_is_command = true;
 		}
@@ -763,7 +599,7 @@ static void remember_continuation(const json_doc_t *doc, const char *owner) {
 
 // Makes the next call for `owner`: returns false (and 0 items is the answer)
 // when there is no next page for it.
-static bool continue_call(const char *endpoint, const char *owner, char **text, json_doc_t *doc) {
+static bool continue_call(const char *endpoint, const char *owner, char **text, json_doc_t *doc, bool account) {
 	if (!cont_token[0] || strcmp(cont_owner, owner) != 0) {
 		return false;
 	}
@@ -773,12 +609,12 @@ static bool continue_call(const char *endpoint, const char *owner, char **text, 
 	if (cont_is_command) {
 		char fields[1200];
 		snprintf(fields, sizeof(fields), "\"continuation\":\"%s\"", token);
-		return music_call(endpoint, NULL, fields, text, doc);
+		return web_call(endpoint, NULL, fields, text, doc, account, NULL);
 	}
 	char enc[2048], query[4200];
 	http_url_encode(token, enc, sizeof(enc));
 	snprintf(query, sizeof(query), "ctoken=%s&continuation=%s&type=next", enc, enc);
-	return music_call(endpoint, query, "", text, doc);
+	return web_call(endpoint, query, "", text, doc, account, NULL);
 }
 
 // Whether the last request on this thread left a next page behind. A search
@@ -808,12 +644,12 @@ static bool track_from_item(const json_doc_t *doc, int item, void *user) {
 	}
 
 	char video_id[24] = "";
-	int pid = find_in(doc, item, item, "playlistItemData");
+	int pid = ytm_find_in(doc, item, item, "playlistItemData");
 	if (pid >= 0) {
 		json_obj_str(doc, pid, "videoId", video_id, sizeof(video_id));
 	}
 	if (!video_id[0]) {
-		int we = find_in(doc, item, item, "watchEndpoint");
+		int we = ytm_find_in(doc, item, item, "watchEndpoint");
 		if (we >= 0) {
 			json_obj_str(doc, we, "videoId", video_id, sizeof(video_id));
 		}
@@ -832,9 +668,9 @@ static bool track_from_item(const json_doc_t *doc, int item, void *user) {
 	int flex = json_get(doc, item, "flexColumns");
 	int columns = json_len(doc, flex);
 	for (int c = 0; c < columns; c++) {
-		int col = find_in(doc, json_at(doc, flex, c), json_at(doc, flex, c), "text");
+		int col = ytm_find_in(doc, json_at(doc, flex, c), json_at(doc, flex, c), "text");
 		if (c == 0) {
-			text_of(doc, col, t->title, sizeof(t->title));
+			ytm_text(doc, col, t->title, sizeof(t->title));
 			continue;
 		}
 		int runs = col >= 0 ? json_get(doc, col, "runs") : -1;
@@ -851,7 +687,7 @@ static bool track_from_item(const json_doc_t *doc, int item, void *user) {
 					snprintf(t->album_id, sizeof(t->album_id), "%s", bid);
 				}
 			} else if (!t->duration) {
-				t->duration = parse_duration(text);
+				t->duration = ytm_duration(text);
 			}
 		}
 		// Songs uploaded as plain videos name the artist without a link: the
@@ -859,7 +695,7 @@ static bool track_from_item(const json_doc_t *doc, int item, void *user) {
 		if (c == 1 && !t->artist[0] && n > 0) {
 			char text[256] = "";
 			json_obj_str(doc, json_at(doc, runs, 0), "text", text, sizeof(text));
-			if (!parse_duration(text) && strcmp(text, "Song") != 0 && strcmp(text, "Video") != 0) {
+			if (!ytm_duration(text) && strcmp(text, "Song") != 0 && strcmp(text, "Video") != 0) {
 				snprintf(t->artist, sizeof(t->artist), "%s", text);
 			}
 		}
@@ -869,22 +705,22 @@ static bool track_from_item(const json_doc_t *doc, int item, void *user) {
 		int fixed = json_get(doc, item, "fixedColumns");
 		if (fixed >= 0) {
 			char text[32];
-			int col = find_in(doc, fixed, fixed, "text");
-			text_of(doc, col, text, sizeof(text));
-			t->duration = parse_duration(text);
+			int col = ytm_find_in(doc, fixed, fixed, "text");
+			ytm_text(doc, col, text, sizeof(text));
+			t->duration = ytm_duration(text);
 		}
 	}
 
 	int index = json_get(doc, item, "index");
 	if (index >= 0) {
 		char num[16];
-		text_of(doc, index, num, sizeof(num));
+		ytm_text(doc, index, num, sizeof(num));
 		t->track_number = atoi(num);
 	}
 
 	int thumb = json_get(doc, item, "thumbnail");
 	if (thumb >= 0) {
-		cover_in(doc, thumb, t->cover, sizeof(t->cover));
+		ytm_cover(doc, thumb, t->cover, sizeof(t->cover));
 	}
 	if (sink->album_title) {
 		if (!t->album[0]) {
@@ -958,18 +794,18 @@ static bool album_from_item(const json_doc_t *doc, int item, void *user) {
 
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
-		text_of(doc, title, a->title, sizeof(a->title)); // a card
+		ytm_text(doc, title, a->title, sizeof(a->title)); // a card
 	}
 	int flex = json_get(doc, item, "flexColumns");
 	if (!a->title[0] && flex >= 0) {
-		text_of(doc, find_in(doc, json_at(doc, flex, 0), json_at(doc, flex, 0), "text"), a->title,
+		ytm_text(doc, ytm_find_in(doc, json_at(doc, flex, 0), json_at(doc, flex, 0), "text"), a->title,
 				sizeof(a->title));
 	}
 
 	// The subtitle: "Album • Artist • 2023" in one order or another.
 	int sub = json_get(doc, item, "subtitle");
 	if (sub < 0 && flex >= 0) {
-		sub = find_in(doc, json_at(doc, flex, 1), json_at(doc, flex, 1), "text");
+		sub = ytm_find_in(doc, json_at(doc, flex, 1), json_at(doc, flex, 1), "text");
 	}
 	int runs = sub >= 0 ? json_get(doc, sub, "runs") : -1;
 	for (int r = 0; r < json_len(doc, runs); r++) {
@@ -989,7 +825,7 @@ static bool album_from_item(const json_doc_t *doc, int item, void *user) {
 		thumb = json_get(doc, item, "thumbnail");
 	}
 	if (thumb >= 0) {
-		cover_in(doc, thumb, a->cover, sizeof(a->cover));
+		ytm_cover(doc, thumb, a->cover, sizeof(a->cover));
 	}
 	// Albums show up more than once on an artist page (albums and singles
 	// shelves, "fans might also like"...): keep the first.
@@ -1023,16 +859,16 @@ static bool artist_from_item(const json_doc_t *doc, int item, void *user) {
 	a->id = ytm_id_for(bid);
 	int flex = json_get(doc, item, "flexColumns");
 	if (flex >= 0) {
-		text_of(doc, find_in(doc, json_at(doc, flex, 0), json_at(doc, flex, 0), "text"), a->name, sizeof(a->name));
+		ytm_text(doc, ytm_find_in(doc, json_at(doc, flex, 0), json_at(doc, flex, 0), "text"), a->name, sizeof(a->name));
 	} else {
-		text_of(doc, json_get(doc, item, "title"), a->name, sizeof(a->name));
+		ytm_text(doc, json_get(doc, item, "title"), a->name, sizeof(a->name));
 	}
 	int thumb = json_get(doc, item, "thumbnail");
 	if (thumb < 0) {
 		thumb = json_get(doc, item, "thumbnailRenderer");
 	}
 	if (thumb >= 0) {
-		cover_in(doc, thumb, a->image, sizeof(a->image));
+		ytm_cover(doc, thumb, a->image, sizeof(a->image));
 	}
 	sink->count++;
 	return true;
@@ -1103,7 +939,7 @@ static void owner_and_count(const char *line, char *owner, size_t size, int *cou
 			}
 		} else if (part[0] && !named && strcmp(part, "Playlist") != 0 && strcmp(part, "Album") != 0 &&
 				   strcmp(part, "Song") != 0 && strcmp(part, "Video") != 0) {
-			snprintf(owner, size, "%s", part);
+			snprintf(owner, size, "%.*s", (int)size - 1, part);
 			named = true;
 		}
 		p = rest;
@@ -1126,7 +962,7 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 	int menu = json_get(doc, item, "menu");
 	if (menu >= 0) {
 		const char *id = bare_playlist(bid);
-		int del = find_in(doc, menu, menu, "deletePlaylistEndpoint");
+		int del = ytm_find_in(doc, menu, menu, "deletePlaylistEndpoint");
 		int target = json_get(doc, del, "playlistId");
 		p->can_delete = id[0] && target >= 0 && key_is(doc, target, id);
 		int remove = library_remove_id(doc, menu);
@@ -1134,17 +970,17 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 	}
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
-		text_of(doc, title, p->name, sizeof(p->name)); // a card
+		ytm_text(doc, title, p->name, sizeof(p->name)); // a card
 	} else {
 		int flex = json_get(doc, item, "flexColumns");
 		if (flex >= 0 && json_len(doc, flex) > 0) {
-			text_of(doc, find_in(doc, json_at(doc, flex, 0), json_at(doc, flex, 0), "text"), p->name,
+			ytm_text(doc, ytm_find_in(doc, json_at(doc, flex, 0), json_at(doc, flex, 0), "text"), p->name,
 					sizeof(p->name));
 		}
 	}
 	int sub = json_get(doc, item, "subtitle");
 	if (sub >= 0) {
-		text_of(doc, sub, p->owner, sizeof(p->owner)); // a card
+		ytm_text(doc, sub, p->owner, sizeof(p->owner)); // a card
 	} else {
 		// A search row: "YouTube Music • 36 songs" in the second column. The
 		// owner is the named part; the count is the number, when the row states
@@ -1152,7 +988,7 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 		int flex = json_get(doc, item, "flexColumns");
 		if (flex >= 0 && json_len(doc, flex) > 1) {
 			char line[300] = "";
-			text_of(doc, find_in(doc, json_at(doc, flex, 1), json_at(doc, flex, 1), "text"), line,
+			ytm_text(doc, ytm_find_in(doc, json_at(doc, flex, 1), json_at(doc, flex, 1), "text"), line,
 					sizeof(line));
 			owner_and_count(line, p->owner, sizeof(p->owner), &p->track_count);
 		}
@@ -1162,7 +998,7 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 		thumb = json_get(doc, item, "thumbnail"); // a search row's musicThumbnailRenderer
 	}
 	if (thumb >= 0) {
-		cover_in(doc, thumb, p->image, sizeof(p->image));
+		ytm_cover(doc, thumb, p->image, sizeof(p->image));
 	}
 	sink->count++;
 	return true;
@@ -1189,7 +1025,7 @@ static bool search_call(const char *query, const char *params, int offset, char 
 	char owner[300];
 	snprintf(owner, sizeof(owner), "search|%s|%.200s", params, query);
 	if (offset > 0) {
-		if (!continue_call("search", owner, text, doc)) {
+		if (!continue_call("search", owner, text, doc, false)) {
 			*no_more = true;
 			return false;
 		}
@@ -1201,7 +1037,7 @@ static bool search_call(const char *query, const char *params, int offset, char 
 		} else {
 			snprintf(fields, sizeof(fields), "\"query\":\"%s\"", q);
 		}
-		if (!music_call("search", NULL, fields, text, doc)) {
+		if (!web_call("search", NULL, fields, text, doc, false, NULL)) {
 			return false;
 		}
 	}
@@ -1286,20 +1122,20 @@ int ytm_search_playlists(const char *query, int offset, ytm_playlist_t *out, int
 // browse
 // ---------------------------------------------------------------------------
 
-static bool browse_call(const char *browse_id, int offset, char **text, json_doc_t *doc, bool *no_more) {
+static bool browse_call(const char *browse_id, bool account, int offset, char **text, json_doc_t *doc, bool *no_more) {
 	*no_more = false;
 	char owner[300];
 	snprintf(owner, sizeof(owner), "browse|%.250s", browse_id);
 	if (offset > 0) {
-		if (!continue_call("browse", owner, text, doc)) {
-			*no_more = true;
+		if (!continue_call("browse", owner, text, doc, account)) {
+			*no_more = !ytm_last_error()[0];
 			return false;
 		}
 	} else {
 		char id[200], fields[300];
 		json_escape(browse_id, id, sizeof(id));
 		snprintf(fields, sizeof(fields), "\"browseId\":\"%s\"", id);
-		if (!music_call("browse", NULL, fields, text, doc)) {
+		if (!web_call("browse", NULL, fields, text, doc, account, NULL)) {
 			return false;
 		}
 	}
@@ -1307,16 +1143,58 @@ static bool browse_call(const char *browse_id, int offset, char **text, json_doc
 	return true;
 }
 
-int ytm_album_tracks(const char *album_id, int offset, ytm_track_t *out, int max) {
+// A known empty collection is different from a nonempty response in a
+// layout we didn't decode. Apply this to cookie validation as well as lists.
+static int web_account_count(const json_doc_t *doc, int count) {
+	if (count > 0) {
+		return count;
+	}
+	int root = json_root(doc);
+	static const char *const shapes[] = {"musicPlaylistShelfRenderer", "musicShelfRenderer", "gridRenderer",
+		"musicShelfContinuation", "musicPlaylistShelfContinuation", "gridContinuation", "appendContinuationItemsAction"};
+	for (size_t i = 0; i < sizeof(shapes) / sizeof(*shapes); i++) {
+		int obj = ytm_find_in(doc, root, root, shapes[i]);
+		int rows = json_get(doc, obj, "contents");
+		if (rows < 0) {
+			rows = json_get(doc, obj, "items");
+		}
+		if (rows < 0) {
+			rows = json_get(doc, obj, "continuationItems");
+		}
+		if (rows >= 0 && doc->toks[rows].type == JSON_ARRAY && json_len(doc, rows) == 0) {
+			return 0;
+		}
+	}
+	ytm_set_error("%s", tr("ytm_unreadable_reply"));
+	return -1;
+}
+
+bool ytm_probe_cookie(const ytm_auth_t *cookie) {
+	char *text;
+	json_doc_t doc;
+	clear_error();
+	if (!web_call("browse", NULL, "\"browseId\":\"VLLM\"", &text, &doc, true, cookie)) {
+		return false;
+	}
+	ytm_track_t track;
+	track_sink_t sink = {.out = &track, .max = 1};
+	for_each_renderer(&doc, "musicResponsiveListItemRenderer", track_from_item, &sink);
+	bool valid = web_account_count(&doc, sink.count) >= 0;
+	json_free(&doc);
+	free(text);
+	return valid;
+}
+
+static int web_album_tracks(bool account, const char *album_id, int offset, ytm_track_t *out, int max) {
 	clear_error();
 	if (!album_id || !album_id[0]) {
-		set_error("%s", tr("ytm_album_without_id"));
+		ytm_set_error("%s", tr("ytm_album_without_id"));
 		return -1;
 	}
 	char *text;
 	json_doc_t doc;
 	bool no_more;
-	if (!browse_call(album_id, offset, &text, &doc, &no_more)) {
+	if (!browse_call(album_id, account, offset, &text, &doc, &no_more)) {
 		return no_more ? 0 : -1;
 	}
 
@@ -1325,11 +1203,11 @@ int ytm_album_tracks(const char *album_id, int offset, ytm_track_t *out, int max
 	int root = json_root(&doc);
 	const char *headers[] = {"musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"};
 	for (size_t h = 0; h < 2 && !title[0]; h++) {
-		int hdr = find_in(&doc, root, root, headers[h]);
+		int hdr = ytm_find_in(&doc, root, root, headers[h]);
 		if (hdr < 0) {
 			continue;
 		}
-		text_of(&doc, json_get(&doc, hdr, "title"), title, sizeof(title));
+		ytm_text(&doc, json_get(&doc, hdr, "title"), title, sizeof(title));
 		int strap = json_get(&doc, hdr, "straplineTextOne");
 		if (strap < 0) {
 			strap = json_get(&doc, hdr, "subtitle");
@@ -1343,9 +1221,9 @@ int ytm_album_tracks(const char *album_id, int offset, ytm_track_t *out, int max
 			}
 		}
 		if (!artist[0] && strap >= 0) {
-			text_of(&doc, strap, artist, sizeof(artist));
+			ytm_text(&doc, strap, artist, sizeof(artist));
 		}
-		cover_in(&doc, hdr, cover, sizeof(cover));
+		ytm_cover(&doc, hdr, cover, sizeof(cover));
 	}
 
 	track_sink_t sink = {.out = out,
@@ -1358,9 +1236,16 @@ int ytm_album_tracks(const char *album_id, int offset, ytm_track_t *out, int max
 	for (int i = 0; i < sink.count; i++) {
 		out[i].track_number = offset + i + 1;
 	}
+	if (account) {
+		sink.count = web_account_count(&doc, sink.count);
+	}
 	json_free(&doc);
 	free(text);
 	return sink.count;
+}
+
+int ytm_album_tracks(const char *album_id, int offset, ytm_track_t *out, int max) {
+	return web_album_tracks(false, album_id, offset, out, max);
 }
 
 int ytm_artist_albums(long artist_id, int offset, ytm_album_t *out, int max) {
@@ -1370,13 +1255,13 @@ int ytm_artist_albums(long artist_id, int offset, ytm_album_t *out, int max) {
 	}
 	char channel[YTM_ID_MAX];
 	if (!ytm_key_for(artist_id, channel, sizeof(channel))) {
-		set_error("%s", tr("ytm_cannot_reach_ytm"));
+		ytm_set_error("%s", tr("ytm_cannot_reach_ytm"));
 		return -1;
 	}
 	char *text;
 	json_doc_t doc;
 	bool no_more;
-	if (!browse_call(channel, 0, &text, &doc, &no_more)) {
+	if (!browse_call(channel, false, 0, &text, &doc, &no_more)) {
 		return -1;
 	}
 	album_sink_t sink = {.out = out, .max = max};
@@ -1390,13 +1275,17 @@ static int tracks_of_browse(const char *browse_id, int offset, ytm_track_t *out,
 	char *text;
 	json_doc_t doc;
 	bool no_more;
-	if (!browse_call(browse_id, offset, &text, &doc, &no_more)) {
+	bool account = !strcmp(browse_id, "VLLM");
+	if (!browse_call(browse_id, account, offset, &text, &doc, &no_more)) {
 		return no_more ? 0 : -1;
 	}
 	track_sink_t sink = {.out = out, .max = max};
 	for_each_renderer(&doc, "musicResponsiveListItemRenderer", track_from_item, &sink);
 	for (int i = 0; i < sink.count; i++) {
 		out[i].track_number = offset + i + 1;
+	}
+	if (account) {
+		sink.count = web_account_count(&doc, sink.count);
 	}
 	json_free(&doc);
 	free(text);
@@ -1406,11 +1295,14 @@ static int tracks_of_browse(const char *browse_id, int offset, ytm_track_t *out,
 int ytm_playlist_tracks(const char *playlist_id, int offset, ytm_track_t *out, int max) {
 	clear_error();
 	if (!playlist_id || !playlist_id[0]) {
-		set_error("%s", tr("ytm_playlist_without_id"));
+		ytm_set_error("%s", tr("ytm_playlist_without_id"));
 		return -1;
 	}
 	char id[YTM_ID_MAX + 4];
 	snprintf(id, sizeof(id), "%s%s", strncmp(playlist_id, "VL", 2) == 0 ? "" : "VL", playlist_id);
+	if (!strcmp(id, "VLLM") && ytm_oauth_logged_in()) {
+		return ytm_favorite_tracks(offset, out, max);
+	}
 	return tracks_of_browse(id, offset, out, max);
 }
 
@@ -1418,8 +1310,36 @@ static bool need_login(void) {
 	if (ytm_logged_in()) {
 		return false;
 	}
-	set_error("%s", tr("ytm_not_signed_in"));
+	ytm_set_error("%s", tr("ytm_not_signed_in"));
 	return true;
+}
+
+static int tv_list(const char *id, int offset, int max, ytm_tv_list_t list) {
+	if (!id || !*id) {
+		ytm_set_error("%s", tr("ytm_album_without_id"));
+		return -1;
+	}
+	char owner[300];
+	snprintf(owner, sizeof(owner), "tv|%.250s", id);
+	if (offset && (!cont_token[0] || strcmp(owner, cont_owner))) {
+		return 0;
+	}
+	int count = ytm_tv_read(id, hl, region(), offset, max, list, cont_token);
+	if (count >= 0) {
+		snprintf(cont_owner, sizeof(cont_owner), "%s", owner);
+	}
+	return count;
+}
+
+int ytm_library_album_tracks(const char *id, int offset, ytm_track_t *out, int max) {
+	clear_error();
+	if (need_login()) {
+		return -1;
+	}
+	if (ytm_oauth_logged_in()) {
+		return tv_list(id, offset, max, (ytm_tv_list_t){.tracks = out});
+	}
+	return web_album_tracks(true, id, offset, out, max);
 }
 
 // "Liked music" is a playlist named LM.
@@ -1427,6 +1347,9 @@ int ytm_favorite_tracks(int offset, ytm_track_t *out, int max) {
 	clear_error();
 	if (need_login()) {
 		return -1;
+	}
+	if (ytm_oauth_logged_in()) {
+		return tv_list("VLLM", offset, max, (ytm_tv_list_t){.tracks = out});
 	}
 	return tracks_of_browse("VLLM", offset, out, max);
 }
@@ -1436,14 +1359,18 @@ int ytm_favorite_albums(int offset, ytm_album_t *out, int max) {
 	if (need_login()) {
 		return -1;
 	}
+	if (ytm_oauth_logged_in()) {
+		return tv_list("FEmusic_liked_albums", offset, max, (ytm_tv_list_t){.albums = out});
+	}
 	char *text;
 	json_doc_t doc;
 	bool no_more;
-	if (!browse_call("FEmusic_liked_albums", offset, &text, &doc, &no_more)) {
+	if (!browse_call("FEmusic_liked_albums", true, offset, &text, &doc, &no_more)) {
 		return no_more ? 0 : -1;
 	}
 	album_sink_t sink = {.out = out, .max = max};
 	for_each_renderer(&doc, "musicTwoRowItemRenderer", album_from_item, &sink);
+	sink.count = web_account_count(&doc, sink.count);
 	json_free(&doc);
 	free(text);
 	return sink.count;
@@ -1454,14 +1381,18 @@ int ytm_user_playlists(int offset, ytm_playlist_t *out, int max) {
 	if (need_login()) {
 		return -1;
 	}
+	if (ytm_oauth_logged_in()) {
+		return tv_list("FEmusic_liked_playlists", offset, max, (ytm_tv_list_t){.playlists = out});
+	}
 	char *text;
 	json_doc_t doc;
 	bool no_more;
-	if (!browse_call("FEmusic_liked_playlists", offset, &text, &doc, &no_more)) {
+	if (!browse_call("FEmusic_liked_playlists", true, offset, &text, &doc, &no_more)) {
 		return no_more ? 0 : -1;
 	}
 	playlist_sink_t sink = {.out = out, .max = max};
 	for_each_renderer(&doc, "musicTwoRowItemRenderer", playlist_from_item, &sink);
+	sink.count = web_account_count(&doc, sink.count);
 	json_free(&doc);
 	free(text);
 	return sink.count;
@@ -1478,8 +1409,8 @@ int ytm_featured_albums(const char *type, int offset, ytm_album_t *out, int max)
 	char *text;
 	json_doc_t doc;
 	bool no_more;
-	if (!browse_call("FEmusic_new_releases_albums", offset, &text, &doc, &no_more) &&
-		(no_more || offset > 0 || !browse_call("FEmusic_new_releases", 0, &text, &doc, &no_more))) {
+	if (!browse_call("FEmusic_new_releases_albums", false, offset, &text, &doc, &no_more) &&
+		(no_more || offset > 0 || !browse_call("FEmusic_new_releases", false, 0, &text, &doc, &no_more))) {
 		return 0; // the page drops the row rather than showing an error
 	}
 	album_sink_t sink = {.out = out, .max = max};
@@ -1520,7 +1451,7 @@ static bool mix_from_item(const json_doc_t *doc, int item, void *user) {
 	t->streamable = true;
 	t->sample_rate = 44100;
 	t->bit_depth = 16;
-	text_of(doc, json_get(doc, item, "title"), t->title, sizeof(t->title));
+	ytm_text(doc, json_get(doc, item, "title"), t->title, sizeof(t->title));
 	if (!t->title[0]) {
 		return true;
 	}
@@ -1532,15 +1463,15 @@ static bool mix_from_item(const json_doc_t *doc, int item, void *user) {
 		line = json_get(doc, item, "shortBylineText");
 	}
 	if (line >= 0) {
-		text_of(doc, line, byline, sizeof(byline));
+		ytm_text(doc, line, byline, sizeof(byline));
 		name_before(byline, t->artist, sizeof(t->artist));
 	}
 	char length[32] = "";
-	text_of(doc, json_get(doc, item, "lengthText"), length, sizeof(length));
-	t->duration = parse_duration(length);
+	ytm_text(doc, json_get(doc, item, "lengthText"), length, sizeof(length));
+	t->duration = ytm_duration(length);
 	int thumb = json_get(doc, item, "thumbnail");
 	if (thumb >= 0) {
-		cover_in(doc, thumb, t->cover, sizeof(t->cover));
+		ytm_cover(doc, thumb, t->cover, sizeof(t->cover));
 	}
 	if (!t->cover[0]) {
 		snprintf(t->cover, sizeof(t->cover), "https://i.ytimg.com/vi/%s/hqdefault.jpg", video_id);
@@ -1554,7 +1485,7 @@ int ytm_start_mix(long track_id, ytm_track_t *out, int max) {
 	clear_error();
 	char video_id[YTM_ID_MAX];
 	if (!ytm_key_for(track_id, video_id, sizeof(video_id))) {
-		set_error("%s", tr("ytm_track_without_id"));
+		ytm_set_error("%s", tr("ytm_track_without_id"));
 		return -1;
 	}
 	// What YouTube Music's own client sends: the seed song, a radio playlist
@@ -1567,7 +1498,7 @@ int ytm_start_mix(long track_id, ytm_track_t *out, int max) {
 			 video_id, video_id);
 	char *text;
 	json_doc_t doc;
-	if (!music_call("next", NULL, fields, &text, &doc)) {
+	if (!web_call("next", NULL, fields, &text, &doc, false, NULL)) {
 		return -1;
 	}
 	mix_sink_t sink = {.out = out, .max = max};
@@ -1722,7 +1653,7 @@ bool ytm_track_stream(long track_id, ytm_stream_t *out) {
 	memset(out, 0, sizeof(*out));
 	char video_id[YTM_ID_MAX];
 	if (!ytm_key_for(track_id, video_id, sizeof(video_id))) {
-		set_error("%s", tr("ytm_track_without_id"));
+		ytm_set_error("%s", tr("ytm_track_without_id"));
 		return false;
 	}
 
@@ -1756,7 +1687,7 @@ bool ytm_track_stream(long track_id, ytm_stream_t *out) {
 			}
 		}
 	}
-	set_error("%s", reason[0] ? reason : tr("ytm_no_track_address"));
+	ytm_set_error("%s", reason[0] ? reason : tr("ytm_no_track_address"));
 	return false;
 }
 
@@ -1784,12 +1715,13 @@ int ytm_cover_px(void) { return cover_px; }
 // ---------------------------------------------------------------------------
 
 static bool simple_action(const char *endpoint, const char *fields) {
-	if (need_login()) {
+	if (!ytm_cookie_logged_in()) {
+		ytm_set_error("%s", tr(ytm_oauth_logged_in() ? "ytm_not_supported" : "ytm_not_signed_in"));
 		return false;
 	}
 	char *text;
 	json_doc_t doc;
-	if (!music_call(endpoint, NULL, fields, &text, &doc)) {
+	if (!web_call(endpoint, NULL, fields, &text, &doc, true, NULL)) {
 		return false;
 	}
 	json_free(&doc);
@@ -1801,7 +1733,7 @@ static bool like_video(long track_id, const char *endpoint) {
 	clear_error();
 	char vid[YTM_ID_MAX], fields[160];
 	if (!ytm_key_for(track_id, vid, sizeof(vid))) {
-		set_error("%s", tr("ytm_track_without_id"));
+		ytm_set_error("%s", tr("ytm_track_without_id"));
 		return false;
 	}
 	snprintf(fields, sizeof(fields), "\"target\":{\"videoId\":\"%s\"}", vid);
@@ -1820,7 +1752,7 @@ int ytm_favorite_track_ids(long *out, int max) {
 	if (!tracks) {
 		return -1;
 	}
-	int n = tracks_of_browse("VLLM", 0, tracks, max);
+	int n = ytm_favorite_tracks(0, tracks, max);
 	for (int i = 0; i < n; i++) {
 		out[i] = tracks[i].id;
 	}
@@ -1831,7 +1763,7 @@ int ytm_favorite_track_ids(long *out, int max) {
 // Adding an album from search would need its audio playlist id too.
 bool ytm_favorite_add_album(const char *album_id) {
 	(void)album_id;
-	set_error("%s", tr("ytm_not_supported"));
+	ytm_set_error("%s", tr("ytm_not_supported"));
 	return false;
 }
 
@@ -1851,7 +1783,8 @@ bool ytm_playlist_delete(const char *playlist_id) {
 
 bool ytm_playlist_create(const char *name, char *out_id, size_t out_size) {
 	clear_error();
-	if (need_login()) {
+	if (!ytm_cookie_logged_in()) {
+		ytm_set_error("%s", tr(ytm_oauth_logged_in() ? "ytm_not_supported" : "ytm_not_signed_in"));
 		return false;
 	}
 	char title[400], fields[600];
@@ -1859,7 +1792,7 @@ bool ytm_playlist_create(const char *name, char *out_id, size_t out_size) {
 	snprintf(fields, sizeof(fields), "\"title\":\"%s\",\"description\":\"\",\"privacyStatus\":\"PRIVATE\"", title);
 	char *text;
 	json_doc_t doc;
-	if (!music_call("playlist/create", NULL, fields, &text, &doc)) {
+	if (!web_call("playlist/create", NULL, fields, &text, &doc, true, NULL)) {
 		return false;
 	}
 	char id[YTM_ID_MAX] = "";
@@ -1867,7 +1800,7 @@ bool ytm_playlist_create(const char *name, char *out_id, size_t out_size) {
 	json_free(&doc);
 	free(text);
 	if (!id[0]) {
-		set_error("%s", tr("ytm_change_refused"));
+		ytm_set_error("%s", tr("ytm_change_refused"));
 		return false;
 	}
 	snprintf(out_id, out_size, "VL%s", id);
@@ -1878,7 +1811,7 @@ bool ytm_playlist_add_track(const char *playlist_id, long track_id) {
 	clear_error();
 	char vid[YTM_ID_MAX], fields[300];
 	if (!ytm_key_for(track_id, vid, sizeof(vid))) {
-		set_error("%s", tr("ytm_track_without_id"));
+		ytm_set_error("%s", tr("ytm_track_without_id"));
 		return false;
 	}
 	snprintf(fields, sizeof(fields),

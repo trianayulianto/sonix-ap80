@@ -1,0 +1,215 @@
+#include "ytm_tv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "src/system/core/lang.h"
+#include "src/system/net/http.h"
+#include "ytm_session.h"
+
+#define TV_BROWSE "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+#define TV_VERSION "7.20250923.13.00"
+#define TV_AGENT "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+
+// The selected tab is authoritative. Other tabs can contain complete grids,
+// including their own next-page tokens, even when the current one is empty.
+static int list_container(const json_doc_t *doc, bool tracks) {
+	int root = json_root(doc);
+	int next = json_get(doc, root, "continuationContents");
+	if (next >= 0) {
+		if (!tracks) {
+			return json_get(doc, next, "gridContinuation");
+		}
+		int list = json_get(doc, next, "playlistVideoListContinuation");
+		return list >= 0 ? list : json_get(doc, next, "verticalListContinuation");
+	}
+	int content = json_get(doc, root, "contents");
+	int tab = ytm_find_in(doc, content, content, "tabRenderer");
+	if (tab >= 0) {
+		while (tab >= 0 && !json_obj_bool(doc, tab, "selected", false)) {
+			tab = ytm_find_in(doc, content, tab, "tabRenderer");
+		}
+		content = json_get(doc, tab, "content");
+	}
+	if (tracks) {
+		int columns = ytm_find_in(doc, content, content, "twoColumnRenderer");
+		int right = json_get(doc, columns, "rightColumn");
+		if (right >= 0) {
+			content = right;
+		}
+		int rows = ytm_find_in(doc, content, content, "playlistVideoListRenderer");
+		if (rows < 0) {
+			rows = ytm_find_in(doc, content, content, "verticalListRenderer");
+		}
+		if (rows >= 0) {
+			return rows;
+		}
+	}
+	return ytm_find_in(doc, content, content, "gridRenderer");
+}
+
+static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int index, int offset) {
+	int meta = json_path(doc, tile, "metadata.tileMetadataRenderer");
+	int header = json_path(doc, tile, "header.trackTileHeaderRenderer");
+	char title[YTM_TITLE_MAX], id[YTM_ID_MAX], artist[YTM_NAME_MAX];
+	ytm_text(doc, json_get(doc, meta, "title"), title, sizeof(title));
+	if (!title[0]) {
+		ytm_text(doc, json_get(doc, header, "title"), title, sizeof(title));
+	}
+	if (header < 0) {
+		header = json_path(doc, tile, "header.tileHeaderRenderer");
+	}
+	ytm_text(doc, json_path(doc, meta, "lines.0.lineRenderer.items.0.lineItemRenderer.text"), artist, sizeof(artist));
+	// contentId is also set on playlists. Only interpret it as a video in a
+	// track list, never use its mere presence to classify cards.
+	int target = json_path(doc, tile, list.tracks ? "onSelectCommand.watchEndpoint.videoId"
+												  : "onSelectCommand.browseEndpoint.browseId");
+	if (target < 0) {
+		target = json_get(doc, tile, "contentId");
+	}
+	if (!title[0] || target < 0 || doc->toks[target].end - doc->toks[target].start >= YTM_ID_MAX ||
+		!json_str(doc, target, id, sizeof(id)) || !id[0] ||
+		strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(id)) {
+		return false;
+	}
+	if (list.tracks) {
+		ytm_track_t *t = &list.tracks[index];
+		memset(t, 0, sizeof(*t));
+		t->id = ytm_id_for(id);
+		t->track_number = offset + index + 1;
+		t->streamable = true;
+		t->sample_rate = 44100;
+		t->bit_depth = 16;
+		strcpy(t->title, title);
+		strcpy(t->artist, artist);
+		ytm_cover(doc, header, t->cover, sizeof(t->cover));
+		int duration = json_get(doc, header, "duration");
+		if (duration < 0) {
+			int overlay = ytm_find_in(doc, tile, tile, "thumbnailOverlayTimeStatusRenderer");
+			duration = json_get(doc, overlay, "text");
+		}
+		char length[32];
+		ytm_text(doc, duration, length, sizeof(length));
+		t->duration = ytm_duration(length);
+	} else if (list.albums) {
+		ytm_album_t *a = &list.albums[index];
+		memset(a, 0, sizeof(*a));
+		strcpy(a->id_text, id);
+		a->id = ytm_id_for(id);
+		strcpy(a->title, title);
+		strcpy(a->artist, artist);
+		ytm_cover(doc, header, a->cover, sizeof(a->cover));
+	} else {
+		ytm_playlist_t *p = &list.playlists[index];
+		memset(p, 0, sizeof(*p));
+		strcpy(p->id, id);
+		strcpy(p->name, title);
+		strcpy(p->owner, artist);
+		ytm_cover(doc, header, p->image, sizeof(p->image));
+	}
+	return true;
+}
+
+// Empty arrays are valid. Unknown layouts and nonempty lists with no
+// decodable tiles are not: never silently present these as an empty account.
+static int parse_page(const json_doc_t *doc, ytm_tv_list_t list, int offset, int max, char *next) {
+	int container = list_container(doc, list.tracks != NULL);
+	int rows = json_get(doc, container, "items");
+	if (rows < 0) {
+		rows = json_get(doc, container, "contents");
+	}
+	if (rows < 0 || doc->toks[rows].type != JSON_ARRAY) {
+		return -1;
+	}
+	int token = json_path(doc, container, "continuations.0.nextContinuationData.continuation");
+	int count = 0;
+	for (int i = 0; i < json_len(doc, rows); i++) {
+		int row = json_at(doc, rows, i);
+		int tile = json_get(doc, row, "tileRenderer");
+		if (tile >= 0 && count < max && parse_tile(doc, tile, list, count, offset)) {
+			count++;
+		} else if (json_get(doc, row, "continuationItemRenderer") >= 0) {
+			token = json_path(doc, row, "continuationItemRenderer.continuationEndpoint.continuationCommand.token");
+		}
+	}
+	next[0] = '\0';
+	if (token >= 0 && doc->toks[token].end - doc->toks[token].start < YTM_CONT_MAX) {
+		json_str(doc, token, next, YTM_CONT_MAX);
+	}
+	return count || !json_len(doc, rows) ? count : -1;
+}
+
+int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int max,
+				ytm_tv_list_t list, char continuation[YTM_CONT_MAX]) {
+	char body[YTM_CONT_MAX + 256];
+	const char *value = offset ? continuation : id;
+	if (!value || !*value || strpbrk(value, "\"\\\r\n")) {
+		ytm_set_error("%s", tr("ytm_unreadable_reply"));
+		return -1;
+	}
+	int n = snprintf(body, sizeof(body),
+		"{\"context\":{\"client\":{\"clientName\":\"TVHTML5\",\"clientVersion\":\"" TV_VERSION "\","
+		"\"hl\":\"%s\",\"gl\":\"%s\"},\"user\":{}},\"%s\":\"%s\"}", hl, gl, offset ? "continuation" : "browseId", value);
+	if (n < 0 || (size_t)n >= sizeof(body)) {
+		ytm_set_error("%s", tr("ytm_unreadable_reply"));
+		return -1;
+	}
+	char access[YTM_ACCESS_MAX] = "";
+	unsigned version = 0;
+	bool refreshed = false;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		const char *error;
+		if (!ytm_session_bearer(access, &version, attempt != 0, &error, &refreshed)) {
+			ytm_set_error("%s", error);
+			return -1;
+		}
+		char headers[YTM_ACCESS_MAX + 256];
+		snprintf(headers, sizeof(headers), "User-Agent: " TV_AGENT "\r\nOrigin: https://music.youtube.com\r\n"
+				 "Authorization: Bearer %s\r\nX-Goog-Request-Time: %ld\r\n", access, (long)time(NULL));
+		http_req_t req = {.method = "POST", .body = body, .content_type = "application/json", .extra_headers = headers,
+						  .want_error_body = true, .allow_empty_body = true, .no_redirect = true};
+		char *text = NULL;
+		int status = 0;
+		size_t len;
+		if (!http_request(TV_BROWSE, &req, &text, &len, 6 * 1024 * 1024, 20, &status) || !text) {
+			free(text);
+			ytm_set_error("%s", tr("ytm_cannot_reach_ytm"));
+			return -1;
+		}
+		if (!ytm_session_current(version)) {
+			free(text);
+			ytm_set_error("%s", tr("ytm_not_signed_in"));
+			return -1;
+		}
+		bool refused = status == 401;
+		int count = -1;
+		if (status == 200) {
+			json_doc_t doc;
+			if (json_parse(text, &doc)) {
+				refused = ytm_login_required(&doc);
+				if (!refused) {
+					count = parse_page(&doc, list, offset, max, continuation);
+				}
+				json_free(&doc);
+			}
+			if (!refused && count < 0) {
+				ytm_set_error("%s", tr("ytm_unreadable_reply"));
+			}
+		} else if (!refused) {
+			// 403 (e.g. insufficient scope) is not a revoked session.
+			ytm_set_error(tr("ytm_answered_with"), status);
+		}
+		free(text);
+		if (!refused) {
+			return count;
+		}
+		if (refreshed || attempt) {
+			ytm_session_refuse(true, version);
+			ytm_set_error("%s", tr("ytm_login_rejected"));
+			return -1;
+		}
+	}
+	return -1;
+}

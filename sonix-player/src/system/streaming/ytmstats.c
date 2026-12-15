@@ -65,7 +65,7 @@ void ytmstats_arm(const char *path, const char *play_url, const char *watch_url)
 	if (!path || !path[0] || (!play_url && !watch_url)) {
 		return;
 	}
-	if (!ytm_logged_in()) {
+	if (!ytm_cookie_logged_in()) {
 		return; // signed out: nothing to report to
 	}
 	pthread_mutex_lock(&arms.lock);
@@ -103,6 +103,7 @@ static void *ping_thread(void *arg) {
 		snprintf(headers, sizeof(headers), "Cookie: %s\r\n", auth.cookie);
 		http_req_t req = {0};
 		req.method = "GET";
+		req.no_redirect = true;
 		req.extra_headers = headers;
 		req.allow_empty_body = true;
 		char *body = NULL;
@@ -124,7 +125,11 @@ static void *ping_thread(void *arg) {
 
 // One ping, on its own detached thread: never waits, never touches playback.
 static void send_report(const char *base, const char *extra) {
-	if (!base || !base[0]) {
+	// These URLs come from the player response, not from a local constant.
+	// Never attach the account cookie to an arbitrary playback host.
+	if (!base || (strstr(base, "https://www.youtube.com/") != base &&
+				  strstr(base, "https://music.youtube.com/") != base &&
+				  strstr(base, "https://youtube.com/") != base)) {
 		return;
 	}
 	ping_job_t *job = calloc(1, sizeof(*job));

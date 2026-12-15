@@ -1,4 +1,5 @@
 #include "ytmpage.h"
+#include "ytm_login_page.h"
 
 #include "streampage_art.h"
 #include "streampage_rows.h"
@@ -69,7 +70,6 @@
 #define YTM_MIX_MAX 50
 
 
-static lv_obj_t *login_screen;
 lv_obj_t *ytm_list_screen;
 #define list_screen ytm_list_screen
 
@@ -86,7 +86,7 @@ static streampage_busy_t busy;
 
 typedef enum {
 	JOB_NONE = 0,
-	JOB_LOGIN_IMPORT,
+	JOB_LOGIN,
 	JOB_SEARCH_TRACKS,
 	JOB_SEARCH_ALBUMS,
 	JOB_SEARCH_ARTISTS,
@@ -114,6 +114,8 @@ typedef struct {
 	long id;   // numeric identifier: artists only
 	int index; // which track playback starts from; which showcase for the featured lists
 	int offset; // which entry this page starts at: 0 = new list
+	bool library_album;
+	ytm_signin_step_t login_step;
 } job_t;
 
 static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -191,8 +193,10 @@ static int list_lead;
 
 static void rebuild_home(void);
 static void row_clicked_cb(lv_event_t *e);
-static void login_done(void);
-static void login_failed(const char *why);
+static ytm_login_t login_code;
+static ytm_signin_step_t result_step;
+static ytm_login_state_t result_state;
+static int result_login_serial;
 static void featured_gone(int slot);
 
 // The list history lives at the end of the file, but job_done_cb() above
@@ -605,13 +609,14 @@ static void job_done_cb(void *user) {
 	// writes underneath. It is released on the way out, in job_result_taken().
 	streampage_busy_hide(&busy);
 
+	if (result_kind == JOB_LOGIN) {
+		ytm_login_page_result(result_login_serial, result_step, &login_code, result_state, result_error);
+		job_result_taken();
+		return;
+	}
 	if (result_error[0]) {
-		// Sign-in has its own page to report on. A transient popup would leave
-		// the page looking like the import never ran, with no way to retry.
-		if (result_kind == JOB_LOGIN_IMPORT) {
-			login_failed(result_error);
-			job_result_taken();
-			return;
+		if (!ytm_logged_in() && lv_screen_active() == ytm_screen) {
+			rebuild_home();
 		}
 		// This returns without fill_list() and without switch_screen(): the
 		// previous list stays on screen, so the history must stay as it was.
@@ -627,10 +632,6 @@ static void job_done_cb(void *user) {
 	}
 
 	switch (result_kind) {
-	case JOB_LOGIN_IMPORT:
-		login_done();
-		break;
-
 	case JOB_PLAY:
 		// Nothing: the worker already opened the player the moment the music
 		// started. This runs much later -- after the next track has also been
@@ -668,12 +669,8 @@ static void job_done_cb(void *user) {
 
 	default:
 		fill_list(result_from);
-		// A full last page probably means another one follows; a short one
-		// means the list really ended and nothing more is requested. A search
-		// answer states its next page outright, which is the only way its
-		// twenty-row pages ever continue.
 		page_loading = false;
-		page_more = ((result_count - result_from == YTM_PAGE_LIMIT) || result_more) && result_count < YTM_MAX_HELD;
+		page_more = result_more && result_count < YTM_MAX_HELD;
 		list_nav_commit();
 		if (lv_screen_active() != list_screen && result_from == 0) {
 			switch_screen(list_screen);
@@ -1409,7 +1406,11 @@ static void *worker_main(void *arg) {
 			off = 0;
 		}
 		int want = YTM_MAX_HELD - off;
-		if (want > YTM_PAGE_LIMIT) {
+		// TV controls page size. Clipping a 100-row response to 50 would
+		// skip half the songs when following the continuation.
+		bool account_list = job.kind == JOB_FAV_TRACKS || job.kind == JOB_FAV_ALBUMS ||
+							job.kind == JOB_USER_PLAYLISTS || job.kind == JOB_PLAYLIST_TRACKS || job.library_album;
+		if (want > YTM_PAGE_LIMIT && !(account_list && ytm_oauth_logged_in())) {
 			want = YTM_PAGE_LIMIT;
 		}
 
@@ -1425,31 +1426,24 @@ static void *worker_main(void *arg) {
 
 		int n = 0;
 		switch (job.kind) {
-		case JOB_LOGIN_IMPORT: {
-			char why[256] = "";
-			if (!ytm_import_session(why, sizeof(why))) {
-				// An empty reason means there was nothing to import, which on
-				// a page the user opened on purpose is worth saying.
-				snprintf(result_error, sizeof(result_error), "%s",
-						 why[0] ? why : tr("ytm_login_no_file"));
-				break;
-			}
-			// A file that parses can still be a stale export. One signed
-			// request tells the two apart now, instead of leaving the user to
-			// find out when the first account row comes back empty. A refused
-			// session is dropped again, so the page says "failed" rather than
-			// "signed in" for a cookie YouTube just rejected.
-			ytm_track_t *probe = malloc(sizeof(*probe));
-			if (probe) {
-				ytm_favorite_tracks(0, probe, 1);
-				free(probe);
-				if (!ytm_logged_in()) {
-					ytm_logout();
-					snprintf(result_error, sizeof(result_error), "%s", tr("ytm_login_rejected"));
+		case JOB_LOGIN:
+			result_login_serial = job.index;
+			result_step = job.login_step;
+			if (job.login_step == YTM_IMPORT) {
+				if (!ytm_import_session(result_error, sizeof(result_error)) && !result_error[0]) {
+					snprintf(result_error, sizeof(result_error), "%s", tr("ytm_login_no_file"));
+				}
+			} else if (job.login_step == YTM_CODE) {
+				if (!ytm_login_begin(&login_code)) {
+					n = -1;
+				}
+			} else {
+				result_state = ytm_login_poll(&login_code);
+				if (result_state == YTM_LOGIN_ERROR) {
+					n = -1;
 				}
 			}
 			break;
-		}
 
 		case JOB_SEARCH_TRACKS:
 			n = ytm_search_tracks(job.text, off, result_tracks + off, want);
@@ -1465,14 +1459,12 @@ static void *worker_main(void *arg) {
 			break;
 		case JOB_SEARCH_PLAYLISTS:
 			n = ytm_search_playlists(job.text, off, result_playlists + off, want);
-			// A search answer is about twenty rows, not fifty: the service
-			// has to say whether another page exists.
-			result_more = ytm_more_pages();
 			snprintf(result_title, sizeof(result_title), "%.150s", job.text);
 			break;
 
 		case JOB_ALBUM_TRACKS:
-			n = ytm_album_tracks(job.id_text, off, result_tracks + off, want);
+			n = job.library_album ? ytm_library_album_tracks(job.id_text, off, result_tracks + off, want)
+								  : ytm_album_tracks(job.id_text, off, result_tracks + off, want);
 			snprintf(result_title, sizeof(result_title), "%.150s", job.text);
 			break;
 		case JOB_ARTIST_ALBUMS:
@@ -1592,6 +1584,11 @@ static void *worker_main(void *arg) {
 			break;
 		}
 
+		if (account_list || job.kind == JOB_SEARCH_PLAYLISTS) {
+			result_more = n > 0 && ytm_more_pages();
+		} else {
+			result_more = n == YTM_PAGE_LIMIT;
+		}
 		if (n < 0) {
 			snprintf(result_error, sizeof(result_error), "%s", ytm_last_error());
 			n = 0;
@@ -1661,7 +1658,7 @@ static bool inflight_valid;
 static bool inflight_is_back; // going back consumes a step instead of adding one
 
 static bool job_is_list(job_kind_t kind) {
-	return !job_keeps_list(kind) && kind != JOB_LOGIN_IMPORT && kind != JOB_NONE;
+	return !job_keeps_list(kind) && kind != JOB_LOGIN && kind != JOB_NONE;
 }
 
 // Jobs that start playback rather than open a list: they need the rows already
@@ -1752,7 +1749,7 @@ static void run(const job_t *job, const char *waiting_text) {
 	start_worker();
 	// No veil for playback or a mix (they open the player once the music
 	// starts), nor for login, which has its own spinner on the code page.
-	if (!job_keeps_list(job->kind) && job->kind != JOB_LOGIN_IMPORT) {
+	if (!job_keeps_list(job->kind) && job->kind != JOB_LOGIN) {
 		streampage_busy_show(&busy, waiting_text);
 	}
 	submit(job);
@@ -1825,6 +1822,7 @@ static void row_clicked_cb(lv_event_t *e) {
 	case JOB_ARTIST_ALBUMS:
 	case JOB_FEATURED:
 		job.kind = JOB_ALBUM_TRACKS;
+		job.library_album = list_kind == JOB_FAV_ALBUMS;
 		snprintf(job.id_text, sizeof(job.id_text), "%s", result_albums[index].id_text);
 		snprintf(job.text, sizeof(job.text), "%s", result_albums[index].title);
 		run(&job, "loading");
@@ -1936,157 +1934,10 @@ static void build_search_page(gui_config_t *cfg) {
 }
 
 // ---------------------------------------------------------------------------
-// login
-//
-// Signing in needs no typing and no code: YouTube accepts a browser's own
-// session and nothing else. The user exports their music.youtube.com cookies
-// (ytmusicapi's browser.json, or the raw Cookie header) on a computer, copies
-// the file to the card, and taps Check here. ytm.c reads it, keeps its own copy
-// and deletes the dropped file.
-//
-// The import is one worker job, started when the page opens and repeated by the
-// button. Nothing polls: a stale cookie is not a login attempt to wait on.
-// ---------------------------------------------------------------------------
-
-static lv_obj_t *login_hint;
-static lv_obj_t *login_message;
-static lv_obj_t *login_spin;
-static lv_obj_t *login_retry;
-
-static bool login_active;	// the page is on screen
-static bool login_checking; // an import job is in flight
-
-static void login_set_visible(lv_obj_t *widget, bool visible) {
-	if (!widget) {
-		return;
-	}
-	lv_obj_set_hidden(widget, !visible);
-}
-
-// Signed in: back to the main page, which now has the account rows.
-static void login_done(void) {
-	login_checking = false;
-	rebuild_home();
-	if (login_active) {
-		switch_screen(ytm_screen);
-	}
-	toast_success("signed_in");
-}
-
-// Nothing imported: the message says why, and the button stays for another try.
-static void login_failed(const char *why) {
-	login_checking = false;
-	if (!login_active) {
-		return; // the page is gone: nobody left here to tell
-	}
-	lv_label_set_text(login_message, why && why[0] ? why : tr("ytm_sign_in_failed"));
-	login_set_visible(login_spin, false);
-	login_set_visible(login_message, true);
-	login_set_visible(login_retry, true);
-}
-
-static void login_check(void) {
-	if (login_checking) {
-		return;
-	}
-	login_checking = true;
-	lv_label_set_text(login_message, "");
-	login_set_visible(login_message, false);
-	login_set_visible(login_spin, true);
-	login_set_visible(login_retry, false);
-
-	job_t job = {0};
-	job.kind = JOB_LOGIN_IMPORT;
+// Sign-in uses the same worker as the catalogue, one request per job.
+static void submit_login(ytm_signin_step_t step, int serial) {
+	job_t job = {.kind = JOB_LOGIN, .login_step = step, .index = serial};
 	run(&job, NULL);
-}
-
-static void login_retry_cb(lv_event_t *e) {
-	(void)e;
-	if (switcher_back_drag_active()) {
-		return;
-	}
-	login_check();
-}
-
-static void login_unloaded_cb(lv_event_t *e) {
-	(void)e;
-	login_active = false;
-}
-
-static void paint_login(void) {
-	if (!login_retry) {
-		return;
-	}
-	lv_obj_set_style_bg_color(login_retry, theme()->accent, 0);
-	lv_obj_set_style_text_color(lv_obj_get_child(login_retry, 0), lv_color_white(), 0);
-}
-
-static void build_login_page(gui_config_t *cfg) {
-	login_screen = lv_obj_create(NULL);
-	lv_obj_add_style(login_screen, &theme_style_screen, 0);
-
-	settingsrow_title(login_screen, cfg, "ytm_sign_in_to_ytm");
-	int top = settingsrow_content_top(cfg);
-
-	// A single centred column: instructions, a spinner while the card is read,
-	// a message, and the button.
-	lv_obj_t *box = lv_obj_create(login_screen);
-	lv_obj_set_size(box, cfg->screen_width - 2 * cfg->padding, LV_SIZE_CONTENT);
-	lv_obj_align(box, LV_ALIGN_TOP_MID, 0, top + 20);
-	lv_obj_set_style_bg_opa(box, 0, 0);
-	lv_obj_set_style_border_width(box, 0, 0);
-	lv_obj_set_style_pad_all(box, 0, 0);
-	lv_obj_set_style_pad_row(box, 22, 0);
-	lv_obj_set_scrollable(box, false);
-	lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
-	lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-	login_hint = lv_label_create(box);
-	lv_label_set_long_mode(login_hint, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(login_hint, lv_pct(100));
-	lv_obj_set_style_text_align(login_hint, LV_TEXT_ALIGN_CENTER, 0);
-	lv_obj_add_style(login_hint, &theme_style_text, 0);
-	lv_obj_set_style_text_font(login_hint, &font_ui_20, 0);
-	lv_label_set_text(login_hint, tr("ytm_login_note"));
-
-	login_spin = spinner_create(box, &icon_loader_big);
-
-	login_message = lv_label_create(box);
-	lv_label_set_long_mode(login_message, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(login_message, lv_pct(100));
-	lv_obj_set_style_text_align(login_message, LV_TEXT_ALIGN_CENTER, 0);
-	lv_obj_add_style(login_message, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(login_message, &font_ui_20, 0);
-	lv_label_set_text(login_message, "");
-
-	login_retry = lv_btn_create(box);
-	lv_obj_set_size(login_retry, LV_SIZE_CONTENT, 56);
-	lv_obj_set_style_pad_hor(login_retry, 22, 0);
-	lv_obj_set_style_radius(login_retry, LV_RADIUS_CIRCLE, 0);
-	lv_obj_set_style_shadow_width(login_retry, 0, 0);
-	lv_obj_set_style_border_width(login_retry, 0, 0);
-	lv_obj_add_event_cb(login_retry, login_retry_cb, LV_EVENT_CLICKED, NULL);
-
-	lv_obj_t *retry_label = lv_label_create(login_retry);
-	lv_label_set_text(retry_label, tr("ytm_login_check"));
-	lv_obj_set_style_text_font(retry_label, &font_ui_20, 0);
-	lv_obj_center(retry_label);
-
-	login_set_visible(login_spin, false);
-	login_set_visible(login_message, false);
-	login_set_visible(login_retry, true);
-
-	paint_login();
-	theme_register_refresh(paint_login);
-	lv_obj_add_event_cb(login_screen, login_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
-	switcher_attach_back_gesture(login_screen);
-}
-
-static void open_login_cb(lv_event_t *e) {
-	(void)e;
-	switch_screen(login_screen);
-	login_active = true;
-	login_check();
 }
 
 // ---------------------------------------------------------------------------
@@ -2379,15 +2230,21 @@ static void rebuild_home(void) {
 
 	// Unlike Tidal, YouTube Music answers searches without an account, so the
 	// page is usable signed out: search (the magnifier) and new releases. The
-	// account rows appear only once signed in; signing in means importing a
-	// browser session (see the login page).
+	// account rows appear only once signed in.
 	settingsrow_add(home_container, "ytm_search_ytm", NULL, open_search_cb, NULL);
 	if (ytm_logged_in()) {
 		settingsrow_add(home_container, "ytm_liked_songs", NULL, simple_job_cb, (void *)(intptr_t)JOB_FAV_TRACKS);
 		settingsrow_add(home_container, "favourite_albums", NULL, simple_job_cb, (void *)(intptr_t)JOB_FAV_ALBUMS);
 		settingsrow_add(home_container, "my_playlists", NULL, simple_job_cb, (void *)(intptr_t)JOB_USER_PLAYLISTS);
 	} else {
-		settingsrow_add(home_container, "sign_in", NULL, open_login_cb, NULL);
+		if (ytm_can_sign_in()) {
+			settingsrow_add(home_container, "sign_in", NULL, ytm_login_page_open, NULL);
+			lv_obj_t *value;
+			settingsrow_add(home_container, "playlist_import", &value, ytm_login_page_open, (void *)1);
+			lv_label_set_text(value, "browser.json");
+		} else {
+			settingsrow_add(home_container, "sign_in", NULL, ytm_login_page_open, (void *)1);
+		}
 	}
 	for (int i = 0; i < 1; i++) { // only "new": see ytm_featured_albums()
 		if (featured_hidden[i]) {
@@ -2471,7 +2328,7 @@ void ytmpage_init(gui_config_t *cfg) {
 	build_list_page(cfg);
 	build_search_page(cfg);
 	build_settings_page(cfg);
-	build_login_page(cfg);
+	ytm_login_page_init(cfg, submit_login);
 	streampage_busy_init(&busy);
 	ytmcache_set_slow_start_cb(on_slow_start);
 

@@ -89,14 +89,19 @@ on the same device (`/usr/bin/hiby_player`) each time it starts, keeps them in
 memory only and never writes them anywhere (`src/system/streaming/hibykeys.h`,
 `hibytidal.h`). A keys file still wins over that. Podcast Index and Last.fm need
 your own keys; see "Streaming keys" in the original [README](../README.sonix.md).
-YouTube Music searches and plays without any key. Signing in to your account
-(likes, playlists, play history) uses the browser session rather than an API
-key: on a computer, sign in to music.youtube.com, export the session with
+YouTube Music searches and plays without any key. For Google device sign-in,
+fill in `[youtube]` `client_id` and `client_secret` in
+`sonix/resource/components/streaming-keys.ini` (see the adjacent `.example`).
+Restart Sonix, open *Streaming > YouTube Music > Sign in*, scan the QR code
+and enter the displayed code. OAuth reads My playlists, Liked songs, Favourite
+albums and their tracks. Account writes and play history require a browser session.
+
+For browser sign-in, sign in to music.youtube.com on a computer, export the session with
 [ytmusicapi](https://github.com/sigma67/ytmusicapi)'s `browser.json` helper
 (or save the page's `Cookie` header as text), and upload the file to the card's
-root folder with Wi-Fi Transfer. Then open *Streaming > YouTube Music > Sign in*
-and tap *Check*: Sonix imports the session, keeps its own copy and deletes the
-uploaded file. Do this from a network you trust -- the cookie is the account.
+root folder with Wi-Fi Transfer. In YouTube Music choose *Import* (`browser.json`),
+or *Sign in* if no OAuth keys are configured. Sonix checks the session before
+keeping its own copy and deleting the uploaded file. Use a trusted network.
 
 Last.fm keys can also be typed in on the player (Streaming > Last.fm > Enter
 the keys); they are kept in `sonix/device_config.ini` under `[lastfm]`, and a

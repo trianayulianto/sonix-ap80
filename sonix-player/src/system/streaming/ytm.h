@@ -8,43 +8,9 @@
 
 // YouTube Music.
 //
-// Same shape as qobuz.h -- search, browse, ask for a track's address, write to
-// the account -- so both pages behave the same way. Underneath, three
-// differences explain every odd choice in here.
-//
-// One: there is no username and password, and signing in is not done here.
-//
-// YouTube closed direct login to third-party clients years ago, and the OAuth
-// device flow's tokens are minted for the Data API -- InnerTube, the API
-// behind music.youtube.com, does not accept them. What it does accept is the
-// browser's own session: the user exports a Cookie header from music.youtube.com
-// and drops it on the card, and every account request is signed with
-// SAPISIDHASH. ytm_auth.h holds that part; ytm_import_session() below moves the
-// exported file into the player's own session file.
-//
-// Two: the session can die under us.
-//
-// A cookie lasts about two years, not forever: when it is revoked or stale,
-// YouTube starts refusing the signed requests. The player then retries the
-// request anonymously and stops signing for the rest of the run, so a dead
-// session degrades to the signed-out player instead of breaking search and
-// playback. The session file is kept, so a transient refusal does not sign the
-// user out for good.
-//
-// Three: a track's address may not be an address.
-//
-// Qobuz answers with a URL and that is that. YouTube Music answers with a base64-encoded
-// manifest holding one of two things:
-//
-//   * BTS (application/vnd.ytm.bts) -- JSON containing a single address: one
-//     file, downloadable and playable as is. This is what LOW, HIGH and LOSSLESS
-//     return;
-//   * DASH (application/dash+xml) -- an MPD, a list of segments to download and
-//     reassemble. This is what hi-res returns.
-//
-// Which one arrives cannot be predicted from the requested quality. Never
-// guess -- read `manifestMimeType` and decide afterwards. ytm_stream_t below
-// carries both cases, and ytmcache.c can download either.
+// Account reads use either a browser cookie with WEB_REMIX or a Google device
+// session with TVHTML5. The two credentials never share a request.
+// A refusal does not delete the stored session or local audio.
 //
 // Every function that talks to the network blocks. Call them from a worker
 // thread, never from the GUI thread -- same rule as http.h, radio.c and
@@ -149,11 +115,31 @@ bool ytm_key_for(long id, char *out, size_t size);
 // Reads the stored session. Once at startup, after config_init().
 void ytm_init(void);
 
-// False when the keys file is missing: the service is not broken, it is off,
-// and the menu entry has to say so instead of trying and failing.
+// The public catalogue is available without signing in.
 bool ytm_configured(void);
 
 bool ytm_logged_in(void);
+bool ytm_cookie_logged_in(void);
+bool ytm_oauth_logged_in(void);
+bool ytm_can_sign_in(void);
+
+typedef struct {
+	char user_code[32];
+	char verification_url[256];
+	char device_code[256];
+	int interval_secs;
+	int expires_secs;
+	unsigned generation;
+} ytm_login_t;
+
+typedef enum { YTM_LOGIN_PENDING, YTM_LOGIN_OK, YTM_LOGIN_EXPIRED, YTM_LOGIN_ERROR } ytm_login_state_t;
+
+bool ytm_login_begin(ytm_login_t *code);
+ytm_login_state_t ytm_login_poll(ytm_login_t *code);
+void ytm_login_cancel(void);
+
+// Album opened from the OAuth library (TV gives an audio-playlist browse ID).
+int ytm_library_album_tracks(const char *id, int offset, ytm_track_t *out, int max);
 
 // The cookie session, for the playback reporter (ytmstats.c). False when
 // signed out, and `*out` is cleared.

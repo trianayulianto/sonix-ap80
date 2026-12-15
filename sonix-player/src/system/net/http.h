@@ -326,6 +326,7 @@ typedef struct {
 	// publishes the connection through it around connect, handshake, request
 	// write, headers and every body read, and honors the cancellation flag.
 	http_op_t *op;
+	bool no_redirect; // Credential-bearing requests can pin the destination.
 
 } http_req_t;
 
