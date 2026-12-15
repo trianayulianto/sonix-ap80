@@ -4,6 +4,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -155,6 +156,53 @@ static const streamsync_ops_t ops = {
 
 static streamsync_t sync = STREAMSYNC_STATE(&ops);
 
+// Hold the provider at a known point: assertions about the optimistic star
+// must run before, not in a race with, the worker's reply.
+static atomic_uint generation = 1;
+static int entered, resume;
+
+static unsigned session_generation(void) { return generation; }
+
+static void pause_worker(void) {
+	pthread_mutex_lock(&m);
+	entered++;
+	pthread_cond_signal(&cv);
+	pthread_mutex_unlock(&m);
+	wait_for(&resume);
+}
+
+static void release_worker(void) {
+	pthread_mutex_lock(&m);
+	resume++;
+	pthread_cond_signal(&cv);
+	pthread_mutex_unlock(&m);
+}
+
+static int full_page(long *out, int max) {
+	pause_worker();
+	for (int i = 0; i < max; i++) {
+		out[i] = i + 1;
+	}
+	return max;
+}
+
+static bool set_track(long id, bool want, unsigned version) {
+	pause_worker();
+	last_track = id;
+	return version == generation && want == (id > STREAMSYNC_FAVORITES_MAX) && toggle_ok;
+}
+
+static const streamsync_ops_t session_ops = {
+	.label = "session",
+	.thread_name = "session sync",
+	.logged_in = stub_logged_in,
+	.last_error = stub_last_error,
+	.session_generation = session_generation,
+	.favorite_track_ids = full_page,
+	.favorite_set_track = set_track,
+};
+static streamsync_t account = STREAMSYNC_STATE(&session_ops);
+
 #define CHECK(cond)                                                                                                    \
 	do {                                                                                                           \
 		if (!(cond)) {                                                                                         \
@@ -176,7 +224,6 @@ int main(void) {
 	toggle_ok = false;
 	CHECK(streamsync_is_favorite(&sync, 77) == false);
 	streamsync_favorite_toggle(&sync, 77, true, done_cb, NULL);
-	CHECK(streamsync_is_favorite(&sync, 77)); // filled before the request
 	wait_for(&done_count);
 	CHECK(!last_ok);
 	CHECK(strcmp(last_error, "boom") == 0);
@@ -230,6 +277,38 @@ int main(void) {
 	streamsync_forget(&sync);
 	CHECK(!streamsync_favorites_known(&sync));
 	CHECK(!streamsync_is_favorite(&sync, 88));
+
+	// A second background refresh cannot replace a pending toggle, and
+	// finishing the first load must not erase the optimistic star.
+	long extra = STREAMSYNC_FAVORITES_MAX + 1;
+	streamsync_favorites_refresh(&account, changed_cb);
+	wait_for(&entered);
+	streamsync_favorite_toggle(&account, extra, true, done_cb, NULL);
+	CHECK(streamsync_is_favorite(&account, extra));
+	streamsync_favorites_refresh(&account, changed_cb);
+	release_worker();
+	wait_for(&changed_count);
+	wait_for(&entered);
+	CHECK(streamsync_is_favorite(&account, extra));
+	release_worker();
+	wait_for(&done_count);
+	CHECK(last_ok && last_track == extra && streamsync_is_favorite(&account, extra));
+	CHECK(streamsync_is_favorite(&account, 2));
+
+	toggle_ok = false;
+	streamsync_favorite_toggle(&account, 2, false, done_cb, NULL);
+	wait_for(&entered);
+	CHECK(!streamsync_is_favorite(&account, 2));
+	release_worker();
+	wait_for(&done_count);
+	CHECK(!last_ok && streamsync_is_favorite(&account, 2));
+	streamsync_favorite_toggle(&account, 2, false, done_cb, NULL);
+	wait_for(&entered);
+	generation++;
+	streamsync_forget(&account);
+	release_worker();
+	wait_for(&done_count);
+	CHECK(!last_ok && !streamsync_is_favorite(&account, 2) && !streamsync_favorites_known(&account));
 
 	printf("test_streamsync: ok\n");
 	return 0;

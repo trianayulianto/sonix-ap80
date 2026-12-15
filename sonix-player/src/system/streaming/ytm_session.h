@@ -10,7 +10,7 @@ bool ytm_session_current(unsigned generation);
 void ytm_session_refuse(bool oauth, unsigned generation);
 // The generation ties a refusal/retry to the same login. On retry, `access`
 // still holds the rejected bearer, so a concurrent refresh can be reused.
-bool ytm_session_bearer(char access[YTM_ACCESS_MAX], unsigned *generation, bool force,
+bool ytm_session_bearer(char access[YTM_ACCESS_MAX], unsigned generation, bool force,
 						const char **error, bool *refreshed);
 void ytm_set_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

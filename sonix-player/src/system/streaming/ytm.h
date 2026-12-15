@@ -8,7 +8,7 @@
 
 // YouTube Music.
 //
-// Account reads use either a browser cookie with WEB_REMIX or a Google device
+// Library reads and song likes use a browser cookie with WEB_REMIX or a Google device
 // session with TVHTML5. The two credentials never share a request.
 // A refusal does not delete the stored session or local audio.
 //
@@ -122,6 +122,8 @@ bool ytm_logged_in(void);
 bool ytm_cookie_logged_in(void);
 bool ytm_oauth_logged_in(void);
 bool ytm_can_sign_in(void);
+// Changes on login/logout, not on a bearer refresh.
+unsigned ytm_session_generation(void);
 
 typedef struct {
 	char user_code[32];
@@ -282,10 +284,11 @@ int ytm_cover_px(void);
 
 bool ytm_favorite_add_track(long track_id);
 bool ytm_favorite_remove_track(long track_id);
+// For a worker submitting a tap captured under a specific login.
+bool ytm_favorite_set_track(long track_id, bool want, unsigned generation);
 
 // The identifiers of the favorite tracks, so the star can be drawn correctly:
-// one request for the whole list instead of one per track. Returns how many it
-// wrote, or -1.
+// one request per page, not per track. Returns how many it wrote, or -1.
 int ytm_favorite_track_ids(long *out, int max);
 
 bool ytm_favorite_add_album(const char *album_id);

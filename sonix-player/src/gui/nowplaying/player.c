@@ -28,6 +28,7 @@
 #include "src/gui/shell/dotglyph.h"
 #include "src/gui/shell/toast.h"
 #include "src/gui/shell/topbar.h"
+#include "src/gui/streaming/ytm_favorites.h"
 #include "src/system/device/power.h"
 #include "src/system/device/system.h"
 #include "src/system/input/keymap.h"
@@ -4805,6 +4806,27 @@ static void update_qobuz_badge(void) {
 	}
 }
 
+static void paint_fav_button(bool starred) {
+	// The star's colour is decided here and nowhere else. This function runs
+	// last on every track change, so anything that tints the star elsewhere is
+	// overwritten.
+	//
+	// An empty star is drawn in the disc's own ink so that it reads on it; a
+	// filled one keeps the yellow, which is the same on every page of the
+	// player and is what says "favourite" rather than "here is the album's
+	// colour again".
+	if (starred) {
+		lv_image_set_src(fav_btn_icon, pl_glyph(&icon_fav_filled));
+		lv_obj_set_style_image_recolor(fav_btn_icon, lv_color_make(237, 51, 59), 0); // Adwaita red
+	} else {
+		lv_image_set_src(fav_btn_icon, pl_glyph(&icon_fav));
+		lv_obj_set_style_image_recolor(fav_btn_icon, layout_alt_now ? alt_ink() : lv_color_make(150, 150, 150), 0);
+	}
+	lv_obj_set_style_image_recolor_opa(fav_btn_icon, LV_OPA_COVER, 0);
+	tnp_sync_buttons();
+	ntp_sync_buttons();
+}
+
 // Repaints the star from the database: filled yellow when the loaded track
 // is a favourite, quiet outline otherwise.
 static void update_fav_button(void) {
@@ -4853,24 +4875,7 @@ static void update_fav_button(void) {
 		starred = state.current_file[0] && library_fav_contains(state.current_file);
 	}
 
-	// The star's colour is decided here and nowhere else. This function runs
-	// last on every track change, so anything that tints the star elsewhere is
-	// overwritten.
-	//
-	// An empty star is drawn in the disc's own ink so that it reads on it; a
-	// filled one keeps the yellow, which is the same on every page of the
-	// player and is what says "favourite" rather than "here is the album's
-	// colour again".
-	if (starred) {
-		lv_image_set_src(fav_btn_icon, pl_glyph(&icon_fav_filled));
-		lv_obj_set_style_image_recolor(fav_btn_icon, lv_color_make(237, 51, 59), 0); // Adwaita red
-	} else {
-		lv_image_set_src(fav_btn_icon, pl_glyph(&icon_fav));
-		lv_obj_set_style_image_recolor(fav_btn_icon, layout_alt_now ? alt_ink() : lv_color_make(150, 150, 150), 0);
-	}
-	lv_obj_set_style_image_recolor_opa(fav_btn_icon, LV_OPA_COVER, 0);
-	tnp_sync_buttons();
-	ntp_sync_buttons();
+	paint_fav_button(starred);
 }
 
 // The outcome of a Qobuz star, from the qobuzsync worker. Success says
@@ -4898,10 +4903,13 @@ static void tidal_fav_done(bool ok, const char *error, void *user) {
 	gui_post(fav_error_async, NULL);
 }
 
-static void ytm_fav_done(bool ok, const char *error, void *user) {
-	(void)user;
-	snprintf(fav_error, sizeof(fav_error), "%s", ok ? "" : (error && error[0] ? error : tr("ytm_favourites_failed")));
-	gui_post(fav_error_async, NULL);
+bool player_refresh_ytm_favorite(long track_id) {
+	if (!fav_btn_icon || track_id <= 0 || current_ytm_track() != track_id) {
+		return false;
+	}
+	// Do not start a library read while the server still shows the old state.
+	paint_fav_button(ytmsync_is_favorite(track_id));
+	return true;
 }
 
 static void fav_btn_event_cb(lv_event_t *e) {
@@ -4959,14 +4967,7 @@ static void fav_btn_event_cb(lv_event_t *e) {
 
 	long ytm_id = ytmcache_track_id(state.current_file);
 	if (ytm_id > 0) {
-		if (!ytm_logged_in()) {
-			snprintf(fav_error, sizeof(fav_error), "%s", tr("ytm_not_signed_in"));
-			gui_post(fav_error_async, NULL);
-			return;
-		}
-		bool want = !ytmsync_is_favorite(ytm_id);
-		ytmsync_favorite_toggle(ytm_id, want, ytm_fav_done, NULL);
-		update_fav_button();
+		ytm_favorites_star(ytm_id);
 		return;
 	}
 
@@ -7578,5 +7579,4 @@ void player_init(gui_config_t *cfg) {
 	ntp_ensure();
 	cvs_init();
 }
-
 

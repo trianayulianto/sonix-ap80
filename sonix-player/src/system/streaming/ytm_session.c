@@ -151,6 +151,13 @@ bool ytm_cookie_logged_in(void) { return ytm_cookie_copy(NULL, NULL); }
 bool ytm_auth_copy(ytm_auth_t *out) { return out && ytm_cookie_copy(out, NULL); }
 const char *ytm_display_name(void) { return display_name; }
 
+unsigned ytm_session_generation(void) {
+	pthread_mutex_lock(&session_lock);
+	unsigned version = generation;
+	pthread_mutex_unlock(&session_lock);
+	return version;
+}
+
 bool ytm_session_current(unsigned version) {
 	pthread_mutex_lock(&session_lock);
 	bool current = version == generation && !session_refused;
@@ -220,23 +227,22 @@ ytm_login_state_t ytm_login_poll(ytm_login_t *code) {
 
 // Only workers take refresh_lock. Drop session_lock during network I/O so
 // neither drawing the home screen nor signing out waits for the server.
-bool ytm_session_bearer(char access[YTM_ACCESS_MAX], unsigned *version, bool force,
+bool ytm_session_bearer(char access[YTM_ACCESS_MAX], unsigned version, bool force,
 						const char **error, bool *refreshed) {
 	bool ok = false;
 	*error = tr("ytm_not_signed_in");
 	pthread_mutex_lock(&refresh_lock);
 	pthread_mutex_lock(&session_lock);
-	if (session_refused || !oauth.refresh[0] || (force && *version != generation)) {
+	if (session_refused || !oauth.refresh[0] || version != generation) {
 		goto done;
 	}
-	*version = generation;
 	bool due = !oauth.access[0] || oauth.expires_at <= (long)time(NULL) + 60;
 	if (due || (force && !strcmp(access, oauth.access))) {
 		ytm_oauth_token_t fresh = oauth;
 		pthread_mutex_unlock(&session_lock);
 		ytm_refresh_t result = ytm_oauth_refresh(fresh.refresh, &fresh, error);
 		pthread_mutex_lock(&session_lock);
-		if (generation != *version || session_refused) {
+		if (generation != version || session_refused) {
 			goto done;
 		}
 		if (result != YTM_REFRESH_OK) {

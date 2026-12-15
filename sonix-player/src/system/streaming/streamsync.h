@@ -57,6 +57,10 @@ typedef struct {
 	int (*favorite_track_ids)(long *out, int max);
 	bool (*favorite_add_track)(long track_id);
 	bool (*favorite_remove_track)(long track_id);
+	// Providers with replaceable sessions bind a write to the login at tap
+	// time instead of looking up whoever is signed in when it runs.
+	unsigned (*session_generation)(void);
+	bool (*favorite_set_track)(long track_id, bool want, unsigned generation);
 	bool (*favorite_add_album)(const char *album_id);
 	bool (*favorite_remove_album)(const char *album_id);
 
@@ -83,6 +87,7 @@ typedef enum {
 
 typedef struct {
 	streamsync_job_kind_t kind;
+	unsigned generation;
 	long track_id;
 	char playlist_id[STREAMSYNC_JOB_ID_MAX];
 	bool want;
@@ -100,6 +105,8 @@ typedef struct {
 	long favorites[STREAMSYNC_FAVORITES_MAX];
 	int favorites_count;
 	bool favorites_loaded;
+	long optimistic_id;
+	bool optimistic_want;
 
 	void *playlists;
 	int playlists_count;

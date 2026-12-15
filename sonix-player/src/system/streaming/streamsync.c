@@ -23,6 +23,11 @@ bool streamsync_is_favorite(streamsync_t *sync, long track_id) {
 		return false;
 	}
 	pthread_mutex_lock(&sync->lock);
+	if (track_id == sync->optimistic_id) {
+		bool want = sync->optimistic_want;
+		pthread_mutex_unlock(&sync->lock);
+		return want;
+	}
 	bool found = false;
 	for (int i = 0; i < sync->favorites_count && !found; i++) {
 		found = sync->favorites[i] == track_id;
@@ -38,11 +43,19 @@ static void mirror_set_locked(streamsync_t *sync, long track_id, bool on) {
 			continue;
 		}
 		if (!on) {
-			sync->favorites[i] = sync->favorites[--sync->favorites_count];
+			sync->favorites_count--;
+			memmove(sync->favorites + i, sync->favorites + i + 1, (sync->favorites_count - i) * sizeof(long));
 		}
 		return;
 	}
-	if (on && sync->favorites_count < STREAMSYNC_FAVORITES_MAX) {
+	if (on && sync->ops->favorite_set_track) {
+		// Keep newest first. Displace the oldest only after a successful write.
+		if (sync->favorites_count < STREAMSYNC_FAVORITES_MAX) {
+			sync->favorites_count++;
+		}
+		memmove(sync->favorites + 1, sync->favorites, (sync->favorites_count - 1) * sizeof(long));
+		sync->favorites[0] = track_id;
+	} else if (on && sync->favorites_count < STREAMSYNC_FAVORITES_MAX) {
 		sync->favorites[sync->favorites_count++] = track_id;
 	}
 }
@@ -57,6 +70,7 @@ void streamsync_forget(streamsync_t *sync) {
 	pthread_mutex_lock(&sync->lock);
 	sync->favorites_count = 0;
 	sync->favorites_loaded = false;
+	sync->optimistic_id = 0;
 	sync->playlists_count = 0;
 	sync->playlists_loaded = false;
 	pthread_mutex_unlock(&sync->lock);
@@ -83,6 +97,10 @@ static void do_favorites_load(streamsync_t *sync, const streamsync_job_t *job) {
 	}
 
 	pthread_mutex_lock(&sync->lock);
+	if (sync->ops->session_generation && sync->ops->session_generation() != job->generation) {
+		pthread_mutex_unlock(&sync->lock);
+		return;
+	}
 	memcpy(sync->favorites, ids, sizeof(long) * (size_t)count);
 	sync->favorites_count = count;
 	sync->favorites_loaded = true;
@@ -95,12 +113,24 @@ static void do_favorites_load(streamsync_t *sync, const streamsync_job_t *job) {
 }
 
 static void do_favorite_toggle(streamsync_t *sync, const streamsync_job_t *job) {
-	bool ok = job->want ? sync->ops->favorite_add_track(job->track_id) : sync->ops->favorite_remove_track(job->track_id);
-	if (!ok) {
-		// The mirror was flipped before the request so the star could answer the
-		// tap immediately; if the request fails it has to go back, or the player
-		// and the account disagree.
-		mirror_set(sync, job->track_id, !job->want);
+	bool ok;
+	if (sync->ops->favorite_set_track) {
+		ok = sync->ops->favorite_set_track(job->track_id, job->want, job->generation);
+		pthread_mutex_lock(&sync->lock);
+		if (job->generation == sync->ops->session_generation()) {
+			sync->optimistic_id = 0;
+			if (ok) {
+				mirror_set_locked(sync, job->track_id, job->want);
+			}
+		} else {
+			ok = false;
+		}
+		pthread_mutex_unlock(&sync->lock);
+	} else {
+		ok = job->want ? sync->ops->favorite_add_track(job->track_id) : sync->ops->favorite_remove_track(job->track_id);
+		if (!ok) {
+			mirror_set(sync, job->track_id, !job->want);
+		}
 	}
 	if (job->done) {
 		job->done(ok, ok ? NULL : sync->ops->last_error(), job->user);
@@ -240,21 +270,41 @@ static void submit(streamsync_t *sync, const streamsync_job_t *job) {
 	pthread_mutex_lock(&sync->job_lock);
 	if (!sync->worker_started) {
 		pthread_t thread;
-		if (pthread_create(&thread, NULL, worker_main, sync) == 0) {
-			pthread_detach(thread);
-			sync->worker_started = true;
-		} else {
-			pthread_mutex_unlock(&sync->job_lock);
-			if (job->done) {
-				job->done(false, tr("cannot_start_the_request"), job->user);
-			}
-			return;
+		if (pthread_create(&thread, NULL, worker_main, sync) != 0) {
+			goto refused;
 		}
+		pthread_detach(thread);
+		sync->worker_started = true;
+	}
+	if (sync->ops->favorite_set_track) {
+		// Never replace a pending account write (its callback owns the UI
+		// result). A concurrent load may finish under the optimistic star.
+		if (sync->have_pending && sync->pending.kind == STREAMSYNC_JOB_FAVORITE_TOGGLE) {
+			goto refused;
+		}
+		pthread_mutex_lock(&sync->lock);
+		if (sync->optimistic_id && (job->kind == STREAMSYNC_JOB_FAVORITE_TOGGLE ||
+									job->kind == STREAMSYNC_JOB_FAVORITES_LOAD)) {
+			pthread_mutex_unlock(&sync->lock);
+			goto refused;
+		}
+		if (job->kind == STREAMSYNC_JOB_FAVORITE_TOGGLE) {
+			sync->optimistic_id = job->track_id;
+			sync->optimistic_want = job->want;
+		}
+		pthread_mutex_unlock(&sync->lock);
 	}
 	sync->pending = *job;
 	sync->have_pending = true;
 	pthread_cond_signal(&sync->job_ready);
 	pthread_mutex_unlock(&sync->job_lock);
+	return;
+
+refused:
+	pthread_mutex_unlock(&sync->job_lock);
+	if (job->done) {
+		job->done(false, tr("cannot_start_the_request"), job->user);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +316,9 @@ void streamsync_favorites_refresh(streamsync_t *sync, void (*done)(void)) {
 		return;
 	}
 	streamsync_job_t job = {.kind = STREAMSYNC_JOB_FAVORITES_LOAD, .changed = done};
+	if (sync->ops->session_generation) {
+		job.generation = sync->ops->session_generation();
+	}
 	submit(sync, &job);
 }
 
@@ -277,12 +330,13 @@ void streamsync_favorite_toggle(streamsync_t *sync, long track_id, bool want, st
 		return;
 	}
 
-	// Mirror first, network after: the star fills under the finger instead of a
-	// second and a half later.
-	mirror_set(sync, track_id, want);
-
 	streamsync_job_t job = {
 		.kind = STREAMSYNC_JOB_FAVORITE_TOGGLE, .track_id = track_id, .want = want, .done = done, .user = user};
+	if (sync->ops->favorite_set_track) {
+		job.generation = sync->ops->session_generation();
+	} else {
+		mirror_set(sync, track_id, want);
+	}
 	submit(sync, &job);
 }
 

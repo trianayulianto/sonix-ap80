@@ -5,6 +5,7 @@
 #include "ytm.h"
 
 // Both renderers use InnerTube text, artwork, durations and account markers.
+bool ytm_token_is(const json_doc_t *doc, int tok, const char *key);
 int ytm_find_in(const json_doc_t *doc, int tok, int from, const char *key);
 void ytm_text(const json_doc_t *doc, int obj, char *out, size_t size);
 void ytm_cover(const json_doc_t *doc, int tok, char *out, size_t size);
@@ -20,5 +21,6 @@ typedef struct {
 #define YTM_CONT_MAX 1024
 int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int max,
 				ytm_tv_list_t list, char continuation[YTM_CONT_MAX]);
+bool ytm_tv_like(const char *hl, const char *gl, const char *fields, bool want, unsigned generation);
 
 #endif

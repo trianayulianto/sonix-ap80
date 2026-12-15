@@ -236,6 +236,7 @@ bool player_statusbar_always(void);
 
 // Shared now-playing actions borrowed by full-screen player arrangements.
 bool player_current_is_favourite(void);
+bool player_refresh_ytm_favorite(long track_id);
 void player_toggle_favourite(void);
 void player_mode_changed(void);
 const lyrics_t *player_current_lyrics(void);

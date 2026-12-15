@@ -9,7 +9,7 @@
 #include "src/system/net/http.h"
 #include "ytm_session.h"
 
-#define TV_BROWSE "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+#define TV_API "https://music.youtube.com/youtubei/v1/"
 #define TV_VERSION "7.20250923.13.00"
 #define TV_AGENT "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
 
@@ -141,29 +141,25 @@ static int parse_page(const json_doc_t *doc, ytm_tv_list_t list, int offset, int
 	return count || !json_len(doc, rows) ? count : -1;
 }
 
-int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int max,
-				ytm_tv_list_t list, char continuation[YTM_CONT_MAX]) {
+// A read and a write have the same authentication contract. Only a definite
+// login challenge can replay a request, never a timeout or an unknown reply.
+static char *tv_call(const char *url, const char *hl, const char *gl, const char *fields,
+					 unsigned version, json_doc_t *doc) {
 	char body[YTM_CONT_MAX + 256];
-	const char *value = offset ? continuation : id;
-	if (!value || !*value || strpbrk(value, "\"\\\r\n")) {
-		ytm_set_error("%s", tr("ytm_unreadable_reply"));
-		return -1;
-	}
 	int n = snprintf(body, sizeof(body),
 		"{\"context\":{\"client\":{\"clientName\":\"TVHTML5\",\"clientVersion\":\"" TV_VERSION "\","
-		"\"hl\":\"%s\",\"gl\":\"%s\"},\"user\":{}},\"%s\":\"%s\"}", hl, gl, offset ? "continuation" : "browseId", value);
+		"\"hl\":\"%s\",\"gl\":\"%s\"},\"user\":{}},%s}", hl, gl, fields);
 	if (n < 0 || (size_t)n >= sizeof(body)) {
 		ytm_set_error("%s", tr("ytm_unreadable_reply"));
-		return -1;
+		return NULL;
 	}
 	char access[YTM_ACCESS_MAX] = "";
-	unsigned version = 0;
 	bool refreshed = false;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		const char *error;
-		if (!ytm_session_bearer(access, &version, attempt != 0, &error, &refreshed)) {
+		if (!ytm_session_bearer(access, version, attempt != 0, &error, &refreshed)) {
 			ytm_set_error("%s", error);
-			return -1;
+			return NULL;
 		}
 		char headers[YTM_ACCESS_MAX + 256];
 		snprintf(headers, sizeof(headers), "User-Agent: " TV_AGENT "\r\nOrigin: https://music.youtube.com\r\n"
@@ -173,43 +169,102 @@ int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int 
 		char *text = NULL;
 		int status = 0;
 		size_t len;
-		if (!http_request(TV_BROWSE, &req, &text, &len, 6 * 1024 * 1024, 20, &status) || !text) {
+		if (!http_request(url, &req, &text, &len, 6 * 1024 * 1024, 20, &status) || !text) {
 			free(text);
 			ytm_set_error("%s", tr("ytm_cannot_reach_ytm"));
-			return -1;
+			return NULL;
 		}
 		if (!ytm_session_current(version)) {
 			free(text);
 			ytm_set_error("%s", tr("ytm_not_signed_in"));
-			return -1;
+			return NULL;
 		}
-		bool refused = status == 401;
-		int count = -1;
 		if (status == 200) {
-			json_doc_t doc;
-			if (json_parse(text, &doc)) {
-				refused = ytm_login_required(&doc);
-				if (!refused) {
-					count = parse_page(&doc, list, offset, max, continuation);
-				}
-				json_free(&doc);
-			}
-			if (!refused && count < 0) {
+			if (strlen(text) != len || !json_parse(text, doc)) {
+				free(text);
 				ytm_set_error("%s", tr("ytm_unreadable_reply"));
+				return NULL;
 			}
-		} else if (!refused) {
-			// 403 (e.g. insufficient scope) is not a revoked session.
+			if (!ytm_login_required(doc)) {
+				return text;
+			}
+			json_free(doc);
+		} else if (status != 401) {
+			free(text);
 			ytm_set_error(tr("ytm_answered_with"), status);
+			return NULL;
 		}
 		free(text);
-		if (!refused) {
-			return count;
-		}
 		if (refreshed || attempt) {
 			ytm_session_refuse(true, version);
 			ytm_set_error("%s", tr("ytm_login_rejected"));
-			return -1;
+			return NULL;
 		}
 	}
-	return -1;
+	return NULL;
+}
+
+int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int max,
+				ytm_tv_list_t list, char continuation[YTM_CONT_MAX]) {
+	const char *value = offset ? continuation : id;
+	if (!value || !*value || strpbrk(value, "\"\\\r\n") || strlen(value) >= YTM_CONT_MAX) {
+		ytm_set_error("%s", tr("ytm_unreadable_reply"));
+		return -1;
+	}
+	char fields[YTM_CONT_MAX + 32];
+	snprintf(fields, sizeof(fields), "\"%s\":\"%s\"", offset ? "continuation" : "browseId", value);
+	json_doc_t doc;
+	char *text = tv_call(TV_API "browse?prettyPrint=false", hl, gl, fields, ytm_session_generation(), &doc);
+	if (!text) {
+		return -1;
+	}
+	int count = parse_page(&doc, list, offset, max, continuation);
+	json_free(&doc);
+	free(text);
+	if (count < 0) {
+		ytm_set_error("%s", tr("ytm_unreadable_reply"));
+	}
+	return count;
+}
+
+static bool like_confirmed(const json_doc_t *doc, const char *expected) {
+	int root = json_root(doc);
+	int result = json_get(doc, root, "status");
+	if (result >= 0 && !ytm_token_is(doc, result, "STATUS_SUCCEEDED")) {
+		return false;
+	}
+	int mutations = json_path(doc, root, "frameworkUpdates.entityBatchUpdate.mutations");
+	if (json_get(doc, root, "error") >= 0 || mutations < 0 || doc->toks[mutations].type != JSON_ARRAY) {
+		return false;
+	}
+	bool found = false;
+	for (int i = 0; i < json_len(doc, mutations); i++) {
+		int entity = json_path(doc, json_at(doc, mutations, i), "payload.likeStatusEntity");
+		if (entity < 0) {
+			continue;
+		}
+		// The response must unambiguously confirm this one action.
+		int status = json_get(doc, entity, "likeStatus");
+		if (found || status < 0 || !ytm_token_is(doc, status, expected)) {
+			return false;
+		}
+		found = true;
+	}
+	return found;
+}
+
+bool ytm_tv_like(const char *hl, const char *gl, const char *fields, bool want, unsigned generation) {
+	const char *url = want ? TV_API "like/like?prettyPrint=false" : TV_API "like/removelike?prettyPrint=false";
+	json_doc_t doc;
+	char *text = tv_call(url, hl, gl, fields, generation, &doc);
+	if (!text) {
+		return false;
+	}
+	bool ok = like_confirmed(&doc, want ? "LIKE" : "INDIFFERENT") && ytm_session_current(generation);
+	json_free(&doc);
+	free(text);
+	if (!ok) {
+		ytm_set_error("%s", tr("ytm_change_refused"));
+	}
+	return ok;
 }

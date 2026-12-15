@@ -4,12 +4,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "src/system/core/json.h"
 #include "src/system/net/http.h"
 #include "src/system/streaming/streamkeys.h"
 #include "src/system/streaming/ytm.h"
+#include "src/system/streaming/ytm_session.h"
 
 const char *config_path(void) { return "./device_config.ini"; }
 const char *storage_sd_root(void) { return "."; }
@@ -35,6 +37,8 @@ static struct {
 static int sent, queued;
 static const char *bearer;
 static bool cancel_poll;
+static bool replace_session;
+static const char *action;
 
 static void expect(route_t route, const char *field, int status, const char *reply) {
 	if (sent == queued) {
@@ -68,6 +72,12 @@ bool __wrap_http_request(const char *url, const http_req_t *req, char **out, siz
 	} else {
 		json_doc_t doc;
 		assert(json_parse(req->body, &doc));
+		if (action) {
+			char video[YTM_ID_MAX];
+			assert(!strcmp(url, action));
+			assert(json_str(&doc, json_path(&doc, json_root(&doc), "target.videoId"), video, sizeof(video)));
+			assert(!strcmp(video, "track01"));
+		}
 		json_free(&doc);
 		assert(!strncmp(url, "https://music.youtube.com/", strlen("https://music.youtube.com/")));
 		assert(strstr(req->body, route == TV ? "TVHTML5" : "WEB_REMIX"));
@@ -80,6 +90,10 @@ bool __wrap_http_request(const char *url, const http_req_t *req, char **out, siz
 			assert(strstr(headers, "X-Goog-Request-Time: ") && strstr(req->body, "7.20250923.13.00"));
 		}
 		assert(!strstr(headers, "client_secret"));
+		if (replace_session) {
+			replace_session = false;
+			ytm_session_load();
+		}
 	}
 	*status = replies[i].status;
 	if (!*status) {
@@ -113,6 +127,12 @@ static void write_file(const char *path, const char *data) {
 #define EMPTY "{\"contents\":{\"playlistVideoListRenderer\":{\"contents\":[]}}}"
 #define NEW_TOKEN "{\"access_token\":\"replacement\",\"expires_in\":3600}"
 #define SESSION "ytmusic_session.ini"
+#define STATUS(s) "{\"payload\":{\"likeStatusEntity\":{\"likeStatus\":\"" s "\"}}}"
+#define MUTATIONS(items) "\"frameworkUpdates\":{\"entityBatchUpdate\":{\"mutations\":[" items "]}}"
+#define LIKE "{" MUTATIONS("{\"payload\":{}}," STATUS("LIKE")) "}"
+#define UNLIKE "{" MUTATIONS(STATUS("INDIFFERENT")) "}"
+#define FIRST_PAGE "{\"contents\":{\"playlistVideoListRenderer\":{\"contents\":[" SONG("01") "]," \
+	"\"continuations\":[{\"nextContinuationData\":{\"continuation\":\"more\"}}]}}}"
 
 static void login(void) {
 	ytm_login_t login;
@@ -170,8 +190,109 @@ static void library(void) {
 	assert(ytm_album_tracks(a->id_text, 0, t, 2) == 0 && ytm_oauth_logged_in());
 	expect(WEB, "query", 200, CHALLENGE);
 	assert(ytm_search_albums("test", 0, a, 2) == 0 && ytm_oauth_logged_in());
-	assert(!ytm_favorite_add_track(t->id));
 	assert(sent == queued);
+}
+
+static void check_action(bool want, bool success) {
+	action = want ? "https://music.youtube.com/youtubei/v1/like/like?prettyPrint=false"
+				  : "https://music.youtube.com/youtubei/v1/like/removelike?prettyPrint=false";
+	long id = ytm_id_for("track01");
+	bool ok = want ? ytm_favorite_add_track(id) : ytm_favorite_remove_track(id);
+	assert(ok == success && sent == queued);
+	assert(ok == !ytm_last_error()[0]);
+	action = NULL;
+}
+
+static void favorites(void) {
+	assert(!ytm_favorite_add_track(0));
+	assert(!ytm_favorite_remove_track(ytm_id_for("bad\"id")));
+	expect(TV, "target", 200, LIKE);
+	check_action(true, true);
+	expect(TV, "target", 200, UNLIKE);
+	check_action(false, true);
+	const char *invalid[] = {
+		"{}", "{", UNLIKE, "{\"likeStatus\":\"LIKE\"}",
+		"{\"error\":{\"code\":400}," MUTATIONS(STATUS("LIKE")) "}",
+		"{\"status\":\"STATUS_FAILED\"," MUTATIONS(STATUS("LIKE")) "}",
+		"{" MUTATIONS(STATUS("LIKE") "," STATUS("INDIFFERENT")) "}",
+		"{" MUTATIONS("{\"payload\":{\"likeStatusEntity\":{}}}") "}",
+	};
+	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		expect(TV, "target", 200, invalid[i]);
+		check_action(true, false);
+		assert(ytm_oauth_logged_in());
+	}
+	int errors[] = {0, 302, 403, 503};
+	for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+		expect(TV, "target", errors[i], UNLIKE);
+		check_action(false, false);
+		assert(ytm_oauth_logged_in());
+	}
+	unsigned before = ytm_session_generation();
+	replace_session = true;
+	expect(TV, "target", 200, LIKE);
+	check_action(true, false);
+	assert(ytm_oauth_logged_in());
+	assert(!ytm_favorite_set_track(ytm_id_for("track01"), true, before) && sent == queued);
+	expect(TV, "target", 401, "");
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(TV, "target", 200, LIKE);
+	check_action(true, true);
+	expect(TV, "target", 200, CHALLENGE);
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(TV, "target", 200, UNLIKE);
+	check_action(false, true);
+	expect(TV, "target", 401, "");
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(TV, "target", 200, CHALLENGE);
+	check_action(true, false);
+	assert(!ytm_logged_in());
+	char due[128];
+	snprintf(due, sizeof(due), "access_token=old\nrefresh_token=renew\nexpires_at=%ld\n", (long)time(NULL) + 30);
+	write_file(SESSION, due);
+	ytm_init();
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(TV, "target", 401, "");
+	check_action(false, false);
+	assert(!ytm_logged_in());
+	ytm_init();
+	expect(TV, "target", 401, "");
+	expect(REFRESH, "refresh_token=renew", 400, "{\"error\":\"invalid_grant\"}");
+	check_action(true, false);
+	assert(!ytm_logged_in() && !access(SESSION, F_OK));
+	ytm_init();
+}
+
+static void favorite_ids(void) {
+	long ids[500];
+	expect(TV, "VLLM", 200, FIRST_PAGE);
+	expect(TV, "\"continuation\":\"more\"", 200, TRACKS(SONG("02") "," SONG("03")));
+	assert(ytm_favorite_track_ids(ids, 500) == 3 && sent == queued);
+	assert(ids[0] == ytm_id_for("track01") && ids[1] == ytm_id_for("track02") && ids[2] == ytm_id_for("track03"));
+	expect(TV, "VLLM", 200, FIRST_PAGE);
+	assert(ytm_favorite_track_ids(ids, 1) == 1 && sent == queued);
+	expect(TV, "VLLM", 200, EMPTY);
+	assert(ytm_favorite_track_ids(ids, 500) == 0 && sent == queued);
+	expect(TV, "VLLM", 200, FIRST_PAGE);
+	expect(TV, "more", 200, FIRST_PAGE);
+	assert(ytm_favorite_track_ids(ids, 500) < 0 && sent == queued);
+	expect(TV, "VLLM", 200, FIRST_PAGE);
+	expect(TV, "more", 503, "{}");
+	ids[0] = -1;
+	assert(ytm_favorite_track_ids(ids, 500) < 0 && sent == queued && ytm_logged_in() && ids[0] == -1);
+
+	// The star's mirror is larger than the GUI list. Stop in the middle
+	// of the last page, even if that page offers another continuation.
+	char page[70000];
+	int used = sprintf(page, "{\"continuationContents\":{\"playlistVideoListContinuation\":{\"contents\":[");
+	for (int i = 2; i <= 501; i++) {
+		used += sprintf(page + used, "%s{\"tileRenderer\":{\"contentId\":\"id%d\","
+						"\"metadata\":{\"tileMetadataRenderer\":{\"title\":\"Song\"}}}}", i == 2 ? "" : ",", i);
+	}
+	strcpy(page + used, "],\"continuations\":[{\"nextContinuationData\":{\"continuation\":\"unused\"}}]}}}");
+	expect(TV, "VLLM", 200, FIRST_PAGE);
+	expect(TV, "more", 200, page);
+	assert(ytm_favorite_track_ids(ids, 500) == 500 && ids[499] == ytm_id_for("id500") && sent == queued);
 }
 
 static void playlist_tracks(void) {
@@ -281,6 +402,10 @@ static void cookies(void) {
 	expect(COOKIE, "\"browseId\":\"VLPLprivate\"", 200,
 		"{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":\"cookie01\"}}}");
 	assert(ytm_library_playlist_tracks("VLPLprivate", 0, &track, 1) == 1);
+	expect(COOKIE, "target", 200, "{}");
+	check_action(true, true);
+	expect(COOKIE, "target", 200, "{}");
+	check_action(false, true);
 	for (int i = 0; i < 3; i++) {
 		ytm_init();
 		expect(COOKIE, "browseId", 200, CHALLENGE);
@@ -301,6 +426,7 @@ int main(void) {
 	assert(ytm_library_playlist_tracks("VLPLprivate", 0, &track, 1) < 0 && !strcmp(ytm_last_error(), "ytm_not_signed_in"));
 	cookies();
 	ytm_logout();
+	check_action(true, false);
 	write_file("streaming-keys.ini", "[youtube]\nclient_id = unit+id\nclient_secret = test&only\n");
 	streamkeys_init();
 	assert(ytm_can_sign_in());
@@ -308,6 +434,8 @@ int main(void) {
 	library();
 	playlist_tracks();
 	pages();
+	favorites();
+	favorite_ids();
 	refresh();
 	assert(sent == queued);
 	assert(!unlink(SESSION) && !unlink("streaming-keys.ini") && !chdir("/") && !rmdir(folder));

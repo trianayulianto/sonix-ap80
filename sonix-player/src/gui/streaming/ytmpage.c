@@ -1,5 +1,6 @@
 #include "ytmpage.h"
 #include "ytm_login_page.h"
+#include "ytm_favorites.h"
 
 #include "streampage_art.h"
 #include "streampage_rows.h"
@@ -105,7 +106,10 @@ typedef enum {
 
 typedef struct {
 	job_kind_t kind;
-	char text[256];	  // search terms, or the title the list will carry
+	union {
+		char text[256]; // search terms, or the title the list will carry
+		bool removed[YTM_MAX_HELD]; // JOB_PLAY: rows hidden since the list arrived
+	};
 	char text2[64];	  // which showcase, for the featured lists
 	// Album and playlist share one field: both identifiers are text (YouTube Music
 	// playlists are named by UUID), and a job can never concern an album and a
@@ -123,10 +127,6 @@ static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
 static job_t pending;
 static bool have_pending;
 static bool worker_started;
-
-// Job generation: when it changes, a late result belongs to a request nobody
-// cares about any more and is discarded.
-static unsigned job_serial;
 
 // What came back. Only the worker writes here, and only while the GUI is not
 // reading (it reads inside the async, which runs after the worker is done).
@@ -174,7 +174,6 @@ static void submit(const job_t *job) {
 	pthread_mutex_lock(&job_lock);
 	pending = *job;
 	have_pending = true;
-	job_serial++;
 	pthread_cond_signal(&job_ready);
 	pthread_mutex_unlock(&job_lock);
 }
@@ -187,9 +186,7 @@ static lv_obj_t *list_container;
 static lv_obj_t *list_title;
 static lv_obj_t *list_empty;
 
-// How many rows at the top of the list are not results (the shortcuts): row N
-// of the results is child N + list_lead of the container.
-static int list_lead;
+static int removed_count;
 
 static void rebuild_home(void);
 static void row_clicked_cb(lv_event_t *e);
@@ -270,7 +267,6 @@ static void reload_current_list(void) {
 	job_t job = {0};
 	job.kind = list_kind;
 	switch (list_kind) {
-	case JOB_FAV_TRACKS:
 	case JOB_FAV_ALBUMS:
 	case JOB_USER_PLAYLISTS:
 		run(&job, "loading");
@@ -309,23 +305,6 @@ static void row_added_done(bool ok, const char *error, void *user) {
 	}
 }
 
-static void do_track_add(void *user) {
-	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
-		return;
-	}
-	long id = result_tracks[menu_index].id;
-	ytmsync_favorite_toggle(id, true, row_added_done, NULL);
-}
-
-static void do_track_remove(void *user) {
-	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
-		return;
-	}
-	ytmsync_favorite_toggle(result_tracks[menu_index].id, false, row_sync_done, (void *)(intptr_t)1);
-}
-
 static void do_album_add(void *user) {
 	(void)user;
 	if (menu_index < 0 || menu_index >= result_count) {
@@ -353,19 +332,6 @@ static void do_playlist_delete(void *user) {
 		return;
 	}
 	ytmsync_playlist_remove(result_playlists[menu_index].id, row_sync_done, (void *)(intptr_t)1);
-}
-
-// The two destructive actions ask first: an accidental tap on the three dots
-// must not delete a playlist.
-static void ask_track_remove(void *user) {
-	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
-		return;
-	}
-	char message[YTM_TITLE_MAX + 64];
-	snprintf(message, sizeof(message), tr("will_no_longer_be_one_of"),
-			 result_tracks[menu_index].title);
-	confirm_show("remove_from_favourites_2", message, "remove", do_track_remove, NULL);
 }
 
 static void ask_library_remove(void *user) {
@@ -427,21 +393,8 @@ static void row_menu_cb(lv_event_t *e) {
 	row_menu_t kind = row_menu_kind(list_kind, index);
 	switch (kind) {
 	case ROW_MENU_TRACK_ADD:
-		// A track already in favourites is offered for removal, not for
-		// adding again.
-		if (ytmsync_is_favorite(result_tracks[index].id)) {
-			items[count].label = "remove_from_favourites";
-			items[count].action = ask_track_remove;
-		} else {
-			items[count].label = "medialist_add_to_favourites";
-			items[count].action = do_track_add;
-		}
-		count++;
-		break;
 	case ROW_MENU_TRACK_REMOVE:
-		items[count].label = "remove_from_favourites";
-		items[count].action = ask_track_remove;
-		count++;
+		ytm_favorites_menu(&items[count++], &result_tracks[index], kind == ROW_MENU_TRACK_REMOVE);
 		break;
 	case ROW_MENU_ALBUM_ADD:
 		items[count].label = "medialist_add_to_favourites";
@@ -512,11 +465,11 @@ static void fill_list(int from) {
 	// albums and as artists: typing a band's name should get to its albums
 	// without going back to switch the filter.
 	if (from == 0) {
-		list_lead = 0;
+		ytm_favorites_new_list();
+		removed_count = 0;
 		streampage_art_set_lead(&art, 0);
 	}
 	if (from == 0 && result_kind == JOB_SEARCH_TRACKS && result_title[0]) {
-		list_lead = 2;
 		streampage_art_set_lead(&art, 2);
 		char quoted[300];
 		snprintf(quoted, sizeof(quoted), "\xE2\x80\x9E%.150s\xE2\x80\x9C", result_title);
@@ -543,7 +496,8 @@ static void fill_list(int from) {
 			} else {
 				snprintf(detail, sizeof(detail), "%s \xC2\xB7 %s", t->artist, length);
 			}
-			make_row(t->title, detail, t->cover, !t->streamable, i);
+			lv_obj_t *row = make_row(t->title, detail, t->cover, !t->streamable, i);
+			lv_obj_set_user_data(row, (void *)(intptr_t)t->id);
 			break;
 		}
 		case JOB_SEARCH_ALBUMS:
@@ -583,12 +537,7 @@ static void fill_list(int from) {
 	lv_obj_update_layout(list_container);
 	streampage_art_request_visible(&art);
 
-	if (result_count == 0) {
-		lv_obj_set_hidden(list_empty, false);
-	} else {
-		lv_obj_set_hidden(list_empty, true);
-	}
-
+	lv_obj_set_hidden(list_empty, result_count != removed_count);
 	lv_label_set_text(list_title, result_title);
 }
 
@@ -610,6 +559,9 @@ static void job_done_cb(void *user) {
 	streampage_busy_hide(&busy);
 
 	if (result_kind == JOB_LOGIN) {
+		if (!result_error[0] && (result_step == YTM_IMPORT || (result_step == YTM_POLL && result_state == YTM_LOGIN_OK))) {
+			ytmsync_forget();
+		}
 		ytm_login_page_result(result_login_serial, result_step, &login_code, result_state, result_error);
 		job_result_taken();
 		return;
@@ -808,7 +760,7 @@ static bool track_is_playable(const char *path) {
 //
 // device_state calls ytmpage_prepare_track when starting a file, and it
 // calls it from whatever thread it happens to be on: the UI thread when a
-// finger picked the track, but also this page's worker when do_play() started
+// finger picked the track, but also this page's worker when do_play_list() started
 // the queue. LVGL is not reentrant and has no locks (LV_USE_OS is off), so
 // drawing a popup from there is the class of fault that shows up as an
 // occasional crash with no pattern.
@@ -1117,7 +1069,7 @@ static bool prepare_track(const ytm_track_t *track, char *path, size_t size) {
 // Starts playback of `tracks` at `index`, queueing the whole array. Shared by
 // a tap on a row (the list on screen) and by Start mix (the list that just
 // arrived from the service), which differ only in where the rows come from.
-static void do_play_list(const ytm_track_t *tracks, int count, int index) {
+static void do_play_list(const ytm_track_t *tracks, int count, int index, const bool *removed) {
 	if (index < 0 || index >= count) {
 		return;
 	}
@@ -1191,7 +1143,7 @@ static void do_play_list(const ytm_track_t *tracks, int count, int index) {
 	queued_count = 0;
 	int start = 0;
 	for (int i = 0; i < count && queued_count < YTM_MAX_HELD; i++) {
-		if (!tracks[i].streamable) {
+		if (!tracks[i].streamable || (removed && removed[i])) {
 			continue; // unplayable: keep it out of the queue
 		}
 		if (i == index) {
@@ -1241,8 +1193,6 @@ static void do_play_list(const ytm_track_t *tracks, int count, int index) {
 	// The following tracks are prefetched on their own thread.
 	prefetch_submit(start);
 }
-
-static void do_play(int index) { do_play_list(result_tracks, result_count, index); }
 
 // ---------------------------------------------------------------------------
 
@@ -1416,7 +1366,7 @@ static void *worker_main(void *arg) {
 
 		// Playback does not clear the list: what has to play is exactly the
 		// track held in it, plus the ones after it to prefetch. (Clearing here
-		// makes do_play() a no-op: it finds an empty list and returns
+		// makes do_play_list() a no-op: it finds an empty list and returns
 		// silently.) Nor does an extra page clear it: the old rows stay on
 		// screen and usable while the new ones download.
 		if (!job_keeps_list(job.kind) && off == 0) {
@@ -1472,6 +1422,9 @@ static void *worker_main(void *arg) {
 			snprintf(result_title, sizeof(result_title), "%.150s", job.text);
 			break;
 		case JOB_PLAYLIST_TRACKS:
+			if (!strcmp(job.id_text, "VLLM") || !strcmp(job.id_text, "LM")) {
+				result_kind = JOB_FAV_TRACKS;
+			}
 			n = job.from_library ? ytm_library_playlist_tracks(job.id_text, off, result_tracks + off, want)
 								 : ytm_playlist_tracks(job.id_text, off, result_tracks + off, want);
 			snprintf(result_title, sizeof(result_title), "%.150s", job.text);
@@ -1504,7 +1457,7 @@ static void *worker_main(void *arg) {
 			break;
 
 		case JOB_PLAY:
-			do_play(job.index);
+			do_play_list(result_tracks, result_count, job.index, job.removed);
 			break;
 
 		case JOB_START_MIX: {
@@ -1541,7 +1494,7 @@ static void *worker_main(void *arg) {
 				snprintf(result_error, sizeof(result_error), "%s", tr("ytm_mix_failed"));
 				break;
 			}
-			do_play_list(queue, total, 0);
+			do_play_list(queue, total, 0, NULL);
 			break;
 		}
 
@@ -1575,7 +1528,7 @@ static void *worker_main(void *arg) {
 					queue[total++] = mix[i];
 				}
 			}
-			do_play_list(queue, total, 0);
+			do_play_list(queue, total, 0, NULL);
 			break;
 		}
 
@@ -1784,6 +1737,28 @@ static void maybe_load_more(void) {
 	submit(&job);
 }
 
+// The worker may already be appending a page or building a queue from the
+// results. Hide only the matching widget: indices, artwork and continuation
+// offsets remain stable, and no stale VLLM read can put the song back.
+void ytmpage_remove_liked(long id) {
+	if (lv_screen_active() != list_screen || list_kind != JOB_FAV_TRACKS || inflight_valid) {
+		return;
+	}
+	int count = lv_obj_get_child_count(list_container);
+	for (int i = 0; i < count; i++) {
+		lv_obj_t *row = lv_obj_get_child(list_container, i);
+		if ((long)(intptr_t)lv_obj_get_user_data(row) != id || lv_obj_is_hidden(row)) {
+			continue;
+		}
+		removed_count++;
+		lv_obj_set_hidden(row, true);
+		lv_obj_update_layout(list_container);
+		lv_obj_set_hidden(list_empty, removed_count != count || page_more);
+		maybe_load_more();
+		break;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // taps
 // ---------------------------------------------------------------------------
@@ -1814,6 +1789,13 @@ static void row_clicked_cb(lv_event_t *e) {
 	case JOB_FAV_TRACKS:
 		job.kind = JOB_PLAY;
 		job.index = index;
+		if (removed_count) {
+			// A new queue excludes hidden rows. The active queue is a separate copy.
+			int count = lv_obj_get_child_count(list_container);
+			for (int i = 0; i < count && i < YTM_MAX_HELD; i++) {
+				job.removed[i] = lv_obj_is_hidden(lv_obj_get_child(list_container, i));
+			}
+		}
 		run(&job, NULL);
 		return;
 
