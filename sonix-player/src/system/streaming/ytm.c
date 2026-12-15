@@ -261,7 +261,7 @@ static void remember_visitor(const json_doc_t *doc) {
 // `fields` is the rest of the object body, without the braces, may be "".
 // On success *doc is parsed and *text owns the response (free both).
 static bool web_request(const char *endpoint, const char *query, const char *fields, char **text, json_doc_t *doc,
-						bool account, const ytm_auth_t *probe, const unsigned *expected) {
+						bool account, const ytm_auth_t *probe, const unsigned *expected, int timeout) {
 	*text = NULL;
 	char url[2600];
 	snprintf(url, sizeof(url), YTM_MUSIC_API "%s?prettyPrint=false%s%s", endpoint, query && query[0] ? "&" : "",
@@ -312,14 +312,14 @@ static bool web_request(const char *endpoint, const char *query, const char *fie
 	}
 	req.no_redirect = signed_in;
 	req.allow_empty_body = true;
-	bool ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, YTM_TIMEOUT_SECS, &status);
+	bool ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, timeout, &status);
 	// Only public catalogue reads can fall back to anonymous. Nothing on
 	// this path can invalidate the separate TV bearer.
 	if (signed_in && !account && (status == 401 || status == 403)) {
 		free(*text);
 		*text = NULL;
 		headers[n] = '\0';
-		ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, YTM_TIMEOUT_SECS, &status);
+		ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, timeout, &status);
 	}
 	free(headers);
 	free(body);
@@ -354,7 +354,19 @@ static bool web_request(const char *endpoint, const char *query, const char *fie
 
 static bool web_call(const char *endpoint, const char *query, const char *fields, char **text, json_doc_t *doc,
 					 bool account, const ytm_auth_t *probe) {
-	return web_request(endpoint, query, fields, text, doc, account, probe, NULL);
+	return web_request(endpoint, query, fields, text, doc, account, probe, NULL, YTM_TIMEOUT_SECS);
+}
+
+// A public, optional artwork lookup. Never send the TV bearer or use the
+// browse helpers: the next page still belongs to the authenticated TV list.
+char *ytm_web_covers(const char *fields, unsigned version, json_doc_t *doc) {
+	char *text;
+	if (!web_request("music/get_queue", "fields=queueDatas(content(playlistPanelVideoRenderer(videoId,thumbnail)))",
+					 fields, &text, doc, false, NULL, &version, 4)) {
+		clear_error();
+		return NULL;
+	}
+	return text;
 }
 
 // A fresh visitor id: any cheap catalogue call hands one out.
@@ -490,33 +502,6 @@ void ytm_text(const json_doc_t *doc, int obj, char *out, size_t size) {
 		if (json_obj_str(doc, json_at(doc, runs, i), "text", piece, sizeof(piece))) {
 			used += (size_t)snprintf(out + used, size - used, "%s", piece);
 		}
-	}
-}
-
-// The largest thumbnail inside `tok`, resized to cover_px when it is a
-// googleusercontent one (those take size parameters after '=').
-void ytm_cover(const json_doc_t *doc, int tok, char *out, size_t size) {
-	out[0] = '\0';
-	if (tok < 0) {
-		return;
-	}
-	int thumbs = ytm_find_in(doc, tok, tok, "thumbnails");
-	int n = json_len(doc, thumbs);
-	if (n <= 0) {
-		return;
-	}
-	char url[YTM_COVER_MAX];
-	if (!json_obj_str(doc, json_at(doc, thumbs, n - 1), "url", url, sizeof(url))) {
-		return;
-	}
-	if (strstr(url, "googleusercontent.com") || strstr(url, "ggpht.com")) {
-		char *eq = strrchr(url, '=');
-		if (eq) {
-			*eq = '\0';
-		}
-		snprintf(out, size, "%s=w%d-h%d-l90-rj", url, cover_px, cover_px);
-	} else {
-		snprintf(out, size, "%s", url);
 	}
 }
 
@@ -1707,7 +1692,7 @@ static bool simple_action(const char *endpoint, const char *fields, unsigned ver
 	}
 	char *text;
 	json_doc_t doc;
-	if (!web_request(endpoint, NULL, fields, &text, &doc, true, NULL, &version)) {
+	if (!web_request(endpoint, NULL, fields, &text, &doc, true, NULL, &version, YTM_TIMEOUT_SECS)) {
 		return false;
 	}
 	json_free(&doc);
@@ -1752,7 +1737,9 @@ int ytm_favorite_track_ids(long *out, int max) {
 	while (count < max) {
 		char previous[YTM_CONT_MAX];
 		memcpy(previous, cont_token, sizeof(previous));
-		int n = ytm_favorite_tracks(count, tracks + count, max - count);
+		int n = ytm_oauth_logged_in()
+			? tv_list("VLLM", count, max - count, (ytm_tv_list_t){.tracks = tracks + count, .ids_only = true})
+			: ytm_favorite_tracks(count, tracks + count, max - count);
 		if (n < 0 || !ytm_session_current(version)) {
 			count = -1;
 			break;

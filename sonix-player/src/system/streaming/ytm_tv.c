@@ -52,7 +52,8 @@ static int list_container(const json_doc_t *doc, bool tracks) {
 	return ytm_find_in(doc, content, content, "gridRenderer");
 }
 
-static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int index, int offset) {
+static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int index, int offset,
+					   ytm_video_id_t *missing) {
 	int meta = json_path(doc, tile, "metadata.tileMetadataRenderer");
 	int header = json_path(doc, tile, "header.trackTileHeaderRenderer");
 	char title[YTM_TITLE_MAX], id[YTM_ID_MAX], artist[YTM_NAME_MAX];
@@ -84,7 +85,9 @@ static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int 
 		t->bit_depth = 16;
 		strcpy(t->title, title);
 		strcpy(t->artist, artist);
-		ytm_cover(doc, header, t->cover, sizeof(t->cover));
+		if (!ytm_cover(doc, header, t->cover, sizeof(t->cover)) && missing && strlen(id) == sizeof(*missing) - 1) {
+			strcpy(missing[index], id);
+		}
 		int duration = json_get(doc, header, "duration");
 		if (duration < 0) {
 			int overlay = ytm_find_in(doc, tile, tile, "thumbnailOverlayTimeStatusRenderer");
@@ -116,7 +119,8 @@ static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int 
 
 // Empty arrays are valid. Unknown layouts and nonempty lists with no
 // decodable tiles are not: never silently present these as an empty account.
-static int parse_page(const json_doc_t *doc, ytm_tv_list_t list, int offset, int max, char *next) {
+static int parse_page(const json_doc_t *doc, ytm_tv_list_t list, int offset, int max, char *next,
+					   ytm_video_id_t *missing) {
 	int container = list_container(doc, list.tracks != NULL);
 	int rows = json_get(doc, container, "items");
 	if (rows < 0) {
@@ -148,7 +152,7 @@ static int parse_page(const json_doc_t *doc, ytm_tv_list_t list, int offset, int
 	for (int i = 0; i < json_len(doc, rows); i++) {
 		int row = json_at(doc, rows, i);
 		int tile = json_get(doc, row, "tileRenderer");
-		if (tile >= 0 && count < max && parse_tile(doc, tile, list, count, offset)) {
+		if (tile >= 0 && count < max && parse_tile(doc, tile, list, count, offset, missing)) {
 			count++;
 		}
 	}
@@ -246,16 +250,39 @@ int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int 
 	snprintf(fields, sizeof(fields), "\"%s\":\"%s\"", offset ? "continuation" : "browseId", value);
 	json_doc_t doc;
 	bool refreshed = false;
-	char *text = tv_call(TV_API "browse?prettyPrint=false", hl, gl, fields, ytm_session_generation(), &refreshed, &doc);
+	unsigned version = ytm_session_generation();
+	char *text = tv_call(TV_API "browse?prettyPrint=false", hl, gl, fields, version, &refreshed, &doc);
 	if (!text) {
 		return -1;
 	}
-	int count = parse_page(&doc, list, offset, max, continuation);
+	// The GUI still uses the previous rows on error. Stage the tracks until
+	// the optional second request finishes in the same account generation.
+	ytm_track_t *out = list.tracks;
+	ytm_track_t *page = out && !list.ids_only && max > 0 ? calloc(max, sizeof(*page)) : NULL;
+	ytm_video_id_t *missing = page ? calloc(max, sizeof(*missing)) : NULL;
+	if (page) {
+		list.tracks = page;
+	}
+	char next[YTM_CONT_MAX];
+	int count = parse_page(&doc, list, offset, max, next, missing);
 	json_free(&doc);
 	free(text);
+	if (missing && count > 0) {
+		ytm_fill_covers(page, missing, count, version);
+	}
+	free(missing);
 	if (count < 0) {
 		ytm_set_error("%s", tr("ytm_unreadable_reply"));
+	} else if (page && !ytm_session_current(version)) {
+		ytm_set_error("%s", tr("ytm_not_signed_in"));
+		count = -1;
+	} else {
+		if (page) {
+			memcpy(out, page, count * sizeof(*page));
+		}
+		strcpy(continuation, next);
 	}
+	free(page);
 	return count;
 }
 

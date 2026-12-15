@@ -84,6 +84,9 @@ bool __wrap_http_request(const char *url, const http_req_t *req, char **out, siz
 	} else if (!data_api) {
 		json_doc_t doc;
 		assert(json_parse(req->body, &doc));
+		if (strstr(req->body, "\"videoIds\"")) {
+			assert(route == WEB && strstr(url, "/music/get_queue?") && !strstr(req->body, "PLprivate"));
+		}
 		if (strstr(url, "/like/")) {
 			char id[YTM_ID_MAX];
 			assert(action);
@@ -319,6 +322,11 @@ static void favorite_ids(void) {
 	assert(ytm_favorite_track_ids(ids, 500) == 500 && ids[499] == ytm_id_for("id500") && sent == queued);
 }
 
+#define WIDE "{\"url\":\"https://i.ytimg.com/vi/example/hqdefault.jpg\",\"width\":480,\"height\":360}"
+#define SQUARE "{\"url\":\"https://yt3.googleusercontent.com/album=w120-h120\",\"width\":120,\"height\":120}"
+#define COVER_ROW(id, images) "{\"tileRenderer\":{\"contentId\":\"" id "\",\"header\":{\"trackTileHeaderRenderer\":{" \
+	"\"title\":\"Song\",\"thumbnail\":{\"thumbnails\":[" images "]}}}}}"
+#define PANEL(id, images) "{\"content\":{\"playlistPanelVideoRenderer\":{\"videoId\":\"" id "\",\"thumbnail\":{\"thumbnails\":[" images "]}}}}"
 static void playlist_tracks(void) {
 	ytm_playlist_t p;
 	ytm_track_t t;
@@ -326,13 +334,27 @@ static void playlist_tracks(void) {
 	expect(TV, "FEmusic_liked_playlists", 200, GRID(CARD("VLPLprivate")));
 	assert(ytm_user_playlists(0, &p, 1) == 1);
 	expect(TV, "\"browseId\":\"VLPLprivate\"", 200, "{\"contents\":{\"playlistVideoListRenderer\":{"
-		"\"contents\":[" SONG("31") "],\"continuations\":[{\"nextContinuationData\":{\"continuation\":\"more-private\"}}]}}}");
+		"\"contents\":[" COVER_ROW("first000001", WIDE) "],\"continuations\":[{\"nextContinuationData\":{\"continuation\":\"more-private\"}}]}}}");
+	expect(WEB, "\"videoIds\":[\"first000001\"]", 403, "{}");
 	assert(ytm_library_playlist_tracks(p.id, 0, &t, 1) == 1 && ytm_more_pages());
-	assert(t.streamable && t.track_number == 1 && ytm_key_for(t.id, key, sizeof(key)) && !strcmp(key, "track31"));
+	assert(!ytm_last_error()[0] && strstr(t.cover, "hqdefault.jpg") && ytm_oauth_logged_in());
+	assert(t.streamable && t.track_number == 1 && ytm_key_for(t.id, key, sizeof(key)) && !strcmp(key, "first000001"));
 	expect(TV, "\"continuation\":\"more-private\"", 200,
 		"{\"continuationContents\":{\"playlistVideoListContinuation\":{\"contents\":[" SONG("32") "]}}}");
 	assert(ytm_library_playlist_tracks(p.id, 1, &t, 1) == 1 && !ytm_more_pages());
 	assert(t.track_number == 2 && !strcmp(t.title, "Song 32"));
+
+	ytm_track_t rows[3];
+	expect(TV, "VLPLprivate", 200, TRACKS(COVER_ROW("first000001", SQUARE "," WIDE) ","
+		COVER_ROW("other000002", WIDE) "," COVER_ROW("third000003", WIDE)));
+	expect(WEB, "\"videoIds\":[\"other000002\",\"third000003\"]", 200, "{\"queueDatas\":["
+		PANEL("third000003", SQUARE) "," PANEL("wrong000004", SQUARE) "," PANEL("other000002", WIDE) "]}");
+	assert(ytm_library_playlist_tracks(p.id, 0, rows, 3) == 3 && sent == queued);
+	assert(!strcmp(rows[0].cover, "https://yt3.googleusercontent.com/album=w320-h320-l90-rj"));
+	assert(strstr(rows[1].cover, "hqdefault.jpg") && !strcmp(rows[2].cover, rows[0].cover));
+	assert(rows[2].id == ytm_id_for("third000003") && rows[2].track_number == 3);
+	expect(TV, "VLLM", 200, TRACKS(COVER_ROW("other000002", WIDE)));
+	assert(ytm_favorite_track_ids(&t.id, 1) == 1 && sent == queued);
 
 	// A denied private read must not retry anonymously or look like an empty list.
 	expect(TV, "\"browseId\":\"VLPLprivate\"", 403, "{}");
