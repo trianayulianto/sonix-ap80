@@ -7,6 +7,10 @@
 // generic core gets no fetch/add/create callbacks -- only the delete the page
 // already uses.
 
+static bool collection_favorite(void *selection, bool prepare) {
+	return prepare ? ytm_collection_favorite_prepare(selection) : ytm_collection_favorite_set(selection);
+}
+
 static const streamsync_ops_t ops = {
 	.label = "ytmsync",
 	.thread_name = "ytm sync",
@@ -22,8 +26,7 @@ static const streamsync_ops_t ops = {
 	.favorite_track_ids = ytm_favorite_track_ids,
 	.session_generation = ytm_session_generation,
 	.favorite_set_track = ytm_favorite_set_track,
-	.favorite_add_album = ytm_favorite_add_album,
-	.favorite_remove_album = ytm_favorite_remove_album,
+	.collection_favorite = collection_favorite,
 	.playlist_delete = ytm_playlist_delete,
 };
 
@@ -41,8 +44,8 @@ void ytmsync_favorite_toggle(long track_id, bool want, ytmsync_done_cb done, voi
 	streamsync_favorite_toggle(&sync, track_id, want, done, user);
 }
 
-void ytmsync_album_favorite(const char *album_id, bool want, ytmsync_done_cb done, void *user) {
-	streamsync_album_favorite(&sync, album_id, want, done, user);
+void ytmsync_collection_favorite(ytm_collection_favorite_t *action, bool prepare, ytmsync_done_cb done, void *user) {
+	streamsync_collection_favorite(&sync, action, prepare, done, user);
 }
 
 void ytmsync_playlist_remove(const char *playlist_id, ytmsync_done_cb done, void *user) {

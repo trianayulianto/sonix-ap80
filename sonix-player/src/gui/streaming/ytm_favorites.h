@@ -9,5 +9,7 @@
 void ytm_favorites_new_list(void);
 void ytm_favorites_menu(popover_item_t *item, const ytm_track_t *track, bool liked_list);
 void ytm_favorites_star(long track_id);
+void ytm_favorites_collection(lv_obj_t *anchor, const char *id, const char *target, const char *title,
+							  bool playlist, bool want);
 
 #endif

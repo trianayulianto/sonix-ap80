@@ -21,6 +21,9 @@ typedef struct {
 #define YTM_CONT_MAX 1024
 int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int max,
 				ytm_tv_list_t list, char continuation[YTM_CONT_MAX]);
-bool ytm_tv_like(const char *hl, const char *gl, const char *fields, bool want, unsigned generation);
+bool ytm_tv_like(const char *hl, const char *gl, const char *key, const char *id, bool want,
+				 unsigned generation, bool *refreshed);
+bool ytm_tv_favorite_target(const char *hl, const char *gl, ytm_collection_favorite_t *action,
+							char target[YTM_ID_MAX]);
 
 #endif

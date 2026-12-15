@@ -16,6 +16,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/device/system.h"
 #include "src/system/net/http.h"
+#include "ytm_favorite_targets.h"
 #include "ytm_session.h"
 #include "ytm_tv.h"
 
@@ -556,7 +557,10 @@ static bool browse_target(const json_doc_t *doc, int tok, char *page_type, size_
 	if (be < 0) {
 		return false;
 	}
-	json_obj_str(doc, be, "browseId", browse_id, id_size);
+	int id = ytm_unique_member(doc, be, "browseId");
+	if (id_size < YTM_ID_MAX || !ytm_read_id(doc, id, browse_id)) {
+		return false;
+	}
 	find_str(doc, be, "pageType", page_type, pt_size);
 	return browse_id[0] != '\0';
 }
@@ -757,28 +761,6 @@ typedef struct {
 	int count;
 } album_sink_t;
 
-static const char *bare_playlist(const char *id) { return strncmp(id, "VL", 2) == 0 ? id + 2 : id; }
-
-// Both saved mixes and albums expose an active Library toggle. Other toggles
-// on the same card (e.g. recommendations) are unrelated to removing the item.
-static int library_remove_id(const json_doc_t *doc, int menu) {
-	int items = json_path(doc, menu, "menuRenderer.items");
-	for (int i = 0; i < json_len(doc, items); i++) {
-		int toggle = json_get(doc, json_at(doc, items, i), "toggleMenuServiceItemRenderer");
-		if (!json_obj_bool(doc, toggle, "isToggled", false)) {
-			continue;
-		}
-		int like = json_path(doc, toggle, "toggledServiceEndpoint.likeEndpoint");
-		int status = json_get(doc, like, "status");
-		int id = json_path(doc, like, "target.playlistId");
-		if (status >= 0 && ytm_token_is(doc, status, "INDIFFERENT") && id >= 0 &&
-			doc->toks[id].end - doc->toks[id].start < YTM_ID_MAX) {
-			return id;
-		}
-	}
-	return -1;
-}
-
 // Albums come as list rows (search) or as cards (artist page, new releases).
 static bool album_from_item(const json_doc_t *doc, int item, void *user) {
 	album_sink_t *sink = user;
@@ -794,8 +776,7 @@ static bool album_from_item(const json_doc_t *doc, int item, void *user) {
 	memset(a, 0, sizeof(*a));
 	snprintf(a->id_text, sizeof(a->id_text), "%s", bid);
 	a->id = ytm_id_for(bid);
-	int remove = library_remove_id(doc, json_get(doc, item, "menu"));
-	json_str(doc, remove, a->remove_id, sizeof(a->remove_id));
+	ytm_album_actions(doc, item, a);
 
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
@@ -964,15 +945,7 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 	ytm_playlist_t *p = &sink->out[sink->count];
 	memset(p, 0, sizeof(*p));
 	snprintf(p->id, sizeof(p->id), "%s", bid); // keeps the "VL" prefix: it is what browse wants
-	int menu = json_get(doc, item, "menu");
-	if (menu >= 0) {
-		const char *id = bare_playlist(bid);
-		int del = ytm_find_in(doc, menu, menu, "deletePlaylistEndpoint");
-		int target = json_get(doc, del, "playlistId");
-		p->can_delete = id[0] && target >= 0 && ytm_token_is(doc, target, id);
-		int remove = library_remove_id(doc, menu);
-		p->can_remove = id[0] && remove >= 0 && ytm_token_is(doc, remove, id);
-	}
+	ytm_playlist_actions(doc, item, p);
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
 		ytm_text(doc, title, p->name, sizeof(p->name)); // a card
@@ -1340,7 +1313,7 @@ static int playlist_tracks(bool from_library, const char *playlist_id, int offse
 		return -1;
 	}
 	char id[YTM_ID_MAX + 4];
-	snprintf(id, sizeof(id), "VL%s", bare_playlist(playlist_id));
+	snprintf(id, sizeof(id), "VL%s", ytm_bare_playlist(playlist_id));
 	// Search and My Playlists share the same ID format. Only Liked Songs
 	// identifies an account list by ID alone.
 	if (from_library || !strcmp(id, "VLLM")) {
@@ -1744,8 +1717,7 @@ static bool simple_action(const char *endpoint, const char *fields, unsigned ver
 bool ytm_favorite_set_track(long track_id, bool want, unsigned version) {
 	clear_error();
 	char vid[YTM_ID_MAX], fields[160];
-	if (!ytm_key_for(track_id, vid, sizeof(vid)) || !vid[0] || fnv31(vid) != track_id ||
-		strspn(vid, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(vid)) {
+	if (!ytm_key_for(track_id, vid, sizeof(vid)) || !ytm_valid_id(vid) || fnv31(vid) != track_id) {
 		ytm_set_error("%s", tr("ytm_track_without_id"));
 		return false;
 	}
@@ -1753,10 +1725,11 @@ bool ytm_favorite_set_track(long track_id, bool want, unsigned version) {
 		ytm_set_error("%s", tr("ytm_not_signed_in"));
 		return false;
 	}
-	snprintf(fields, sizeof(fields), "\"target\":{\"videoId\":\"%s\"}", vid);
 	if (ytm_oauth_logged_in()) {
-		return ytm_tv_like(hl, region(), fields, want, version);
+		bool refreshed = false;
+		return ytm_tv_like(hl, region(), "videoId", vid, want, version, &refreshed);
 	}
+	snprintf(fields, sizeof(fields), "\"target\":{\"videoId\":\"%s\"}", vid);
 	return simple_action(want ? "like/like" : "like/removelike", fields, version);
 }
 
@@ -1801,24 +1774,93 @@ int ytm_favorite_track_ids(long *out, int max) {
 	return count;
 }
 
-// Adding an album from search would need its audio playlist id too.
-bool ytm_favorite_add_album(const char *album_id) {
-	(void)album_id;
-	ytm_set_error("%s", tr("ytm_not_supported"));
+static bool collection_refused(void) {
+	ytm_set_error("%s", tr("ytm_change_refused"));
 	return false;
 }
 
-bool ytm_favorite_remove_album(const char *playlist_id) {
-	clear_error();
-	char fields[160];
-	snprintf(fields, sizeof(fields), "\"target\":{\"playlistId\":\"%s\"}", bare_playlist(playlist_id));
-	return simple_action("like/removelike", fields, ytm_session_generation());
+static bool collection_session(const ytm_collection_favorite_t *action) {
+	if (!ytm_session_current(action->generation) || !(action->oauth ? ytm_oauth_logged_in() : ytm_cookie_logged_in())) {
+		ytm_set_error("%s", tr("ytm_not_signed_in"));
+		return false;
+	}
+	return true;
 }
+
+bool ytm_collection_favorite_prepare(ytm_collection_favorite_t *action) {
+	clear_error();
+	action->prepared = false;
+	if (!collection_session(action)) {
+		return false;
+	}
+	if (!action->oauth || !action->playlist || !ytm_can_check_playlist_favorite(action->id)) {
+		return collection_refused();
+	}
+	action->prepared = ytm_tv_favorite_target(hl, region(), action, action->target);
+	return action->prepared;
+}
+
+bool ytm_collection_favorite_set(ytm_collection_favorite_t *action) {
+	clear_error();
+	if (!collection_session(action)) {
+		return false;
+	}
+	if (!ytm_valid_id(action->id)) {
+		return collection_refused();
+	}
+	const char *target = action->target;
+	char found[YTM_ID_MAX];
+	if (!action->oauth) {
+		if (action->want) {
+			ytm_set_error("%s", tr("ytm_not_supported"));
+			return false;
+		}
+		// Cookie album menus already provide a write target, not a browse ID.
+		if (action->playlist) {
+			target = ytm_bare_playlist(target);
+		}
+	} else if (action->playlist) {
+		if (!action->prepared || !ytm_can_check_playlist_favorite(action->id) || !ytm_valid_id(target) ||
+			strcmp(target, ytm_bare_playlist(action->id))) {
+			return collection_refused();
+		}
+	} else if (!action->want) {
+		if (!ytm_tv_favorite_target(hl, region(), action, found)) {
+			return false;
+		}
+		target = found;
+	} else if (!ytm_audio_playlist(target)) {
+		return collection_refused();
+	}
+	if (!ytm_valid_id(target)) {
+		return collection_refused();
+	}
+	if (action->oauth) {
+		return ytm_tv_like(hl, region(), "playlistId", target, action->want, action->generation, &action->refreshed);
+	}
+	char fields[160];
+	snprintf(fields, sizeof(fields), "\"target\":{\"playlistId\":\"%s\"}", target);
+	return simple_action("like/removelike", fields, action->generation);
+}
+
+static bool album_favorite(const char *id, bool want) {
+	if (!ytm_valid_id(id)) {
+		return collection_refused();
+	}
+	ytm_collection_favorite_t action = {.generation = ytm_session_generation(), .want = want,
+										.oauth = ytm_oauth_logged_in()};
+	strcpy(action.id, id);
+	strcpy(action.target, id);
+	return ytm_collection_favorite_set(&action);
+}
+
+bool ytm_favorite_add_album(const char *audio_id) { return album_favorite(audio_id, true); }
+bool ytm_favorite_remove_album(const char *library_id) { return album_favorite(library_id, false); }
 
 bool ytm_playlist_delete(const char *playlist_id) {
 	clear_error();
 	char fields[200];
-	snprintf(fields, sizeof(fields), "\"playlistId\":\"%s\"", bare_playlist(playlist_id));
+	snprintf(fields, sizeof(fields), "\"playlistId\":\"%s\"", ytm_bare_playlist(playlist_id));
 	return simple_action("playlist/delete", fields, ytm_session_generation());
 }
 
@@ -1857,6 +1899,6 @@ bool ytm_playlist_add_track(const char *playlist_id, long track_id) {
 	}
 	snprintf(fields, sizeof(fields),
 			 "\"playlistId\":\"%s\",\"actions\":[{\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":\"%s\"}]",
-			 bare_playlist(playlist_id), vid);
+			 ytm_bare_playlist(playlist_id), vid);
 	return simple_action("browse/edit_playlist", fields, ytm_session_generation());
 }

@@ -7,6 +7,7 @@
 
 #include "src/system/core/lang.h"
 #include "src/system/net/http.h"
+#include "ytm_favorite_targets.h"
 #include "ytm_session.h"
 
 #define TV_API "https://music.youtube.com/youtubei/v1/"
@@ -64,14 +65,12 @@ static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int 
 	ytm_text(doc, json_path(doc, meta, "lines.0.lineRenderer.items.0.lineItemRenderer.text"), artist, sizeof(artist));
 	// contentId is also set on playlists. Only interpret it as a video in a
 	// track list, never use its mere presence to classify cards.
-	int target = json_path(doc, tile, list.tracks ? "onSelectCommand.watchEndpoint.videoId"
-												  : "onSelectCommand.browseEndpoint.browseId");
-	if (target < 0) {
-		target = json_get(doc, tile, "contentId");
+	int endpoint = json_path(doc, tile, list.tracks ? "onSelectCommand.watchEndpoint" : "onSelectCommand.browseEndpoint");
+	int target = ytm_unique_member(doc, endpoint, list.tracks ? "videoId" : "browseId");
+	if (target == -1) {
+		target = ytm_unique_member(doc, tile, "contentId");
 	}
-	if (!title[0] || target < 0 || doc->toks[target].end - doc->toks[target].start >= YTM_ID_MAX ||
-		!json_str(doc, target, id, sizeof(id)) || !id[0] ||
-		strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(id)) {
+	if (!title[0] || !ytm_read_id(doc, target, id)) {
 		return false;
 	}
 	if (list.tracks) {
@@ -107,6 +106,7 @@ static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int 
 		strcpy(p->id, id);
 		strcpy(p->name, title);
 		strcpy(p->owner, artist);
+		p->can_save = ytm_can_check_playlist_favorite(id) && !ytm_playlist_restricted(doc, tile);
 		ytm_cover(doc, header, p->image, sizeof(p->image));
 	}
 	return true;
@@ -124,27 +124,40 @@ static int parse_page(const json_doc_t *doc, ytm_tv_list_t list, int offset, int
 		return -1;
 	}
 	int token = json_path(doc, container, "continuations.0.nextContinuationData.continuation");
+	bool has_next = json_len(doc, json_get(doc, container, "continuations")) > 0;
+	// Validate before publishing any rows to the GUI's shared result buffer.
+	for (int row = rows + 1; row < doc->count && doc->toks[row].start < doc->toks[rows].end; row++) {
+		if (doc->toks[row].parent != rows) {
+			continue;
+		}
+		int item = json_get(doc, row, "continuationItemRenderer");
+		if (item >= 0) {
+			token = json_path(doc, item, "continuationEndpoint.continuationCommand.token");
+			has_next = true;
+		}
+	}
+	char value[YTM_CONT_MAX] = "";
+	if (has_next && (token < 0 || doc->toks[token].end - doc->toks[token].start >= YTM_CONT_MAX ||
+					 !json_str(doc, token, value, sizeof(value)) || !value[0] ||
+					 strpbrk(value, "\"\\\r\n"))) {
+		return -1; // An unreadable next page is not the end of the list.
+	}
 	int count = 0;
 	for (int i = 0; i < json_len(doc, rows); i++) {
 		int row = json_at(doc, rows, i);
 		int tile = json_get(doc, row, "tileRenderer");
 		if (tile >= 0 && count < max && parse_tile(doc, tile, list, count, offset)) {
 			count++;
-		} else if (json_get(doc, row, "continuationItemRenderer") >= 0) {
-			token = json_path(doc, row, "continuationItemRenderer.continuationEndpoint.continuationCommand.token");
 		}
 	}
-	next[0] = '\0';
-	if (token >= 0 && doc->toks[token].end - doc->toks[token].start < YTM_CONT_MAX) {
-		json_str(doc, token, next, YTM_CONT_MAX);
-	}
+	strcpy(next, value);
 	return count || !json_len(doc, rows) ? count : -1;
 }
 
 // A read and a write have the same authentication contract. Only a definite
 // login challenge can replay a request, never a timeout or an unknown reply.
 static char *tv_call(const char *url, const char *hl, const char *gl, const char *fields,
-					 unsigned version, json_doc_t *doc) {
+					 unsigned version, bool *refreshed, json_doc_t *doc) {
 	char body[YTM_CONT_MAX + 256];
 	int n = snprintf(body, sizeof(body),
 		"{\"context\":{\"client\":{\"clientName\":\"TVHTML5\",\"clientVersion\":\"" TV_VERSION "\","
@@ -154,10 +167,9 @@ static char *tv_call(const char *url, const char *hl, const char *gl, const char
 		return NULL;
 	}
 	char access[YTM_ACCESS_MAX] = "";
-	bool refreshed = false;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		const char *error;
-		if (!ytm_session_bearer(access, version, attempt != 0, &error, &refreshed)) {
+		if (!ytm_session_bearer(access, version, attempt != 0, &error, refreshed)) {
 			ytm_set_error("%s", error);
 			return NULL;
 		}
@@ -195,7 +207,7 @@ static char *tv_call(const char *url, const char *hl, const char *gl, const char
 			return NULL;
 		}
 		free(text);
-		if (refreshed || attempt) {
+		if (*refreshed || attempt) {
 			ytm_session_refuse(true, version);
 			ytm_set_error("%s", tr("ytm_login_rejected"));
 			return NULL;
@@ -214,7 +226,8 @@ int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int 
 	char fields[YTM_CONT_MAX + 32];
 	snprintf(fields, sizeof(fields), "\"%s\":\"%s\"", offset ? "continuation" : "browseId", value);
 	json_doc_t doc;
-	char *text = tv_call(TV_API "browse?prettyPrint=false", hl, gl, fields, ytm_session_generation(), &doc);
+	bool refreshed = false;
+	char *text = tv_call(TV_API "browse?prettyPrint=false", hl, gl, fields, ytm_session_generation(), &refreshed, &doc);
 	if (!text) {
 		return -1;
 	}
@@ -227,25 +240,37 @@ int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int 
 	return count;
 }
 
-static bool like_confirmed(const json_doc_t *doc, const char *expected) {
+static bool like_confirmed(const json_doc_t *doc, const char *expected, const char *key, const char *id) {
 	int root = json_root(doc);
-	int result = json_get(doc, root, "status");
-	if (result >= 0 && !ytm_token_is(doc, result, "STATUS_SUCCEEDED")) {
+	int result = ytm_unique_member(doc, root, "status");
+	if (result == -2 || (result >= 0 && !ytm_token_is(doc, result, "STATUS_SUCCEEDED"))) {
 		return false;
 	}
-	int mutations = json_path(doc, root, "frameworkUpdates.entityBatchUpdate.mutations");
+	int updates = ytm_unique_member(doc, root, "frameworkUpdates");
+	int batch = ytm_unique_member(doc, updates, "entityBatchUpdate");
+	int mutations = ytm_unique_member(doc, batch, "mutations");
 	if (json_get(doc, root, "error") >= 0 || mutations < 0 || doc->toks[mutations].type != JSON_ARRAY) {
 		return false;
 	}
 	bool found = false;
 	for (int i = 0; i < json_len(doc, mutations); i++) {
-		int entity = json_path(doc, json_at(doc, mutations, i), "payload.likeStatusEntity");
+		int payload = ytm_unique_member(doc, json_at(doc, mutations, i), "payload");
+		int entity = ytm_unique_member(doc, payload, "likeStatusEntity");
+		if (payload == -2 || entity == -2) {
+			return false;
+		}
 		if (entity < 0) {
 			continue;
 		}
 		// The response must unambiguously confirm this one action.
-		int status = json_get(doc, entity, "likeStatus");
+		int status = ytm_unique_member(doc, entity, "likeStatus");
 		if (found || status < 0 || !ytm_token_is(doc, status, expected)) {
+			return false;
+		}
+		// Some replies carry only status. An explicit target must agree.
+		int target = ytm_unique_member(doc, entity, key);
+		const char *other = !strcmp(key, "videoId") ? "playlistId" : "videoId";
+		if (json_get(doc, entity, other) >= 0 || target == -2 || (target >= 0 && !ytm_token_is(doc, target, id))) {
 			return false;
 		}
 		found = true;
@@ -253,17 +278,42 @@ static bool like_confirmed(const json_doc_t *doc, const char *expected) {
 	return found;
 }
 
-bool ytm_tv_like(const char *hl, const char *gl, const char *fields, bool want, unsigned generation) {
+bool ytm_tv_like(const char *hl, const char *gl, const char *key, const char *id, bool want,
+				 unsigned generation, bool *refreshed) {
 	const char *url = want ? TV_API "like/like?prettyPrint=false" : TV_API "like/removelike?prettyPrint=false";
+	char fields[160];
+	snprintf(fields, sizeof(fields), "\"target\":{\"%s\":\"%s\"}", key, id);
 	json_doc_t doc;
-	char *text = tv_call(url, hl, gl, fields, generation, &doc);
+	char *text = tv_call(url, hl, gl, fields, generation, refreshed, &doc);
 	if (!text) {
 		return false;
 	}
-	bool ok = like_confirmed(&doc, want ? "LIKE" : "INDIFFERENT") && ytm_session_current(generation);
+	bool ok = like_confirmed(&doc, want ? "LIKE" : "INDIFFERENT", key, id) && ytm_session_current(generation);
 	json_free(&doc);
 	free(text);
 	if (!ok) {
+		ytm_set_error("%s", tr("ytm_change_refused"));
+	}
+	return ok;
+}
+
+bool ytm_tv_favorite_target(const char *hl, const char *gl, ytm_collection_favorite_t *action,
+							char target[YTM_ID_MAX]) {
+	char fields[96];
+	snprintf(fields, sizeof(fields), "\"browseId\":\"%s%s\"",
+			 action->playlist && strncmp(action->id, "VL", 2) ? "VL" : "", action->id);
+	json_doc_t doc;
+	char *text = tv_call(TV_API "browse?prettyPrint=false", hl, gl, fields,
+						 action->generation, &action->refreshed, &doc);
+	if (!text) {
+		return false;
+	}
+	target[0] = '\0';
+	bool ok = ytm_detail_target(&doc, action, target) && ytm_session_current(action->generation);
+	json_free(&doc);
+	free(text);
+	if (!ok) {
+		target[0] = '\0';
 		ytm_set_error("%s", tr("ytm_change_refused"));
 	}
 	return ok;

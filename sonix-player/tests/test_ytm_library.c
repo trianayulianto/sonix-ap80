@@ -39,6 +39,7 @@ static const char *bearer;
 static bool cancel_poll;
 static bool replace_session;
 static const char *action;
+static const char *playlist_target;
 
 static void expect(route_t route, const char *field, int status, const char *reply) {
 	if (sent == queued) {
@@ -72,11 +73,16 @@ bool __wrap_http_request(const char *url, const http_req_t *req, char **out, siz
 	} else {
 		json_doc_t doc;
 		assert(json_parse(req->body, &doc));
-		if (action) {
-			char video[YTM_ID_MAX];
+		if (strstr(url, "/like/")) {
+			char id[YTM_ID_MAX];
+			assert(action);
 			assert(!strcmp(url, action));
-			assert(json_str(&doc, json_path(&doc, json_root(&doc), "target.videoId"), video, sizeof(video)));
-			assert(!strcmp(video, "track01"));
+			int target = json_get(&doc, json_root(&doc), "target");
+			assert(json_len(&doc, target) == 1);
+			assert(json_obj_str(&doc, target, playlist_target ? "playlistId" : "videoId", id, sizeof(id)));
+			assert(!strcmp(id, playlist_target ? playlist_target : "track01"));
+		} else {
+			assert(!strstr(url, "playlist/delete") && !strstr(url, "browse/edit_playlist"));
 		}
 		json_free(&doc);
 		assert(!strncmp(url, "https://music.youtube.com/", strlen("https://music.youtube.com/")));
@@ -215,6 +221,8 @@ static void favorites(void) {
 		"{\"error\":{\"code\":400}," MUTATIONS(STATUS("LIKE")) "}",
 		"{\"status\":\"STATUS_FAILED\"," MUTATIONS(STATUS("LIKE")) "}",
 		"{" MUTATIONS(STATUS("LIKE") "," STATUS("INDIFFERENT")) "}",
+		"{" MUTATIONS(STATUS("LIKE\",\"likeStatus\":\"INDIFFERENT")) "}",
+		"{" MUTATIONS(STATUS("LIKE\",\"videoId\":\"other")) "}",
 		"{" MUTATIONS("{\"payload\":{\"likeStatusEntity\":{}}}") "}",
 	};
 	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
@@ -280,6 +288,11 @@ static void favorite_ids(void) {
 	expect(TV, "more", 503, "{}");
 	ids[0] = -1;
 	assert(ytm_favorite_track_ids(ids, 500) < 0 && sent == queued && ytm_logged_in() && ids[0] == -1);
+	char too_long[1600];
+	snprintf(too_long, sizeof(too_long), "{\"contents\":{\"playlistVideoListRenderer\":{\"contents\":[" SONG("01") "],"
+			 "\"continuations\":[{\"nextContinuationData\":{\"continuation\":\"%01024d\"}}]}}}", 1);
+	expect(TV, "VLLM", 200, too_long);
+	assert(ytm_favorite_track_ids(ids, 500) < 0 && sent == queued && ids[0] == -1);
 
 	// The star's mirror is larger than the GUI list. Stop in the middle
 	// of the last page, even if that page offers another continuation.
@@ -386,6 +399,154 @@ static void refresh(void) {
 	assert(ytm_favorite_tracks(0, &t, 1) < 0 && !ytm_logged_in() && !access(SESSION, F_OK));
 }
 
+#define AUDIO "OLAK5audio"
+#define PLAYLIST "RDCLAKfeatured"
+#define LIKE_CMD(state, id) "{\"status\":\"" state "\",\"target\":{\"playlistId\":\"" id "\"}}"
+#define WEB_ITEM(kind, browse, play, save) "{\"musicResponsiveListItemRenderer\":{" \
+	"\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"" browse "\",\"pageType\":\"MUSIC_PAGE_TYPE_" kind "\"}}," \
+	"\"title\":\"Demo\",\"overlay\":{\"musicItemThumbnailOverlayRenderer\":{\"content\":{\"musicPlayButtonRenderer\":{" \
+	"\"playNavigationEndpoint\":{\"watchPlaylistEndpoint\":{\"playlistId\":\"" play "\"}}}}}}," \
+	"\"menu\":{\"menuRenderer\":{\"items\":[{\"menuNavigationItemRenderer\":{\"navigationEndpoint\":{" \
+	"\"watchPlaylistEndpoint\":{\"playlistId\":\"RDdecoy\"}}}},{\"toggleMenuServiceItemRenderer\":{" \
+	"\"toggledServiceEndpoint\":{\"likeEndpoint\":" LIKE_CMD("INDIFFERENT", save) "}}}]}}}}"
+#define ENDPOINT(state, id) "{\"authDeterminedCommand\":{\"authenticatedCommand\":{\"likeEndpoint\":" LIKE_CMD(state, id) "}}}"
+#define BUTTON(on, a, b) "{\"toggleButtonRenderer\":{\"isToggled\":" on \
+	",\"defaultServiceEndpoint\":" ENDPOINT("LIKE", a) ",\"toggledServiceEndpoint\":" ENDPOINT("INDIFFERENT", b) "}}"
+#define DETAIL(buttons, flags) "{\"contents\":{\"twoColumnRenderer\":{\"leftColumn\":{\"entityMetadataRenderer\":{" \
+	"\"buttons\":[" buttons "]}},\"rightColumn\":{\"playlistVideoListRenderer\":{" flags "}}}}}"
+#define LOCKED "\"isEditable\":false"
+#define SAVED BUTTON("true", PLAYLIST, PLAYLIST)
+#define PUBLIC_LIST DETAIL(SAVED, LOCKED)
+#define LONG_ID "1234567890123456789012345678901234567890123456789012345678901234"
+
+static ytm_collection_favorite_t collection(const char *id, bool playlist, bool want) {
+	ytm_collection_favorite_t a = {.generation = ytm_session_generation(), .oauth = ytm_oauth_logged_in(),
+								   .playlist = playlist, .want = want};
+	strcpy(a.id, id);
+	return a;
+}
+
+static void check_write(ytm_collection_favorite_t *a, const char *id, bool success) {
+	action = a->want ? "https://music.youtube.com/youtubei/v1/like/like?prettyPrint=false"
+					 : "https://music.youtube.com/youtubei/v1/like/removelike?prettyPrint=false";
+	playlist_target = id;
+	assert(ytm_collection_favorite_set(a) == success && sent == queued);
+	assert(success == !ytm_last_error()[0]);
+	playlist_target = action = NULL;
+}
+
+static void collections(void) {
+	ytm_album_t albums[3];
+	expect(WEB, "query", 200, "[" WEB_ITEM("ALBUM", "MPREcatalog", AUDIO, AUDIO) ","
+		WEB_ITEM("ALBUM", "MPREconflict", AUDIO, "OLAK5other") "," WEB_ITEM("ALBUM", "MPREbad", "RDseed", "RDseed") "]");
+	assert(ytm_search_albums("test", 0, albums, 3) == 3 && sent == queued);
+	assert(!strcmp(albums[0].id_text, "MPREcatalog") && !strcmp(albums[0].audio_id, AUDIO));
+	assert(!albums[1].audio_id[0] && !albums[2].audio_id[0]);
+	assert(!ytm_favorite_add_album("MPREcatalog") && !ytm_favorite_add_album(LONG_ID) && sent == queued);
+	ytm_collection_favorite_t a = collection(albums[0].id_text, false, true);
+	strcpy(a.target, albums[0].audio_id);
+	expect(TV, "target", 200, LIKE);
+	check_write(&a, AUDIO, true);
+	strcpy(a.target, "MPREcatalog");
+	check_write(&a, NULL, false);
+
+	// A fresh app can resolve a completely different library card without a local map.
+	ytm_init();
+	expect(TV, "FEmusic_liked_albums", 200, GRID(CARD("VLOLAK5library")));
+	assert(ytm_favorite_albums(0, albums, 3) == 1 && sent == queued);
+	a = collection(albums[0].id_text, false, false);
+	expect(TV, "VLOLAK5library", 200, DETAIL(BUTTON("true", AUDIO, AUDIO), LOCKED));
+	expect(TV, "target", 200, UNLIKE);
+	check_write(&a, AUDIO, true);
+	expect(TV, "VLOLAK5library", 200, DETAIL(BUTTON("true", "RDdecoy", "RDdecoy"), LOCKED));
+	assert(!ytm_favorite_remove_album(a.id) && sent == queued);
+	expect(TV, "VLOLAK5library", 200, DETAIL(BUTTON("true", AUDIO, AUDIO), LOCKED));
+	replace_session = true;
+	check_write(&a, NULL, false);
+
+	ytm_playlist_t lists[3];
+	expect(WEB, "query", 200, "[" WEB_ITEM("PLAYLIST", "VL" PLAYLIST, PLAYLIST, PLAYLIST) ","
+		WEB_ITEM("PLAYLIST", "VLPLbad", "RDseed", "RDseed") "," WEB_ITEM("PLAYLIST", LONG_ID, LONG_ID, LONG_ID) "]");
+	assert(ytm_search_playlists("test", 0, lists, 3) == 2 && lists[0].can_save && !lists[1].can_save && sent == queued);
+	expect(TV, "FEmusic_liked_playlists", 200, GRID(CARD("VLLM") ","
+		"{\"tileRenderer\":{\"contentId\":\"VLPLowner\",\"isOwner\":true,"
+		"\"metadata\":{\"tileMetadataRenderer\":{\"title\":\"Owned\"}}}}"));
+	ytm_playlist_t library_rows[2];
+	assert(ytm_user_playlists(0, library_rows, 2) == 2 && !library_rows[0].can_save && !library_rows[1].can_save);
+	assert(sent == queued);
+	a = collection(lists[0].id, true, true);
+	expect(TV, "VL" PLAYLIST, 200, DETAIL(BUTTON("false", PLAYLIST, PLAYLIST), LOCKED));
+	assert(ytm_collection_favorite_prepare(&a) && sent == queued);
+	expect(TV, "target", 200, LIKE);
+	check_write(&a, PLAYLIST, true);
+
+	const char *bad[] = {DETAIL(SAVED, ""), DETAIL(SAVED, "\"isEditable\":true"),
+		DETAIL(SAVED, LOCKED ",\"isOwner\":true"), DETAIL(SAVED, LOCKED ",\"privacyStatus\":\"PRIVATE\""),
+		DETAIL(BUTTON("false", PLAYLIST, PLAYLIST), LOCKED), DETAIL(BUTTON("true", "RDdecoy", "RDdecoy"), LOCKED),
+		DETAIL(BUTTON("true", PLAYLIST, "other"), LOCKED), DETAIL(SAVED "," SAVED, LOCKED),
+		DETAIL(BUTTON("true", LONG_ID, LONG_ID), LOCKED), DETAIL(BUTTON("true", "bad/id", "bad/id"), LOCKED)};
+	a = collection(PLAYLIST, true, false);
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		expect(TV, "VL" PLAYLIST, 200, bad[i]);
+		assert(!ytm_collection_favorite_prepare(&a));
+		check_write(&a, NULL, false);
+	}
+	const char *invalid[] = {"", "VLLM", "LM", "VL", "bad/id", "VLRDAMVMseed"};
+	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		a = collection(invalid[i], true, false);
+		assert(!ytm_collection_favorite_prepare(&a) && sent == queued);
+	}
+	a = collection(PLAYLIST, true, false);
+	expect(TV, "VL" PLAYLIST, 200, PUBLIC_LIST);
+	assert(ytm_collection_favorite_prepare(&a) && sent == queued);
+	ytm_init();
+	check_write(&a, NULL, false);
+	a = collection(PLAYLIST, true, false);
+	expect(TV, "VL" PLAYLIST, 200, PUBLIC_LIST);
+	assert(ytm_collection_favorite_prepare(&a));
+	expect(TV, "target", 401, "");
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(TV, "target", 200, UNLIKE);
+	check_write(&a, PLAYLIST, true);
+
+	// The detail and write share one budget, including after a confirmation delay.
+	a = collection(PLAYLIST, true, false);
+	expect(TV, "VL" PLAYLIST, 200, CHALLENGE);
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(TV, "VL" PLAYLIST, 200, PUBLIC_LIST);
+	assert(ytm_collection_favorite_prepare(&a) && a.refreshed);
+	expect(TV, "target", 401, "");
+	check_write(&a, PLAYLIST, false);
+	assert(!ytm_logged_in());
+	ytm_init();
+	write_file(SESSION, "access_token=old\nrefresh_token=renew\nexpires_at=1\n");
+	ytm_init();
+	a = collection(PLAYLIST, true, false);
+	expect(REFRESH, "refresh_token=renew", 200, NEW_TOKEN);
+	expect(TV, "VL" PLAYLIST, 200, PUBLIC_LIST);
+	assert(ytm_collection_favorite_prepare(&a) && a.refreshed);
+	expect(TV, "target", 200, CHALLENGE);
+	check_write(&a, PLAYLIST, false);
+	assert(!ytm_logged_in());
+	ytm_init();
+	int status[] = {0, 403, 500, 200, 200, 200};
+	const char *replies[] = {NULL, LIKE, LIKE, "{}", UNLIKE, "{" MUTATIONS(STATUS("LIKE") "," STATUS("LIKE")) "}"};
+	for (size_t i = 0; i < sizeof(status) / sizeof(status[0]); i++) {
+		a = collection("MPREcatalog", false, true);
+		strcpy(a.target, AUDIO);
+		expect(TV, "target", status[i], replies[i]);
+		check_write(&a, AUDIO, false);
+		assert(ytm_oauth_logged_in());
+	}
+	a = collection(PLAYLIST, true, false);
+	expect(TV, "VL" PLAYLIST, 200, PUBLIC_LIST);
+	assert(ytm_collection_favorite_prepare(&a));
+	ytm_logout();
+	check_write(&a, NULL, false);
+	write_file(SESSION, "access_token=replacement\nrefresh_token=renew\nexpires_at=2100000000\n");
+	ytm_init();
+}
+
 static void cookies(void) {
 	char why[100];
 	write_file("browser.json", "{\"Cookie\":\"SAPISID=fixture\"}");
@@ -406,6 +567,12 @@ static void cookies(void) {
 	check_action(true, true);
 	expect(COOKIE, "target", 200, "{}");
 	check_action(false, true);
+	ytm_collection_favorite_t a = collection("MPREcookie", false, true);
+	strcpy(a.target, AUDIO);
+	check_write(&a, NULL, false);
+	a.want = false;
+	expect(COOKIE, "target", 200, "{}");
+	check_write(&a, AUDIO, true);
 	for (int i = 0; i < 3; i++) {
 		ytm_init();
 		expect(COOKIE, "browseId", 200, CHALLENGE);
@@ -427,6 +594,9 @@ int main(void) {
 	cookies();
 	ytm_logout();
 	check_action(true, false);
+	ytm_collection_favorite_t logged_out = collection("PLtest", true, false);
+	assert(!ytm_collection_favorite_prepare(&logged_out));
+	check_write(&logged_out, NULL, false);
 	write_file("streaming-keys.ini", "[youtube]\nclient_id = unit+id\nclient_secret = test&only\n");
 	streamkeys_init();
 	assert(ytm_can_sign_in());
@@ -436,6 +606,7 @@ int main(void) {
 	pages();
 	favorites();
 	favorite_ids();
+	collections();
 	refresh();
 	assert(sent == queued);
 	assert(!unlink(SESSION) && !unlink("streaming-keys.ini") && !chdir("/") && !rmdir(folder));

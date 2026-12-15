@@ -238,6 +238,10 @@ bool ytm_session_bearer(char access[YTM_ACCESS_MAX], unsigned version, bool forc
 	}
 	bool due = !oauth.access[0] || oauth.expires_at <= (long)time(NULL) + 60;
 	if (due || (force && !strcmp(access, oauth.access))) {
+		if (*refreshed) {
+			*error = tr("ytm_login_rejected");
+			goto done;
+		}
 		ytm_oauth_token_t fresh = oauth;
 		pthread_mutex_unlock(&session_lock);
 		ytm_refresh_t result = ytm_oauth_refresh(fresh.refresh, &fresh, error);

@@ -485,6 +485,7 @@ build_tests/test_ytm_auth: tests/test_ytm_auth.c src/system/streaming/ytm_auth.c
 
 build_tests/test_ytm_library: tests/test_ytm_library.c $(STREAMKEYS_KEY_H) \
 		$(addprefix src/system/streaming/,ytm.c ytm_auth.c ytm_session.c ytm_oauth.c ytm_tv.c \
+		ytm_favorite_targets.c ytm_favorite_targets.h \
 		streamkeys.c hibykeys.c hibytidal.c tidalsource.c ytm.h ytm_session.h ytm_oauth.h ytm_tv.h \
 		ytm_auth.h streamkeys.h) src/system/core/json.c src/system/core/sha1.c src/system/net/http.c src/system/net/http.h
 	@mkdir -p build_tests

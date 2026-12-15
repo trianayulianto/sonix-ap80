@@ -63,6 +63,8 @@ typedef struct {
 	bool (*favorite_set_track)(long track_id, bool want, unsigned generation);
 	bool (*favorite_add_album)(const char *album_id);
 	bool (*favorite_remove_album)(const char *album_id);
+	// The caller owns this provider's selection until the completion callback.
+	bool (*collection_favorite)(void *selection, bool prepare);
 
 	// --- the account's playlists ------------------------------------------
 	// May be NULL when the provider does not expose its playlist list.
@@ -82,6 +84,7 @@ typedef enum {
 	STREAMSYNC_JOB_PLAYLIST_ADD,
 	STREAMSYNC_JOB_PLAYLIST_CREATE,
 	STREAMSYNC_JOB_ALBUM_FAVORITE,
+	STREAMSYNC_JOB_COLLECTION_FAVORITE,
 	STREAMSYNC_JOB_PLAYLIST_REMOVE,
 } streamsync_job_kind_t;
 
@@ -93,6 +96,8 @@ typedef struct {
 	bool want;
 	char name[128];
 	char album_id[STREAMSYNC_JOB_ID_MAX];
+	void *selection;
+	bool prepare;
 	streamsync_done_cb done;
 	void *user;
 	void (*changed)(void);
@@ -147,6 +152,8 @@ void streamsync_playlist_create_with(streamsync_t *sync, const char *name, long 
 				     void *user);
 void streamsync_album_favorite(streamsync_t *sync, const char *album_id, bool want, streamsync_done_cb done,
 			       void *user);
+void streamsync_collection_favorite(streamsync_t *sync, void *selection, bool prepare,
+									streamsync_done_cb done, void *user);
 void streamsync_playlist_remove(streamsync_t *sync, const char *playlist_id, streamsync_done_cb done, void *user);
 
 // --- the account's playlists -----------------------------------------------

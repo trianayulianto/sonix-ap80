@@ -8,8 +8,8 @@
 
 // YouTube Music.
 //
-// Library reads and song likes use a browser cookie with WEB_REMIX or a Google device
-// session with TVHTML5. The two credentials never share a request.
+// Library reads and favourites use a browser cookie with WEB_REMIX or a Google
+// device session with TVHTML5. The two credentials never share a request.
 // A refusal does not delete the stored session or local audio.
 //
 // Every function that talks to the network blocks. Call them from a worker
@@ -68,6 +68,7 @@ typedef struct {
 	long id;
 	char id_text[YTM_ID_MAX];
 	char remove_id[YTM_ID_MAX]; // audio playlist from the Library menu, not the album browse id
+	char audio_id[YTM_ID_MAX]; // verified play target from the catalogue
 	char title[YTM_TITLE_MAX];
 	char artist[YTM_NAME_MAX];
 	char cover[YTM_COVER_MAX];
@@ -87,6 +88,7 @@ typedef struct {
 	char id[YTM_ID_MAX]; // browse id, including the VL prefix
 	bool can_delete;
 	bool can_remove;
+	bool can_save; // candidate only: the selected TV detail must confirm the action
 	char name[YTM_TITLE_MAX];
 	char owner[YTM_NAME_MAX];
 	char image[YTM_COVER_MAX];
@@ -291,8 +293,22 @@ bool ytm_favorite_set_track(long track_id, bool want, unsigned generation);
 // one request per page, not per track. Returns how many it wrote, or -1.
 int ytm_favorite_track_ids(long *out, int max);
 
-bool ytm_favorite_add_album(const char *album_id);
-bool ytm_favorite_remove_album(const char *playlist_id);
+typedef struct {
+	char id[YTM_ID_MAX]; // selected row's browse ID
+	char target[YTM_ID_MAX]; // catalogue audio ID, or playlist target verified by prepare
+	unsigned generation;
+	bool playlist, want, oauth, refreshed, prepared;
+} ytm_collection_favorite_t;
+
+// For OAuth playlists, prepare checks eligibility before the GUI offers the
+// action. Reuse the same request to carry the session and refresh budget to set.
+bool ytm_collection_favorite_prepare(ytm_collection_favorite_t *action);
+bool ytm_collection_favorite_set(ytm_collection_favorite_t *action);
+
+// Adds use the catalogue's audio ID. OAuth removals resolve the library card;
+// the cookie path keeps its existing Library-menu target.
+bool ytm_favorite_add_album(const char *audio_id);
+bool ytm_favorite_remove_album(const char *library_id);
 
 bool ytm_playlist_delete(const char *playlist_id);
 bool ytm_playlist_create(const char *name, char *out_id, size_t out_size);

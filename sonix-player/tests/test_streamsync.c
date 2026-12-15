@@ -192,6 +192,13 @@ static bool set_track(long id, bool want, unsigned version) {
 	return version == generation && want == (id > STREAMSYNC_FAVORITES_MAX) && toggle_ok;
 }
 
+static int collection_calls;
+
+static bool set_collection(void *selection, bool prepare) {
+	collection_calls++;
+	return !prepare && !strcmp(selection, "selected");
+}
+
 static const streamsync_ops_t session_ops = {
 	.label = "session",
 	.thread_name = "session sync",
@@ -200,6 +207,7 @@ static const streamsync_ops_t session_ops = {
 	.session_generation = session_generation,
 	.favorite_track_ids = full_page,
 	.favorite_set_track = set_track,
+	.collection_favorite = set_collection,
 };
 static streamsync_t account = STREAMSYNC_STATE(&session_ops);
 
@@ -237,6 +245,12 @@ int main(void) {
 	CHECK(last_ok);
 	CHECK(streamsync_is_favorite(&sync, 88));
 	CHECK(favorite_add_calls == 2);
+	streamsync_album_favorite(&sync, "album", true, done_cb, NULL);
+	wait_for(&done_count);
+	CHECK(last_ok);
+	streamsync_album_favorite(&sync, "album", false, done_cb, NULL);
+	wait_for(&done_count);
+	CHECK(last_ok);
 
 	// Create-with-track: the new id is used for the add, and the cached list is
 	// invalidated.
@@ -283,8 +297,26 @@ int main(void) {
 	long extra = STREAMSYNC_FAVORITES_MAX + 1;
 	streamsync_favorites_refresh(&account, changed_cb);
 	wait_for(&entered);
+	streamsync_collection_favorite(&account, "selected", false, done_cb, NULL);
+	streamsync_collection_favorite(&account, "other", false, done_cb, NULL);
+	wait_for(&done_count);
+	CHECK(!last_ok && !collection_calls);
+	streamsync_favorite_toggle(&account, extra, true, done_cb, NULL);
+	wait_for(&done_count);
+	CHECK(!last_ok && !streamsync_is_favorite(&account, extra));
+	streamsync_favorites_refresh(&account, changed_cb);
+	release_worker();
+	wait_for(&changed_count);
+	wait_for(&done_count);
+	CHECK(last_ok && collection_calls == 1);
+	streamsync_forget(&account);
+	streamsync_favorites_refresh(&account, changed_cb);
+	wait_for(&entered);
 	streamsync_favorite_toggle(&account, extra, true, done_cb, NULL);
 	CHECK(streamsync_is_favorite(&account, extra));
+	streamsync_collection_favorite(&account, "other", false, done_cb, NULL);
+	wait_for(&done_count);
+	CHECK(!last_ok && collection_calls == 1);
 	streamsync_favorites_refresh(&account, changed_cb);
 	release_worker();
 	wait_for(&changed_count);

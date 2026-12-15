@@ -27,6 +27,7 @@ bool ytmpage_play_search(const char *query);
 // The list page, for callers that need to know where back leads.
 extern lv_obj_t *ytm_list_screen;
 void ytmpage_remove_liked(long id);
+void ytmpage_remove_collection(lv_obj_t *anchor, const char *id, bool playlist);
 
 // "Can this file be played right now?", for the queue. ytmpage_init()
 // registers it itself with device_state_add_prepare_cb(); it is declared here

@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ytmpage.h"
 #include "src/gui/nowplaying/player.h"
@@ -11,16 +12,17 @@
 #include "src/system/streaming/ytmsync.h"
 
 typedef struct {
-	long id;
-	unsigned session, list;
-	lv_obj_t *screen;
-	bool want, player;
+	long track;
+	unsigned list, menu;
+	lv_obj_t *screen, *anchor;
+	bool player, preparing;
+	ytm_collection_favorite_t change;
+	char title[YTM_TITLE_MAX];
 	char error[192];
 } action_t;
 
-static unsigned list_serial;
+static unsigned list_serial, menu_serial;
 static action_t selection; // One modal menu, but each submitted action owns its reply.
-static char selected_title[YTM_TITLE_MAX];
 
 void ytm_favorites_new_list(void) { list_serial++; }
 
@@ -28,14 +30,16 @@ static bool same_view(const action_t *action) {
 	return action->screen == lv_screen_active() && action->list == list_serial;
 }
 
+static void show_menu(action_t *action);
+
 static void show_result(void *user) {
 	action_t action = *(action_t *)user;
 	free(user);
-	if (action.session != ytm_session_generation()) {
+	if (action.change.generation != ytm_session_generation()) {
 		return;
 	}
-	bool current = player_refresh_ytm_favorite(action.id);
-	if (!same_view(&action)) {
+	bool current = action.track && player_refresh_ytm_favorite(action.track);
+	if (!same_view(&action) || (action.preparing && action.menu != menu_serial)) {
 		return;
 	}
 	bool player_open = player_sheet_is_open();
@@ -43,8 +47,17 @@ static void show_result(void *user) {
 		if (action.player ? current && player_open : !player_open) {
 			gui_notify_popup(action.error);
 		}
-	} else if (!action.want) {
-		ytmpage_remove_liked(action.id);
+	} else if (action.preparing) {
+		if (!player_open && lv_obj_is_valid(action.anchor) && lv_obj_is_visible(action.anchor)) {
+			action.preparing = false;
+			show_menu(&action);
+		}
+	} else if (!action.change.want) {
+		if (action.anchor) {
+			ytmpage_remove_collection(action.anchor, action.change.id, action.change.playlist);
+		} else {
+			ytmpage_remove_liked(action.track);
+		}
 	} else if (!action.player && !player_open) {
 		toast_success("added_to_favourites");
 	}
@@ -60,9 +73,9 @@ static void finished(bool ok, const char *error, void *user) {
 	}
 }
 
-static void toggle(void *user) {
+static void submit(void *user) {
 	const action_t *tap = user;
-	if (!same_view(tap) || tap->session != ytm_session_generation()) {
+	if (!same_view(tap) || tap->change.generation != ytm_session_generation()) {
 		return;
 	}
 	if (!ytm_logged_in()) {
@@ -75,27 +88,76 @@ static void toggle(void *user) {
 		return;
 	}
 	*action = *tap;
-	ytmsync_favorite_toggle(tap->id, tap->want, finished, action);
-	player_refresh_ytm_favorite(tap->id);
+	if (tap->anchor) {
+		ytmsync_collection_favorite(&action->change, action->preparing, finished, action);
+	} else {
+		ytmsync_favorite_toggle(tap->track, tap->change.want, finished, action);
+		player_refresh_ytm_favorite(tap->track);
+	}
+}
+
+static action_t capture(bool want) {
+	return (action_t){.list = list_serial, .screen = lv_screen_active(),
+					  .change = {.generation = ytm_session_generation(), .want = want, .oauth = ytm_oauth_logged_in()}};
 }
 
 void ytm_favorites_star(long track_id) {
-	action_t tap = {.id = track_id, .session = ytm_session_generation(), .list = list_serial,
-					.screen = lv_screen_active(), .want = !ytmsync_is_favorite(track_id), .player = true};
-	toggle(&tap);
+	action_t tap = capture(!ytmsync_is_favorite(track_id));
+	tap.track = track_id;
+	tap.player = true;
+	submit(&tap);
 }
 
 static void confirm_remove(void *user) {
+	action_t *action = user;
 	char message[YTM_TITLE_MAX + 64];
-	snprintf(message, sizeof(message), tr("will_no_longer_be_one_of"), selected_title);
-	confirm_show("remove_from_favourites_2", message, "remove", toggle, user);
+	if (action->change.playlist) {
+		snprintf(message, sizeof(message), "%s", action->title);
+	} else {
+		const char *key = action->anchor ? "will_no_longer_be_one_of_2" : "will_no_longer_be_one_of";
+		snprintf(message, sizeof(message), tr(key), action->title);
+	}
+	confirm_show("remove_from_favourites_2", message, "remove", submit, user);
+}
+
+static popover_item_t menu_item(void) {
+	bool want = selection.change.want;
+	return (popover_item_t){.label = want ? "medialist_add_to_favourites" : "remove_from_favourites",
+							.action = want ? submit : confirm_remove, .user = &selection};
 }
 
 void ytm_favorites_menu(popover_item_t *item, const ytm_track_t *track, bool liked_list) {
-	selection = (action_t){.id = track->id, .session = ytm_session_generation(), .list = list_serial,
-						   .screen = lv_screen_active(), .want = !liked_list && !ytmsync_is_favorite(track->id)};
-	snprintf(selected_title, sizeof(selected_title), "%s", track->title);
-	item->label = selection.want ? "medialist_add_to_favourites" : "remove_from_favourites";
-	item->action = selection.want ? toggle : confirm_remove;
-	item->user = &selection;
+	selection = capture(!liked_list && !ytmsync_is_favorite(track->id));
+	selection.menu = ++menu_serial;
+	selection.track = track->id;
+	snprintf(selection.title, sizeof(selection.title), "%s", track->title);
+	*item = menu_item();
+}
+
+static void show_menu(action_t *action) {
+	selection = *action;
+	popover_item_t item = menu_item();
+	popover_show(action->anchor, &item, 1);
+}
+
+void ytm_favorites_collection(lv_obj_t *anchor, const char *id, const char *target, const char *title,
+							  bool playlist, bool want) {
+	action_t tap = capture(want);
+	tap.menu = ++menu_serial;
+	tap.anchor = anchor;
+	tap.change.playlist = playlist;
+	snprintf(tap.title, sizeof(tap.title), "%s", title);
+	if (strlen(id) >= sizeof(tap.change.id) || strlen(target) >= sizeof(tap.change.target)) {
+		gui_notify_popup(tr("ytm_change_refused"));
+		return;
+	}
+	strcpy(tap.change.id, id);
+	strcpy(tap.change.target, target);
+	if (playlist && tap.change.oauth) {
+		// The grid alone cannot distinguish a saved playlist from our own.
+		tap.preparing = true;
+		submit(&tap);
+	} else {
+		show_menu(&tap);
+	}
 }

@@ -79,8 +79,8 @@ void streamsync_forget(streamsync_t *sync) {
 // ---------------------------------------------------------------------------
 // the worker
 //
-// One thread, one queue slot. Submitting while a job is already waiting
-// replaces it: these are user taps, and the last one wins. A job already
+// One thread, one queue slot. New jobs replace pending jobs except for
+// session-bound favourites, whose completion callbacks own state. A job already
 // running is always finished -- aborting a request that writes to the account
 // halfway through would leave its state unknown.
 // ---------------------------------------------------------------------------
@@ -240,6 +240,13 @@ static void run_job(streamsync_t *sync, const streamsync_job_t *job) {
 	case STREAMSYNC_JOB_ALBUM_FAVORITE:
 		do_album_favorite(sync, job);
 		break;
+	case STREAMSYNC_JOB_COLLECTION_FAVORITE: {
+		bool ok = sync->ops->collection_favorite && sync->ops->collection_favorite(job->selection, job->prepare);
+		if (job->done) {
+			job->done(ok, ok ? NULL : sync->ops->last_error(), job->user);
+		}
+		break;
+	}
 	case STREAMSYNC_JOB_PLAYLIST_REMOVE:
 		do_playlist_remove(sync, job);
 		break;
@@ -276,12 +283,11 @@ static void submit(streamsync_t *sync, const streamsync_job_t *job) {
 		pthread_detach(thread);
 		sync->worker_started = true;
 	}
+	if (sync->have_pending && (sync->pending.kind == STREAMSYNC_JOB_COLLECTION_FAVORITE ||
+			(sync->ops->favorite_set_track && sync->pending.kind == STREAMSYNC_JOB_FAVORITE_TOGGLE))) {
+		goto refused;
+	}
 	if (sync->ops->favorite_set_track) {
-		// Never replace a pending account write (its callback owns the UI
-		// result). A concurrent load may finish under the optimistic star.
-		if (sync->have_pending && sync->pending.kind == STREAMSYNC_JOB_FAVORITE_TOGGLE) {
-			goto refused;
-		}
 		pthread_mutex_lock(&sync->lock);
 		if (sync->optimistic_id && (job->kind == STREAMSYNC_JOB_FAVORITE_TOGGLE ||
 									job->kind == STREAMSYNC_JOB_FAVORITES_LOAD)) {
@@ -371,6 +377,13 @@ void streamsync_album_favorite(streamsync_t *sync, const char *album_id, bool wa
 	}
 	streamsync_job_t job = {.kind = STREAMSYNC_JOB_ALBUM_FAVORITE, .want = want, .done = done, .user = user};
 	snprintf(job.album_id, (size_t)sync->ops->id_max, "%s", album_id);
+	submit(sync, &job);
+}
+
+void streamsync_collection_favorite(streamsync_t *sync, void *selection, bool prepare,
+									streamsync_done_cb done, void *user) {
+	streamsync_job_t job = {.kind = STREAMSYNC_JOB_COLLECTION_FAVORITE, .selection = selection,
+							.prepare = prepare, .done = done, .user = user};
 	submit(sync, &job);
 }
 
