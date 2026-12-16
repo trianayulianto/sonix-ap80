@@ -17,7 +17,7 @@
 
 // The selected tab is authoritative. Other tabs can contain complete grids,
 // including their own next-page tokens, even when the current one is empty.
-static int list_container(const json_doc_t *doc, bool tracks) {
+static int list_container(const json_doc_t *doc, bool tracks, int *panel) {
 	int root = json_root(doc);
 	int next = json_get(doc, root, "continuationContents");
 	if (next >= 0) {
@@ -34,12 +34,16 @@ static int list_container(const json_doc_t *doc, bool tracks) {
 			tab = ytm_find_in(doc, content, tab, "tabRenderer");
 		}
 		content = json_get(doc, tab, "content");
+		if (!tracks) {
+			*panel = json_path(doc, content, "tvSurfaceContentRenderer.content");
+		}
 	}
 	if (tracks) {
 		int columns = ytm_find_in(doc, content, content, "twoColumnRenderer");
 		int right = json_get(doc, columns, "rightColumn");
 		if (right >= 0) {
 			content = right;
+			*panel = right;
 		}
 		int rows = ytm_find_in(doc, content, content, "playlistVideoListRenderer");
 		if (rows < 0) {
@@ -50,6 +54,36 @@ static int list_container(const json_doc_t *doc, bool tracks) {
 		}
 	}
 	return ytm_find_in(doc, content, content, "gridRenderer");
+}
+
+// TV replaces the entire list with one localized line when it is empty.
+// A promo alongside other content or offering an action is not that state.
+static bool empty_library_promo(const json_doc_t *doc, int panel) {
+	int root = json_root(doc);
+	int promo = json_get(doc, panel, "genericPromoRenderer");
+	if (promo < 0 || json_len(doc, panel) != 1 || doc->toks[promo].type != JSON_OBJECT || json_len(doc, promo) > 2 ||
+		json_get(doc, root, "error") >= 0 || json_get(doc, root, "alerts") >= 0) {
+		return false;
+	}
+	int tracking = json_get(doc, promo, "trackingParams");
+	if (tracking >= 0 && doc->toks[tracking].type != JSON_STRING) {
+		return false;
+	}
+	int label = -1;
+	for (int i = promo + 1; i < doc->count && doc->toks[i].start < doc->toks[promo].end; i++) {
+		if (doc->toks[i].parent != promo || i + 1 == tracking) {
+			continue;
+		}
+		if (label >= 0) {
+			return false;
+		}
+		label = i + 1;
+	}
+	int runs = json_get(doc, label, "runs");
+	int line = json_at(doc, runs, 0);
+	int text = json_get(doc, line, "text");
+	return json_len(doc, label) == 1 && json_len(doc, runs) == 1 && json_len(doc, line) == 1 &&
+		   text >= 0 && doc->toks[text].type == JSON_STRING && doc->toks[text].end > doc->toks[text].start;
 }
 
 static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int index, int offset,
@@ -119,9 +153,17 @@ static bool parse_tile(const json_doc_t *doc, int tile, ytm_tv_list_t list, int 
 
 // Empty arrays are valid. Unknown layouts and nonempty lists with no
 // decodable tiles are not: never silently present these as an empty account.
-static int parse_page(const json_doc_t *doc, ytm_tv_list_t list, int offset, int max, char *next,
+static int parse_page(const json_doc_t *doc, const char *id, ytm_tv_list_t list, int offset, int max, char *next,
 					   ytm_video_id_t *missing) {
-	int container = list_container(doc, list.tracks != NULL);
+	int panel = -1;
+	int container = list_container(doc, list.tracks != NULL, &panel);
+	// A display-only promo must never clear the background favourites mirror.
+	if (container < 0 && !offset && !list.ids_only &&
+		((list.tracks && !strcmp(id, "VLLM")) || (list.playlists && !strcmp(id, "FEmusic_liked_playlists"))) &&
+		empty_library_promo(doc, panel)) {
+		next[0] = '\0';
+		return 0;
+	}
 	int rows = json_get(doc, container, "items");
 	if (rows < 0) {
 		rows = json_get(doc, container, "contents");
@@ -264,7 +306,7 @@ int ytm_tv_read(const char *id, const char *hl, const char *gl, int offset, int 
 		list.tracks = page;
 	}
 	char next[YTM_CONT_MAX];
-	int count = parse_page(&doc, list, offset, max, next, missing);
+	int count = parse_page(&doc, id, list, offset, max, next, missing);
 	json_free(&doc);
 	free(text);
 	if (missing && count > 0) {
