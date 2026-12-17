@@ -8,23 +8,8 @@
 
 // What the player writes back to the YouTube Music account, off the UI thread.
 //
-// The twin of qobuzsync.h, same reasons and same contract. The star and "add to
-// playlist" are one tap each, and for a YouTube Music track they have to land on the
-// account rather than in the local database: the stored path would be a cache
-// file that is gone twenty tracks later, and no other device of the user's
-// would see the favourite.
-//
-// An HTTP request takes seconds and the UI thread cannot stall, so this holds
-// one worker with a single-slot queue, and every job ends in a callback. That
-// callback runs on the worker, not on the UI thread -- the receiver must bounce
-// it itself with gui_post(), as the rest of the program does.
-//
-// The star also cannot wait for the network to know how to draw itself, so a
-// mirror of the favourite track ids is kept in memory, filled once and updated
-// on every tap.
-//
-// The only real difference from Qobuz is that YouTube Music playlists are named by UUID
-// rather than by number, so they pass through here as strings.
+// The shared worker owns the mirrors and sends account writes in tap order.
+// Callbacks must use gui_post() before touching widgets.
 
 // --- the favourites mirror -------------------------------------------------
 
@@ -42,7 +27,6 @@ typedef void (*ytmsync_done_cb)(bool ok, const char *error, void *user);
 // put back if the request fails.
 void ytmsync_favorite_toggle(long track_id, bool want, ytmsync_done_cb done, void *user);
 
-
 // The provider resolves album browse ids and updates the menu state after
 // a successful write. Library removals can also pass the playlist id directly.
 void ytmsync_album_favorite(const char *album_id, bool want, ytmsync_done_cb done, void *user);
@@ -53,5 +37,12 @@ void ytmsync_playlist_remove(const char *playlist_id, ytmsync_done_cb done, void
 
 #define YTMSYNC_PLAYLISTS_MAX 60
 
+void ytmsync_playlists_refresh(void (*done)(void));
+bool ytmsync_playlists_known(void);
+int ytmsync_playlists(ytm_playlist_t *out, int max);
+void ytmsync_playlist_add(const char *playlist_id, long track_id, ytmsync_done_cb done, void *user);
+void ytmsync_playlist_create_with(const char *name, long track_id, ytmsync_done_cb done, void *user);
+void ytmsync_playlist_remove_track(const char *playlist_id, long track_id, const char *entry_id,
+								   ytmsync_done_cb done, void *user);
 
 #endif /* YTMSYNC_H */

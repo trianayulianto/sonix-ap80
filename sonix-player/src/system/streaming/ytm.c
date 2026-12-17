@@ -1,5 +1,6 @@
 #include "ytm.h"
 #include "ytm_album.h"
+#include "ytm_playlist.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -167,7 +168,7 @@ static long fnv31(const char *s) {
 	return h ? (long)h : 1; // 0 means "none" everywhere in the page code
 }
 
-long ytm_id_for(const char *key) {
+static long register_id(const char *key, bool replace) {
 	if (!key || !key[0]) {
 		return 0;
 	}
@@ -183,7 +184,7 @@ long ytm_id_for(const char *key) {
 			if (e->id == id && strcmp(e->key, key) == 0) {
 				break;
 			}
-			if (e->id == 0 || probe == 15) {
+			if (e->id == 0 || (replace && probe == 15)) {
 				// Full neighbourhood: the oldest-looking slot is reused. The
 				// cost of losing an entry is one unplayable row until relisted.
 				e->id = id;
@@ -195,6 +196,8 @@ long ytm_id_for(const char *key) {
 	pthread_mutex_unlock(&registry_lock);
 	return id;
 }
+
+long ytm_id_for(const char *key) { return register_id(key, true); }
 
 bool ytm_key_for(long id, char *out, size_t size) {
 	bool found = false;
@@ -505,6 +508,8 @@ static bool music_call(const char *endpoint, const char *query, const char *fiel
 	size_t len = 0;
 	int status = 0;
 	bool signed_in = ytm_logged_in();
+	// Only public catalogue reads can fall back to an anonymous request.
+	bool public_read = !strcmp(endpoint, "search") || !strcmp(endpoint, "browse") || !strcmp(endpoint, "next");
 	bool retried = false;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		int n = snprintf(headers, AUTH_HEADERS_MAX,
@@ -512,8 +517,13 @@ static bool music_call(const char *endpoint, const char *query, const char *fiel
 						 "https://music.youtube.com/\r\nX-Youtube-Client-Name: 67\r\nX-Youtube-Client-Version: "
 						 "%s\r\n",
 						 web_remix_version);
-		if (signed_in && attempt == 0 && n > 0 && (size_t)n < AUTH_HEADERS_MAX) {
-			auth_headers(headers + n, AUTH_HEADERS_MAX - (size_t)n);
+		bool signed_request = signed_in && attempt == 0 && n > 0 && (size_t)n < AUTH_HEADERS_MAX &&
+							  auth_headers(headers + n, AUTH_HEADERS_MAX - (size_t)n);
+		if (!signed_request && !public_read) {
+			set_error("%s", tr("ytm_not_signed_in"));
+			free(headers);
+			free(body);
+			return false;
 		}
 		bool ok = http_request(url, &req, text, &len, YTM_BODY_LIMIT, YTM_TIMEOUT_SECS, &status);
 		if (!ok || !*text) {
@@ -528,7 +538,7 @@ static bool music_call(const char *endpoint, const char *query, const char *fiel
 		if (status < 400) {
 			break;
 		}
-		if (signed_in && attempt == 0 && (status == 401 || status == 403)) {
+		if (public_read && signed_request && (status == 401 || status == 403)) {
 			// A stale cookie must cost one request, not every request: ask
 			// again anonymously, and stop signing this run if that works.
 			free(*text);
@@ -802,6 +812,8 @@ bool ytm_more_pages(void) { return cont_token[0] != '\0'; }
 
 typedef struct {
 	ytm_track_t *out;
+	long *ids; // the star mirror only needs ids, not thousands of track structs
+	const char *playlist;
 	int max;
 	int count;
 	// Filled in for album pages, where rows leave artist/album/cover out.
@@ -811,30 +823,37 @@ typedef struct {
 	const char *album_cover;
 } track_sink_t;
 
+static bool video_id_valid(const char *id) {
+	return id[0] && strlen(id) < 24 && !id[strspn(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")];
+}
+
 static bool track_from_item(const json_doc_t *doc, int item, void *user) {
 	track_sink_t *sink = user;
 	if (sink->count >= sink->max) {
 		return false;
 	}
 
-	char video_id[24] = "";
-	int pid = find_in(doc, item, item, "playlistItemData");
-	if (pid >= 0) {
-		json_obj_str(doc, pid, "videoId", video_id, sizeof(video_id));
-	}
-	if (!video_id[0]) {
+	char video_id[24];
+	int vid = json_path(doc, item, "playlistItemData.videoId");
+	if (vid < 0) {
 		int we = find_in(doc, item, item, "watchEndpoint");
-		if (we >= 0) {
-			json_obj_str(doc, we, "videoId", video_id, sizeof(video_id));
-		}
+		vid = json_get(doc, we, "videoId");
 	}
-	if (!video_id[0]) {
+	if (!json_str(doc, vid, video_id, sizeof(video_id)) || !key_is(doc, vid, video_id) || !video_id_valid(video_id)) {
 		return true; // a header row, an artist, a "show all": not a song
+	}
+	if (sink->ids) {
+		// Do not evict the playing queue's reverse mappings for unseen songs.
+		sink->ids[sink->count++] = register_id(video_id, false);
+		return true;
 	}
 
 	ytm_track_t *t = &sink->out[sink->count];
 	memset(t, 0, sizeof(*t));
 	t->id = ytm_id_for(video_id);
+	if (sink->playlist) {
+		ytm_playlist_entry(doc, item, sink->playlist, video_id, t->set_video_id);
+	}
 	t->streamable = true;
 	t->sample_rate = 44100;
 	t->bit_depth = 16;
@@ -1053,6 +1072,7 @@ typedef struct {
 	ytm_playlist_t *out;
 	int max;
 	int count;
+	bool editable_only;
 } playlist_sink_t;
 
 // The first separator YouTube Music writes between parts of a byline: " • " on
@@ -1140,11 +1160,15 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 		int del = find_in(doc, menu, menu, "deletePlaylistEndpoint");
 		int target = json_get(doc, del, "playlistId");
 		p->can_delete = id[0] && target >= 0 && key_is(doc, target, id);
+		p->can_edit = ytm_playlist_can_edit(doc, menu, p);
 		p->can_remove = id[0] && library_toggle_id(doc, menu, true, id) >= 0;
 		// A missing toggle says nothing about a previously saved playlist.
 		if (p->can_remove || library_toggle_id(doc, menu, false, id) >= 0) {
 			ytm_playlist_observe(bid, p->can_remove);
 		}
+	}
+	if (sink->editable_only && !p->can_edit) {
+		return true;
 	}
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
@@ -1306,7 +1330,7 @@ static bool browse_call(const char *browse_id, int offset, char **text, json_doc
 	snprintf(owner, sizeof(owner), "browse|%.250s", browse_id);
 	if (offset > 0) {
 		if (!continue_call("browse", owner, text, doc)) {
-			*no_more = true;
+			*no_more = !last_error[0];
 			return false;
 		}
 	} else {
@@ -1413,7 +1437,7 @@ static int tracks_of_browse(const char *browse_id, int offset, ytm_track_t *out,
 	if (!browse_call(browse_id, offset, &text, &doc, &no_more)) {
 		return no_more ? 0 : -1;
 	}
-	track_sink_t sink = {.out = out, .max = max};
+	track_sink_t sink = {.out = out, .max = max, .playlist = browse_id};
 	for_each_renderer(&doc, "musicResponsiveListItemRenderer", track_from_item, &sink);
 	for (int i = 0; i < sink.count; i++) {
 		out[i].track_number = offset + i + 1;
@@ -1803,6 +1827,21 @@ int ytm_cover_px(void) { return cover_px; }
 // writing to the account
 // ---------------------------------------------------------------------------
 
+static bool action_ok(const json_doc_t *doc, bool require_status) {
+	int root = json_root(doc);
+	int status = json_get(doc, root, "status");
+	if (need_login()) {
+		return false;
+	}
+	if (root < 0 || doc->toks[root].type != JSON_OBJECT || json_get(doc, root, "error") >= 0 ||
+		json_bool(doc, json_path(doc, root, "responseContext.mainAppWebResponseContext.loggedOut"), false) ||
+		(status < 0 ? require_status : !key_is(doc, status, "STATUS_SUCCEEDED"))) {
+		set_error("%s", tr("ytm_change_refused"));
+		return false;
+	}
+	return true;
+}
+
 static bool simple_action(const char *endpoint, const char *fields) {
 	if (need_login()) {
 		return false;
@@ -1812,15 +1851,16 @@ static bool simple_action(const char *endpoint, const char *fields) {
 	if (!music_call(endpoint, NULL, fields, &text, &doc)) {
 		return false;
 	}
+	bool ok = action_ok(&doc, !strcmp(endpoint, "browse/edit_playlist"));
 	json_free(&doc);
 	free(text);
-	return true;
+	return ok;
 }
 
 static bool like_video(long track_id, const char *endpoint) {
 	clear_error();
 	char vid[YTM_ID_MAX], fields[160];
-	if (!ytm_key_for(track_id, vid, sizeof(vid))) {
+	if (!ytm_key_for(track_id, vid, sizeof(vid)) || !video_id_valid(vid)) {
 		set_error("%s", tr("ytm_track_without_id"));
 		return false;
 	}
@@ -1831,21 +1871,53 @@ static bool like_video(long track_id, const char *endpoint) {
 bool ytm_favorite_add_track(long track_id) { return like_video(track_id, "like/like"); }
 bool ytm_favorite_remove_track(long track_id) { return like_video(track_id, "like/removelike"); }
 
-int ytm_favorite_track_ids(long *out, int max) {
+// Account mirrors run on their own worker. Follow the service's continuations
+// even when a whole page consists of saved (read-only) playlists. Never publish
+// a partial result as a complete mirror on failure or a stuck continuation.
+static int load_mirror(const char *browse_id, const char *renderer, renderer_cb each, void *sink, const int *count, int max) {
 	clear_error();
-	if (need_login()) {
-		return -1;
+	for (int page = 0; page < 500; page++) {
+		char previous[sizeof(cont_token)] = "";
+		if (page) {
+			strcpy(previous, cont_token);
+		}
+		char *text;
+		json_doc_t doc;
+		bool no_more;
+		if (need_login() || !browse_call(browse_id, page, &text, &doc, &no_more)) {
+			return -1;
+		}
+		bool ok = action_ok(&doc, false);
+		if (ok) {
+			for_each_renderer(&doc, renderer, each, sink);
+		}
+		json_free(&doc);
+		free(text);
+		if (!ok || *count >= max || !ytm_more_pages()) {
+			return ok ? *count : -1;
+		}
+		if (!strcmp(previous, cont_token)) {
+			break;
+		}
 	}
-	ytm_track_t *tracks = calloc((size_t)max, sizeof(*tracks));
-	if (!tracks) {
-		return -1;
+	set_error("%s", tr("ytm_unreadable_reply"));
+	return -1;
+}
+
+int ytm_favorite_track_ids(long *out, int max) {
+	track_sink_t sink = {.ids = out, .max = max};
+	if (!out || max <= 0) {
+		return 0;
 	}
-	int n = tracks_of_browse("VLLM", 0, tracks, max);
-	for (int i = 0; i < n; i++) {
-		out[i] = tracks[i].id;
+	return load_mirror("VLLM", "musicResponsiveListItemRenderer", track_from_item, &sink, &sink.count, max);
+}
+
+int ytm_editable_playlists(ytm_playlist_t *out, int max) {
+	playlist_sink_t sink = {.out = out, .max = max, .editable_only = true};
+	if (!out || max <= 0) {
+		return 0;
 	}
-	free(tracks);
-	return n;
+	return load_mirror("FEmusic_liked_playlists", "musicTwoRowItemRenderer", playlist_from_item, &sink, &sink.count, max);
 }
 
 static bool like_playlist(const char *id, bool want) {
@@ -1899,7 +1971,11 @@ bool ytm_playlist_create(const char *name, char *out_id, size_t out_size) {
 	if (need_login()) {
 		return false;
 	}
-	char title[400], fields[600];
+	if (!name || !name[0] || strlen(name) > 200) {
+		set_error("%s", tr("playlist_cannot_create_the_playlist"));
+		return false;
+	}
+	char title[1210], fields[1300];
 	json_escape(name, title, sizeof(title));
 	snprintf(fields, sizeof(fields), "\"title\":\"%s\",\"description\":\"\",\"privacyStatus\":\"PRIVATE\"", title);
 	char *text;
@@ -1908,28 +1984,51 @@ bool ytm_playlist_create(const char *name, char *out_id, size_t out_size) {
 		return false;
 	}
 	char id[YTM_ID_MAX] = "";
-	json_obj_str(&doc, json_root(&doc), "playlistId", id, sizeof(id));
+	int token = json_get(&doc, json_root(&doc), "playlistId");
+	bool ok = action_ok(&doc, false) && json_str(&doc, token, id, sizeof(id)) && key_is(&doc, token, id) &&
+			  !strncmp(id, "PL", 2) && id[2] && ytm_playlist_id_valid(id, false) &&
+			  strlen(id) + 2 < YTM_ID_MAX && (!out_id || strlen(id) + 2 < out_size);
 	json_free(&doc);
 	free(text);
-	if (!id[0]) {
+	if (!ok) {
 		set_error("%s", tr("ytm_change_refused"));
 		return false;
 	}
-	snprintf(out_id, out_size, "VL%s", id);
+	if (out_id) {
+		snprintf(out_id, out_size, "VL%s", id);
+	}
 	return true;
 }
 
-bool ytm_playlist_add_track(const char *playlist_id, long track_id) {
+static bool edit_track(const char *playlist_id, long track_id, const char *entry) {
 	clear_error();
-	char vid[YTM_ID_MAX], fields[300];
-	if (!ytm_key_for(track_id, vid, sizeof(vid))) {
+	if (!ytm_playlist_edit_target(playlist_id) || (entry && !ytm_entry_valid(entry))) {
+		set_error("%s", tr("ytm_playlist_without_id"));
+		return false;
+	}
+	char vid[YTM_ID_MAX], fields[512];
+	if (!ytm_key_for(track_id, vid, sizeof(vid)) || !video_id_valid(vid)) {
 		set_error("%s", tr("ytm_track_without_id"));
 		return false;
 	}
-	snprintf(fields, sizeof(fields),
-			 "\"playlistId\":\"%s\",\"actions\":[{\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":\"%s\"}]",
-			 bare_playlist(playlist_id), vid);
+	if (entry) {
+		snprintf(fields, sizeof(fields),
+				 "\"playlistId\":\"%s\",\"actions\":[{\"action\":\"ACTION_REMOVE_VIDEO\","
+				 "\"removedVideoId\":\"%s\",\"setVideoId\":\"%s\"}]", bare_playlist(playlist_id), vid, entry);
+	} else {
+		snprintf(fields, sizeof(fields),
+				 "\"playlistId\":\"%s\",\"actions\":[{\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":\"%s\"}]",
+				 bare_playlist(playlist_id), vid);
+	}
 	return simple_action("browse/edit_playlist", fields);
+}
+
+bool ytm_playlist_add_track(const char *playlist_id, long track_id) {
+	return edit_track(playlist_id, track_id, NULL);
+}
+
+bool ytm_playlist_remove_track(const char *playlist_id, long track_id, const char *set_video_id) {
+	return edit_track(playlist_id, track_id, set_video_id ? set_video_id : "");
 }
 
 // ---------------------------------------------------------------------------

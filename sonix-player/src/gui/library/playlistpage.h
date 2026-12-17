@@ -19,6 +19,8 @@ void playlistpage_open(void);
 
 // Pick: choose (or create) the playlist `track_path` is added to.
 void playlistpage_add_track(const char *track_path);
+// Search and account rows need not have a cache file.
+void playlistpage_add_ytm_track(long track_id);
 
 // Pick for a set of local tracks: the chosen playlist gets all of them, in this
 // order, written in the background. The page keeps its own copy of the paths.

@@ -52,6 +52,8 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzsync.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/ytmcache.h"
+#include "src/system/streaming/ytmsync.h"
 #include "src/system/streaming/tidalsync.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/remote/dlna.h"
@@ -520,6 +522,9 @@ static void refresh_now_playing_card(void) {
 		// On a podcast the star reports whether the feed is followed, exactly as
 		// the player's star does.
 		fav = podcastsubs_is_followed(podcast_feed_id);
+	} else if (ytmcache_owns(state.current_file)) {
+		fav = ytmsync_is_favorite(ytmcache_track_id(state.current_file));
+		ytmsync_favorites_refresh(player_ytm_favorites_changed);
 	} else if (state.current_file[0] && (tidal_id = tidalcache_track_id(state.current_file)) > 0) {
 		// Same reasoning as the Qobuz case below: the star must report what is on
 		// the account, not what is in the local database.
@@ -1054,6 +1059,12 @@ static void star_cb(lv_event_t *e) {
 	device_state_t state;
 	device_state_get(&state);
 	if (!state.current_file[0]) {
+		return;
+	}
+
+	if (ytmcache_owns(state.current_file)) {
+		player_toggle_favourite(); // same account, sign-in guard and failure rollback
+		refresh_now_playing_card();
 		return;
 	}
 

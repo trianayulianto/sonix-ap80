@@ -1734,6 +1734,10 @@ static void add_to_playlist_cb(void *user) {
 	if (!state.current_file[0]) {
 		return;
 	}
+	if (ytmcache_owns(state.current_file) && (!ytm_logged_in() || !ytmcache_track_id(state.current_file))) {
+		gui_notify_popup(ytm_logged_in() ? "ytm_track_without_id" : "ytm_not_signed_in");
+		return;
+	}
 	player_sheet_close(false);
 	playlistpage_add_track(state.current_file);
 	switcher_set_player_return(playlistpage_screen);
@@ -1916,7 +1920,8 @@ void trackmenu_open(lv_obj_t *anchor) {
 
 	// The card folder's playlists are read only, so a local track has nowhere
 	// to be added. A streamed one still goes to the account's.
-	bool streamed = qobuzcache_track_id(state.current_file) > 0 || tidalcache_track_id(state.current_file) > 0;
+	bool streamed = qobuzcache_track_id(state.current_file) > 0 || tidalcache_track_id(state.current_file) > 0 ||
+					ytmcache_owns(state.current_file);
 	const popover_item_t *source = podcast ? ITEMS_PODCAST : ITEMS;
 	int source_count =
 		podcast ? (int)(sizeof(ITEMS_PODCAST) / sizeof(ITEMS_PODCAST[0])) : (int)(sizeof(ITEMS) / sizeof(ITEMS[0]));

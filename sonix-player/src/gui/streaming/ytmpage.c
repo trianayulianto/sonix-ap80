@@ -20,6 +20,7 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/nowplaying/player.h"
+#include "src/gui/library/playlistpage.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/streaming/qobuzart.h"
 #include "src/gui/shell/settingsrow.h"
@@ -204,14 +205,7 @@ static bool job_keeps_list(job_kind_t kind);
 static void list_nav_commit(void);
 static void list_nav_drop(void);
 
-// "3:42"
-// ---------------------------------------------------------------------------
-// the per-row menu
-//
-// Tracks, albums and playlists can be favourited without leaving the results.
-// Removing a favourite and deleting a playlist both ask for confirmation.
-// ---------------------------------------------------------------------------
-
+// The per-row menu. Destructive actions run only after confirmation.
 static void run(const job_t *job, const char *waiting_text);
 
 // A short notice when something is added to favourites: the list on screen
@@ -223,8 +217,7 @@ static void added_toast_async(void *user) {
 
 typedef enum {
 	ROW_MENU_NONE = 0,
-	ROW_MENU_TRACK_ADD,	   // "add to favourites" on a track
-	ROW_MENU_TRACK_REMOVE, // "remove from favourites" on a track
+	ROW_MENU_TRACK,
 	ROW_MENU_LIBRARY_ADD,
 	ROW_MENU_LIBRARY_REMOVE,
 	ROW_MENU_PLAYLIST_DELETE,
@@ -243,9 +236,8 @@ static row_menu_t row_menu_kind(job_kind_t kind, int index) {
 	case JOB_SEARCH_TRACKS:
 	case JOB_ALBUM_TRACKS:
 	case JOB_PLAYLIST_TRACKS:
-		return ROW_MENU_TRACK_ADD;
 	case JOB_FAV_TRACKS:
-		return ROW_MENU_TRACK_REMOVE;
+		return ROW_MENU_TRACK;
 	case JOB_SEARCH_PLAYLISTS:
 		if (result_playlists[index].can_delete || !ytm_playlist_browse_valid(result_playlists[index].id)) {
 			return ROW_MENU_NONE;
@@ -270,68 +262,86 @@ static row_menu_t row_menu_kind(job_kind_t kind, int index) {
 // The row the menu was opened on. Only one: the menu is modal.
 static int menu_index = -1;
 
-static char sync_message[192];
+static job_t current_list_job;
+static bool have_current_list;
+static bool inflight_valid;
+static uintptr_t list_serial;
 
-// Re-reads the list on screen: after removing a favourite or deleting a
-// playlist, what is displayed is no longer true.
-static void reload_current_list(void) {
-	job_t job = {0};
-	job.kind = list_kind;
-	switch (list_kind) {
-	case JOB_FAV_TRACKS:
-	case JOB_FAV_ALBUMS:
-	case JOB_USER_PLAYLISTS:
-		run(&job, "loading");
-		break;
-	default:
-		break;
-	}
+// One modal selection. Pagination may append rows while the confirmation is
+// open; a write must always carry the selected occurrence, never a row index.
+static struct {
+	uintptr_t serial;
+	long id;
+	char title[YTM_TITLE_MAX];
+	char playlist[YTM_ID_MAX];
+	char entry[YTM_ENTRY_MAX];
+} menu_track;
+
+static bool same_list(uintptr_t serial) {
+	return serial == list_serial && have_current_list && !inflight_valid && lv_screen_active() == list_screen;
 }
 
-static void sync_result_async(void *user) {
-	bool reload = (bool)(intptr_t)user;
-	if (sync_message[0]) {
-		gui_notify_popup(sync_message);
-		return;
-	}
-	if (reload) {
-		reload_current_list();
+static void reload_current_list(void *user) {
+	if (same_list((uintptr_t)user)) {
+		job_t job = current_list_job;
+		job.offset = 0;
+		run(&job, "loading");
 	}
 }
 
 static void row_sync_done(bool ok, const char *error, void *user) {
-	snprintf(sync_message, sizeof(sync_message), "%s",
-			 ok ? "" : (error && error[0] ? error : tr("ytm_change_refused")));
-	gui_post(sync_result_async, user);
+	if (!ok) {
+		gui_notify_popup(error && error[0] ? error : "ytm_change_refused");
+	} else if (user) {
+		gui_post(reload_current_list, user);
+	}
 }
 
-// Adding to favourites does not change the list on screen (this happens from
-// search results), so only success is reported.
 static void row_added_done(bool ok, const char *error, void *user) {
-	(void)user;
-	snprintf(sync_message, sizeof(sync_message), "%s",
-			 ok ? "" : (error && error[0] ? error : tr("ytm_change_refused")));
-	gui_post(sync_result_async, (void *)(intptr_t)0);
+	row_sync_done(ok, error, user);
 	if (ok) {
 		gui_post(added_toast_async, NULL);
 	}
 }
 
-static void do_track_add(void *user) {
-	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
-		return;
-	}
-	long id = result_tracks[menu_index].id;
-	ytmsync_favorite_toggle(id, true, row_added_done, NULL);
+static void track_added_done(bool ok, const char *error, void *user) {
+	player_ytm_favorites_changed();
+	row_added_done(ok, error, user);
 }
 
-static void do_track_remove(void *user) {
-	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
+static void track_favorite_done(bool ok, const char *error, void *user) {
+	player_ytm_favorites_changed();
+	row_sync_done(ok, error, user);
+}
+
+static void set_track_favorite(void *user) {
+	if (!same_list(menu_track.serial)) {
 		return;
 	}
-	ytmsync_favorite_toggle(result_tracks[menu_index].id, false, row_sync_done, (void *)(intptr_t)1);
+	bool want = (bool)(intptr_t)user;
+	void *reload = !want && list_kind == JOB_FAV_TRACKS ? (void *)list_serial : NULL;
+	ytmsync_favorite_toggle(menu_track.id, want, want ? track_added_done : track_favorite_done, reload);
+}
+
+static void add_to_playlist(void *user) {
+	(void)user;
+	if (same_list(menu_track.serial)) {
+		playlistpage_add_ytm_track(menu_track.id);
+	}
+}
+
+static void remove_entry(void *user) {
+	(void)user;
+	if (same_list(menu_track.serial) && list_kind == JOB_PLAYLIST_TRACKS && menu_track.entry[0] &&
+		!strcmp(current_list_job.id_text, menu_track.playlist)) {
+		ytmsync_playlist_remove_track(menu_track.playlist, menu_track.id, menu_track.entry, row_sync_done,
+									  (void *)list_serial);
+	}
+}
+
+static void ask_remove_entry(void *user) {
+	(void)user;
+	confirm_show("medialist_remove_from_playlist_2", menu_track.title, "remove", remove_entry, NULL);
 }
 
 static void do_library_add(void *user) {
@@ -349,7 +359,7 @@ static void do_library_remove(void *user) {
 		row_menu_kind(list_kind, menu_index) != ROW_MENU_LIBRARY_REMOVE) {
 		return;
 	}
-	ytmsync_album_favorite(library_id(list_kind, menu_index), false, row_sync_done, (void *)(intptr_t)1);
+	ytmsync_album_favorite(library_id(list_kind, menu_index), false, row_sync_done, (void *)list_serial);
 }
 
 static void do_playlist_delete(void *user) {
@@ -358,20 +368,14 @@ static void do_playlist_delete(void *user) {
 		row_menu_kind(list_kind, menu_index) != ROW_MENU_PLAYLIST_DELETE) {
 		return;
 	}
-	ytmsync_playlist_remove(result_playlists[menu_index].id, row_sync_done, (void *)(intptr_t)1);
+	ytmsync_playlist_remove(result_playlists[menu_index].id, row_sync_done, (void *)list_serial);
 }
 
-// The two destructive actions ask first: an accidental tap on the three dots
-// must not delete a playlist.
 static void ask_track_remove(void *user) {
 	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
-		return;
-	}
 	char message[YTM_TITLE_MAX + 64];
-	snprintf(message, sizeof(message), tr("will_no_longer_be_one_of"),
-			 result_tracks[menu_index].title);
-	confirm_show("remove_from_favourites_2", message, "remove", do_track_remove, NULL);
+	snprintf(message, sizeof(message), tr("will_no_longer_be_one_of"), menu_track.title);
+	confirm_show("remove_from_favourites_2", message, "remove", set_track_favorite, NULL);
 }
 
 static void ask_library_remove(void *user) {
@@ -408,9 +412,7 @@ static void do_start_mix(void *user) {
 	if (menu_index < 0 || menu_index >= result_count) {
 		return;
 	}
-	job_t job = {0};
-	job.kind = JOB_START_MIX;
-	job.index = menu_index;
+	job_t job = {.kind = JOB_START_MIX, .index = menu_index};
 	run(&job, NULL);
 }
 
@@ -426,58 +428,45 @@ static void row_menu_cb(lv_event_t *e) {
 	}
 	menu_index = index;
 
-	popover_item_t items[2];
-	memset(items, 0, sizeof(items));
+	popover_item_t items[4];
 	int count = 0;
-
 	row_menu_t kind = row_menu_kind(list_kind, index);
 	switch (kind) {
-	case ROW_MENU_TRACK_ADD:
-		// A track already in favourites is offered for removal, not for
-		// adding again.
-		if (ytmsync_is_favorite(result_tracks[index].id)) {
-			items[count].label = "remove_from_favourites";
-			items[count].action = ask_track_remove;
-		} else {
-			items[count].label = "medialist_add_to_favourites";
-			items[count].action = do_track_add;
+	case ROW_MENU_TRACK: {
+		const ytm_track_t *track = &result_tracks[index];
+		menu_track.serial = list_serial;
+		menu_track.id = track->id;
+		strcpy(menu_track.title, track->title);
+		strcpy(menu_track.playlist, current_list_job.id_text);
+		strcpy(menu_track.entry, track->set_video_id);
+		if (ytm_logged_in()) {
+			bool liked = list_kind == JOB_FAV_TRACKS || ytmsync_is_favorite(track->id);
+			items[count++] = (popover_item_t){.label = liked ? "remove_from_favourites" : "medialist_add_to_favourites",
+											 .action = liked ? ask_track_remove : set_track_favorite,
+											 .user = (void *)(intptr_t)!liked};
+			items[count++] = (popover_item_t){.label = "add_to_playlist", .action = add_to_playlist};
+			if (list_kind == JOB_PLAYLIST_TRACKS && menu_track.entry[0]) {
+				items[count++] = (popover_item_t){.label = "medialist_remove_from_playlist", .action = ask_remove_entry};
+			}
 		}
-		count++;
+		if (track->streamable) {
+			const char *key = "start_mix";
+			items[count++] = (popover_item_t){.label = strcmp(tr(key), key) ? key : "Start Mix", .action = do_start_mix};
+		}
 		break;
-	case ROW_MENU_TRACK_REMOVE:
-		items[count].label = "remove_from_favourites";
-		items[count].action = ask_track_remove;
-		count++;
-		break;
+	}
 	case ROW_MENU_LIBRARY_ADD:
-		items[count].label = "medialist_add_to_favourites";
-		items[count].action = do_library_add;
-		count++;
+		items[count++] = (popover_item_t){.label = "medialist_add_to_favourites", .action = do_library_add};
 		break;
 	case ROW_MENU_LIBRARY_REMOVE:
-		items[count].label = "remove_from_favourites";
-		items[count].action = ask_library_remove;
-		count++;
+		items[count++] = (popover_item_t){.label = "remove_from_favourites", .action = ask_library_remove};
 		break;
 	case ROW_MENU_PLAYLIST_DELETE:
-		items[count].label = "delete_playlist";
-		items[count].action = ask_playlist_delete;
-		count++;
+		items[count++] = (popover_item_t){.label = "delete_playlist", .action = ask_playlist_delete};
 		break;
 	default:
 		return;
 	}
-
-	// A song that can play gets one more entry: the mix that starts from it.
-	// After the favourite action, which stays first on every track row.
-	if ((kind == ROW_MENU_TRACK_ADD || kind == ROW_MENU_TRACK_REMOVE) && result_tracks[index].streamable) {
-		// Older SD-card language packs predate this key. The popover translates the label.
-		const char *key = "start_mix";
-		items[count].label = strcmp(tr(key), key) == 0 ? "Start Mix" : key;
-		items[count].action = do_start_mix;
-		count++;
-	}
-
 	popover_show(lv_event_get_current_target(e), items, count);
 }
 
@@ -513,6 +502,10 @@ static void fill_list(int from) {
 		lv_obj_clean(list_container);
 	}
 	list_kind = result_kind;
+	if (!from && (list_kind == JOB_SEARCH_TRACKS || list_kind == JOB_ALBUM_TRACKS ||
+				  list_kind == JOB_PLAYLIST_TRACKS || list_kind == JOB_FAV_TRACKS)) {
+		ytmsync_favorites_refresh(player_ytm_favorites_changed);
+	}
 
 	// Song results lead with two shortcuts to the same words searched as
 	// albums and as artists: typing a band's name should get to its albums
@@ -1444,6 +1437,7 @@ static void *worker_main(void *arg) {
 						 why[0] ? why : tr("ytm_login_no_file"));
 				break;
 			}
+			ytmsync_forget();
 			// A file that parses can still be a stale export. One signed
 			// request tells the two apart now, instead of leaving the user to
 			// find out when the first account row comes back empty. A refused
@@ -1493,11 +1487,13 @@ static void *worker_main(void *arg) {
 			// The only list requested by text rather than by number: YouTube Music
 			// playlists are named by UUID.
 			n = ytm_playlist_tracks(job.id_text, off, result_tracks + off, want);
+			result_more = ytm_more_pages();
 			snprintf(result_title, sizeof(result_title), "%.150s", job.text);
 			break;
 
 		case JOB_FAV_TRACKS:
 			n = ytm_favorite_tracks(off, result_tracks + off, want);
+			result_more = ytm_more_pages();
 			snprintf(result_title, sizeof(result_title), "%s", tr("favourite_tracks"));
 			break;
 		case JOB_FAV_ALBUMS:
@@ -1506,6 +1502,7 @@ static void *worker_main(void *arg) {
 			break;
 		case JOB_USER_PLAYLISTS:
 			n = ytm_user_playlists(off, result_playlists + off, want);
+			result_more = ytm_more_pages();
 			snprintf(result_title, sizeof(result_title), "%s", tr("my_playlists"));
 			break;
 		case JOB_FEATURED:
@@ -1656,8 +1653,6 @@ static void start_worker(void) {
 #define LIST_HISTORY_DEPTH 8
 static job_t list_history[LIST_HISTORY_DEPTH];
 static int list_history_len;
-static job_t current_list_job;
-static bool have_current_list;
 
 // The list job in flight, and which direction it is going.
 //
@@ -1667,7 +1662,6 @@ static bool have_current_list;
 // stays on screen. Pushing at request time would leave current_list_job naming
 // a page nobody ever saw, and the whole stack one step out.
 static job_t inflight_job;
-static bool inflight_valid;
 static bool inflight_is_back; // going back consumes a step instead of adding one
 
 static bool job_is_list(job_kind_t kind) {
@@ -1714,6 +1708,7 @@ static void list_nav_commit(void) {
 		}
 	}
 
+	list_serial++;
 	current_list_job = inflight_job;
 	have_current_list = true;
 }

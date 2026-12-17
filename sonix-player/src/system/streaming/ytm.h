@@ -80,6 +80,7 @@ const char *ytm_expected_mime(void);
 #define YTM_URL_MAX 2048 // stream addresses: googlevideo URLs run past a kilobyte
 #define YTM_COVER_MAX 512
 #define YTM_ID_MAX 64
+#define YTM_ENTRY_MAX 128
 
 typedef struct {
 	long id;
@@ -89,6 +90,9 @@ typedef struct {
 	// Text rather than a number, for the same reason as Qobuz: both pages then
 	// pass the album identifier to the same functions.
 	char album_id[YTM_ID_MAX];
+	// Only an editable playlist row has an occurrence id. Two copies of
+	// the same song have the same video id but different setVideoIds.
+	char set_video_id[YTM_ENTRY_MAX];
 	char cover[YTM_COVER_MAX]; // already built, see ytm_cover_url()
 	int duration;			   // seconds
 	int track_number;
@@ -119,6 +123,7 @@ typedef struct {
 
 typedef struct {
 	char id[YTM_ID_MAX]; // browse id, including the VL prefix
+	bool can_edit;
 	bool can_delete;
 	bool can_remove;
 	char name[YTM_TITLE_MAX];
@@ -202,6 +207,8 @@ int ytm_playlist_tracks(const char *playlist_id, int offset, ytm_track_t *out, i
 int ytm_favorite_tracks(int offset, ytm_track_t *out, int max);
 int ytm_favorite_albums(int offset, ytm_album_t *out, int max);
 int ytm_user_playlists(int offset, ytm_playlist_t *out, int max);
+// The account picker filters out read-only cards before applying the limit.
+int ytm_editable_playlists(ytm_playlist_t *out, int max);
 
 // The collections YouTube Music features. `type` is one of the local short names, not
 // one of YouTube Music's: "new", "top", "recommended". See the table in ytm.c for how
@@ -297,8 +304,7 @@ bool ytm_favorite_add_track(long track_id);
 bool ytm_favorite_remove_track(long track_id);
 
 // The identifiers of the favorite tracks, so the star can be drawn correctly:
-// one request for the whole list instead of one per track. Returns how many it
-// wrote, or -1.
+// follows continuations up to max. Returns the count, or -1 on any failed page.
 int ytm_favorite_track_ids(long *out, int max);
 
 bool ytm_favorite_add_album(const char *album_id);
@@ -307,6 +313,7 @@ bool ytm_favorite_remove_album(const char *playlist_id);
 bool ytm_playlist_delete(const char *playlist_id);
 bool ytm_playlist_create(const char *name, char *out_id, size_t out_size);
 bool ytm_playlist_add_track(const char *playlist_id, long track_id);
+bool ytm_playlist_remove_track(const char *playlist_id, long track_id, const char *set_video_id);
 
 // The words of a song as YouTube Music shows them on its Lyrics tab, plain
 // text without times; NULL when it has none. `video_id` is the song's key (see

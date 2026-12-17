@@ -4709,7 +4709,7 @@ static void fav_refresh_async(void *user) {
 
 static void qobuz_favorites_changed(void) { gui_post(fav_refresh_async, NULL); }
 static void tidal_favorites_changed(void) { gui_post(fav_refresh_async, NULL); }
-static void ytm_favorites_changed(void) { gui_post(fav_refresh_async, NULL); }
+void player_ytm_favorites_changed(void) { gui_post(fav_refresh_async, NULL); }
 
 // The Qobuz id of the loaded track, 0 when what is playing does not come from
 // Qobuz. This is the question that splits the star and "add to playlist" in
@@ -4867,7 +4867,7 @@ static void update_fav_button(void) {
 	} else if ((ytm_id = current_ytm_track()) > 0) {
 		starred = ytmsync_is_favorite(ytm_id);
 		if (ytm_logged_in()) {
-			ytmsync_favorites_refresh(ytm_favorites_changed);
+			ytmsync_favorites_refresh(player_ytm_favorites_changed);
 		}
 	} else {
 		// device_state, not audio_get_current_file(): the star is drawn from
@@ -4926,8 +4926,10 @@ static void tidal_fav_done(bool ok, const char *error, void *user) {
 
 static void ytm_fav_done(bool ok, const char *error, void *user) {
 	(void)user;
-	snprintf(fav_error, sizeof(fav_error), "%s", ok ? "" : (error && error[0] ? error : tr("ytm_favourites_failed")));
-	gui_post(fav_error_async, NULL);
+	if (!ok) {
+		gui_notify_popup(error && error[0] ? error : "ytm_favourites_failed");
+	}
+	player_ytm_favorites_changed();
 }
 
 static void fav_btn_event_cb(lv_event_t *e) {
@@ -4984,10 +4986,9 @@ static void fav_btn_event_cb(lv_event_t *e) {
 	}
 
 	long ytm_id = ytmcache_track_id(state.current_file);
-	if (ytm_id > 0) {
-		if (!ytm_logged_in()) {
-			snprintf(fav_error, sizeof(fav_error), "%s", tr("ytm_not_signed_in"));
-			gui_post(fav_error_async, NULL);
+	if (ytmcache_owns(state.current_file)) {
+		if (ytm_id <= 0 || !ytm_logged_in()) {
+			gui_notify_popup(ytm_id <= 0 ? "ytm_track_without_id" : "ytm_not_signed_in");
 			return;
 		}
 		bool want = !ytmsync_is_favorite(ytm_id);

@@ -9,7 +9,7 @@
 //
 // Tidal, YouTube Music and Qobuz all need the same thing: a favourites mirror
 // the star can read without waiting for the network, and one worker with a
-// single-slot queue for the taps that have to land on the account. Only the
+// bounded queue for the taps that have to land on the account. Only the
 // provider calls differ, so they live in streamsync_ops_t and the rest is
 // here.
 //
@@ -25,6 +25,8 @@
 // One job carries its playlist/album id by value, so the caller can free its
 // string as soon as submit() returns. This is the widest id the providers use.
 #define STREAMSYNC_JOB_ID_MAX 64
+#define STREAMSYNC_ENTRY_MAX 128
+#define STREAMSYNC_JOBS 6
 
 typedef void (*streamsync_done_cb)(bool ok, const char *error, void *user);
 
@@ -54,6 +56,7 @@ typedef struct {
 	bool (*logged_in)(void);
 
 	// --- the favourites mirror -------------------------------------------
+	int favorites_max; // zero uses STREAMSYNC_FAVORITES_MAX
 	int (*favorite_track_ids)(long *out, int max);
 	bool (*favorite_add_track)(long track_id);
 	bool (*favorite_remove_track)(long track_id);
@@ -64,6 +67,7 @@ typedef struct {
 	// May be NULL when the provider does not expose its playlist list.
 	int (*user_playlists)(int offset, void *out, int max);
 	bool (*playlist_add_track)(const char *playlist_id, long track_id);
+	bool (*playlist_remove_track)(const char *playlist_id, long track_id, const char *entry_id);
 	// Returns the new playlist's id in out_id; out_id may be NULL when the
 	// caller only wants the playlist created.
 	bool (*playlist_create)(const char *name, char *out_id, size_t out_size);
@@ -76,6 +80,7 @@ typedef enum {
 	STREAMSYNC_JOB_FAVORITE_TOGGLE,
 	STREAMSYNC_JOB_PLAYLISTS_LOAD,
 	STREAMSYNC_JOB_PLAYLIST_ADD,
+	STREAMSYNC_JOB_PLAYLIST_REMOVE_TRACK,
 	STREAMSYNC_JOB_PLAYLIST_CREATE,
 	STREAMSYNC_JOB_ALBUM_FAVORITE,
 	STREAMSYNC_JOB_PLAYLIST_REMOVE,
@@ -86,7 +91,8 @@ typedef struct {
 	long track_id;
 	char playlist_id[STREAMSYNC_JOB_ID_MAX];
 	bool want;
-	char name[128];
+	char name[201];
+	char entry_id[STREAMSYNC_ENTRY_MAX];
 	char album_id[STREAMSYNC_JOB_ID_MAX];
 	streamsync_done_cb done;
 	void *user;
@@ -97,7 +103,7 @@ typedef struct {
 	const streamsync_ops_t *ops;
 
 	pthread_mutex_t lock;
-	long favorites[STREAMSYNC_FAVORITES_MAX];
+	long *favorites;
 	int favorites_count;
 	bool favorites_loaded;
 
@@ -105,10 +111,10 @@ typedef struct {
 	int playlists_count;
 	bool playlists_loaded;
 
-	pthread_mutex_t job_lock;
+	unsigned generation;
 	pthread_cond_t job_ready;
-	streamsync_job_t pending;
-	bool have_pending;
+	streamsync_job_t jobs[STREAMSYNC_JOBS]; // index zero includes the running job
+	int job_count;
 	bool worker_started;
 } streamsync_t;
 
@@ -116,7 +122,7 @@ typedef struct {
 // it does when both are file statics in the provider's facade.
 #define STREAMSYNC_STATE(ops_ptr)                                                                                      \
 	{                                                                                                              \
-		.ops = (ops_ptr), .lock = PTHREAD_MUTEX_INITIALIZER, .job_lock = PTHREAD_MUTEX_INITIALIZER,              \
+		.ops = (ops_ptr), .lock = PTHREAD_MUTEX_INITIALIZER,                                                        \
 		.job_ready = PTHREAD_COND_INITIALIZER                                                                   \
 	}
 
@@ -136,6 +142,8 @@ void streamsync_favorite_toggle(streamsync_t *sync, long track_id, bool want, st
 
 void streamsync_playlist_add(streamsync_t *sync, const char *playlist_id, long track_id, streamsync_done_cb done,
 			     void *user);
+void streamsync_playlist_remove_track(streamsync_t *sync, const char *playlist_id, long track_id, const char *entry_id,
+									 streamsync_done_cb done, void *user);
 void streamsync_playlist_create_with(streamsync_t *sync, const char *name, long track_id, streamsync_done_cb done,
 				     void *user);
 void streamsync_album_favorite(streamsync_t *sync, const char *album_id, bool want, streamsync_done_cb done,
@@ -144,6 +152,7 @@ void streamsync_playlist_remove(streamsync_t *sync, const char *playlist_id, str
 
 // --- the account's playlists -----------------------------------------------
 
+// Called on completion, including failure. Check playlists_known before rebuilding.
 void streamsync_playlists_refresh(streamsync_t *sync, void (*done)(void));
 bool streamsync_playlists_known(streamsync_t *sync);
 int streamsync_playlists(streamsync_t *sync, void *out, int max);

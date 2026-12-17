@@ -440,7 +440,7 @@ TEST_BINS = build_tests/test_seekpolicy build_tests/test_keymap build_tests/test
 			build_tests/test_streamsync build_tests/test_streamcache_store \
 			build_tests/test_xmltext build_tests/test_streampage_queue \
 			build_tests/test_streampage_prefetch build_tests/test_tubesim \
-			build_tests/test_dacfilter build_tests/test_ytm_auth build_tests/test_ytm_album \
+			build_tests/test_dacfilter build_tests/test_ytm_auth build_tests/test_ytm_album build_tests/test_ytm_playlist \
 			build_tests/test_usb_pin
 
 test: $(TEST_BINS)
@@ -456,6 +456,7 @@ test: $(TEST_BINS)
 	./build_tests/test_dacfilter
 	./build_tests/test_ytm_auth
 	./build_tests/test_ytm_album
+	./build_tests/test_ytm_playlist
 	./build_tests/test_usb_pin
 	python3 ../scripts/check_languages.py
 
@@ -484,7 +485,12 @@ build_tests/test_ytm_auth: tests/test_ytm_auth.c src/system/streaming/ytm_auth.c
 	@mkdir -p build_tests
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
 
-build_tests/test_ytm_album: tests/test_ytm_album.c src/system/streaming/ytm.c \
+build_tests/test_ytm_album: tests/test_ytm_album.c
+build_tests/test_ytm_playlist: tests/test_ytm_playlist.c src/system/streaming/streamsync.c \
+							 src/system/streaming/streamsync.h src/system/streaming/ytmsync.c \
+							 src/system/streaming/ytmsync.h
+build_tests/test_ytm_album build_tests/test_ytm_playlist: src/system/streaming/ytm.c \
+							src/system/streaming/ytm_playlist.c src/system/streaming/ytm_playlist.h \
 							src/system/streaming/ytm_album.c src/system/streaming/ytm_album.h \
 							src/system/streaming/ytm_auth.c src/system/core/config.c \
 							src/system/core/json.c src/system/core/sha1.c \

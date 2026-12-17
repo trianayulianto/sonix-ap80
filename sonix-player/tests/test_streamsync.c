@@ -1,5 +1,5 @@
 // Host test for the generic account writer. The provider calls are stubs, so
-// this exercises the mirror, the single-slot queue and the job order without a
+// this exercises the mirror, the pending queue and the job order without a
 // network: the sequence the old per-provider files implemented.
 
 #include <pthread.h>
@@ -52,7 +52,10 @@ typedef struct {
 	int number;
 } row_t;
 
+// Hold a request in flight so optimistic assertions never race the worker.
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static bool toggle_ok = true;
+static int load_calls;
 static int favorite_ids[4] = {11, 22, 33, 44};
 static int favorite_add_calls;
 static int favorite_remove_calls;
@@ -63,6 +66,9 @@ static int delete_calls;
 static char last_playlist_id[64];
 
 static int stub_favorite_track_ids(long *out, int max) {
+	pthread_mutex_lock(&gate);
+	load_calls++;
+	pthread_mutex_unlock(&gate);
 	int count = 4;
 	if (count > max) {
 		count = max;
@@ -74,7 +80,9 @@ static int stub_favorite_track_ids(long *out, int max) {
 }
 
 static bool stub_favorite_add_track(long track_id) {
+	pthread_mutex_lock(&gate);
 	favorite_add_calls++;
+	pthread_mutex_unlock(&gate);
 	last_track = track_id;
 	return toggle_ok;
 }
@@ -142,6 +150,7 @@ static const streamsync_ops_t ops = {
 	.msg_album_without_id = "album_without_id",
 	.last_error = stub_last_error,
 	.logged_in = stub_logged_in,
+	.favorites_max = 4,
 	.favorite_track_ids = stub_favorite_track_ids,
 	.favorite_add_track = stub_favorite_add_track,
 	.favorite_remove_track = stub_favorite_remove_track,
@@ -175,8 +184,10 @@ int main(void) {
 	// A failed toggle puts the optimistic mirror entry back.
 	toggle_ok = false;
 	CHECK(streamsync_is_favorite(&sync, 77) == false);
+	pthread_mutex_lock(&gate);
 	streamsync_favorite_toggle(&sync, 77, true, done_cb, NULL);
 	CHECK(streamsync_is_favorite(&sync, 77)); // filled before the request
+	pthread_mutex_unlock(&gate);
 	wait_for(&done_count);
 	CHECK(!last_ok);
 	CHECK(strcmp(last_error, "boom") == 0);
@@ -230,6 +241,45 @@ int main(void) {
 	streamsync_forget(&sync);
 	CHECK(!streamsync_favorites_known(&sync));
 	CHECK(!streamsync_is_favorite(&sync, 88));
+
+	// A star refresh can still be loading when several more taps arrive.
+	// Repeated polling must neither submit extra reads nor erase any writes.
+	pthread_mutex_lock(&gate);
+	streamsync_favorites_refresh(&sync, NULL);
+	streamsync_favorite_toggle(&sync, 22, false, done_cb, NULL);
+	streamsync_playlist_add(&sync, "pl-2", 22, done_cb, NULL);
+	streamsync_favorite_toggle(&sync, 77, true, done_cb, NULL);
+	streamsync_favorites_refresh(&sync, changed_cb);
+	CHECK(!streamsync_is_favorite(&sync, 22));
+	CHECK(streamsync_is_favorite(&sync, 77));
+	pthread_mutex_unlock(&gate);
+	wait_for(&changed_count);
+	for (int i = 0; i < 3; i++) {
+		wait_for(&done_count);
+	}
+	CHECK(load_calls == 2 && favorite_add_calls == 3 && favorite_remove_calls == 1);
+	CHECK(add_track_calls == 2 && !strcmp(last_playlist_id, "pl-2"));
+	CHECK(!streamsync_is_favorite(&sync, 22) && streamsync_is_favorite(&sync, 77));
+
+	// With four slots full, successive likes displace the oldest, not one another.
+	streamsync_favorite_toggle(&sync, 55, true, done_cb, NULL);
+	streamsync_favorite_toggle(&sync, 66, true, done_cb, NULL);
+	wait_for(&done_count);
+	wait_for(&done_count);
+	CHECK(streamsync_is_favorite(&sync, 55) && streamsync_is_favorite(&sync, 66));
+	CHECK(streamsync_is_favorite(&sync, 77) && !streamsync_is_favorite(&sync, 44));
+
+	// Logout invalidates a running job and discards queued writes, not the
+	// first job that belongs to the new account.
+	pthread_mutex_lock(&gate);
+	streamsync_favorite_toggle(&sync, 99, true, done_cb, NULL);
+	streamsync_playlist_add(&sync, "old", 99, done_cb, NULL);
+	streamsync_forget(&sync);
+	streamsync_playlist_add(&sync, "new", 11, done_cb, NULL);
+	pthread_mutex_unlock(&gate);
+	wait_for(&done_count);
+	CHECK(!streamsync_is_favorite(&sync, 99));
+	CHECK(add_track_calls == 3 && !strcmp(last_playlist_id, "new"));
 
 	printf("test_streamsync: ok\n");
 	return 0;
