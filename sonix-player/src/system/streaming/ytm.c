@@ -1,4 +1,5 @@
 #include "ytm.h"
+#include "ytm_album.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -348,6 +349,7 @@ const char *ytm_display_name(void) { return display_name; }
 void ytm_logout(void) {
 	pthread_mutex_lock(&session_lock);
 	memset(&session, 0, sizeof(session));
+	ytm_album_forget();
 	session_refused = false;
 	display_name[0] = '\0';
 	save_session_locked();
@@ -400,6 +402,7 @@ bool ytm_import_session(char *why, size_t why_size) {
 			}
 			pthread_mutex_lock(&session_lock);
 			session = loaded;
+			ytm_album_forget();
 			session_refused = false;
 			snprintf(display_name, sizeof(display_name), "YouTube");
 			save_session_locked();
@@ -459,6 +462,7 @@ static bool auth_headers(char *out, size_t size) {
 static void refuse_session(void) {
 	pthread_mutex_lock(&session_lock);
 	session_refused = true;
+	ytm_album_forget();
 	pthread_mutex_unlock(&session_lock);
 }
 
@@ -955,6 +959,7 @@ static bool album_from_item(const json_doc_t *doc, int item, void *user) {
 	memset(a, 0, sizeof(*a));
 	snprintf(a->id_text, sizeof(a->id_text), "%s", bid);
 	a->id = ytm_id_for(bid);
+	ytm_album_observe(bid, doc, item);
 	int remove = library_remove_id(doc, json_get(doc, item, "menu"));
 	json_str(doc, remove, a->remove_id, sizeof(a->remove_id));
 
@@ -1325,11 +1330,17 @@ int ytm_album_tracks(const char *album_id, int offset, ytm_track_t *out, int max
 	// The header: title, artist, cover. Its renderer has had several names.
 	char title[YTM_TITLE_MAX] = "", artist[YTM_NAME_MAX] = "", cover[YTM_COVER_MAX] = "";
 	int root = json_root(&doc);
+	if (offset == 0 && json_get(&doc, root, "audioPlaylistId") >= 0) {
+		ytm_album_observe(album_id, &doc, root);
+	}
 	const char *headers[] = {"musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"};
 	for (size_t h = 0; h < 2 && !title[0]; h++) {
 		int hdr = find_in(&doc, root, root, headers[h]);
 		if (hdr < 0) {
 			continue;
+		}
+		if (offset == 0) {
+			ytm_album_observe(album_id, &doc, hdr);
 		}
 		text_of(&doc, json_get(&doc, hdr, "title"), title, sizeof(title));
 		int strap = json_get(&doc, hdr, "straplineTextOne");
@@ -1830,19 +1841,40 @@ int ytm_favorite_track_ids(long *out, int max) {
 	return n;
 }
 
-// Adding an album from search would need its audio playlist id too.
-bool ytm_favorite_add_album(const char *album_id) {
-	(void)album_id;
-	set_error("%s", tr("ytm_not_supported"));
-	return false;
+static bool like_playlist(const char *id, bool want) {
+	clear_error();
+	if (need_login()) {
+		return false;
+	}
+	if (!id || !id[0]) {
+		set_error("%s", tr("ytm_album_without_id"));
+		return false;
+	}
+	// The sync worker can browse just the tapped album for its header, with
+	// no track output. Saved mixes already have a playlist id (prefixed VL).
+	ytm_album_state_t album = ytm_album_state(id);
+	if (!album.playlist_id[0] && !strncmp(id, "MPRE", 4)) {
+		if (ytm_album_tracks(id, 0, NULL, 0) < 0) {
+			return false;
+		}
+		album = ytm_album_state(id);
+	}
+	const char *playlist_id = album.playlist_id[0] ? album.playlist_id : bare_playlist(id);
+	if (!ytm_playlist_id_valid(playlist_id, want)) {
+		set_error("%s", tr("ytm_playlist_without_id"));
+		return false;
+	}
+	char fields[160];
+	snprintf(fields, sizeof(fields), "\"target\":{\"playlistId\":\"%s\"}", playlist_id);
+	if (!simple_action(want ? "like/like" : "like/removelike", fields) || need_login()) {
+		return false;
+	}
+	ytm_album_changed(playlist_id, want);
+	return true;
 }
 
-bool ytm_favorite_remove_album(const char *playlist_id) {
-	clear_error();
-	char fields[160];
-	snprintf(fields, sizeof(fields), "\"target\":{\"playlistId\":\"%s\"}", bare_playlist(playlist_id));
-	return simple_action("like/removelike", fields);
-}
+bool ytm_favorite_add_album(const char *album_id) { return like_playlist(album_id, true); }
+bool ytm_favorite_remove_album(const char *playlist_id) { return like_playlist(playlist_id, false); }
 
 bool ytm_playlist_delete(const char *playlist_id) {
 	clear_error();

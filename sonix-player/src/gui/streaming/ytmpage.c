@@ -35,6 +35,7 @@
 #include "src/system/playback/playlist.h"
 #include "src/system/device/system.h"
 #include "src/system/streaming/ytm.h"
+#include "src/system/streaming/ytm_album.h"
 #include "src/system/streaming/ytmcache.h"
 #include "src/system/streaming/ytmstats.h"
 #include "src/system/streaming/streamturn.h"
@@ -207,10 +208,8 @@ static void list_nav_drop(void);
 // ---------------------------------------------------------------------------
 // the per-row menu
 //
-// Not every list has something to offer on a row, and those that do offer
-// different things: search results add to favourites, the favourites list
-// removes, "My playlists" deletes. Three actions, two of them irreversible and
-// therefore behind a confirmation.
+// A track or album can be added or removed without leaving the results.
+// Removing a favourite and deleting a playlist both ask for confirmation.
 // ---------------------------------------------------------------------------
 
 static void run(const job_t *job, const char *waiting_text);
@@ -242,7 +241,7 @@ static row_menu_t row_menu_kind(job_kind_t kind, int index) {
 	case JOB_SEARCH_ALBUMS:
 	case JOB_ARTIST_ALBUMS:
 	case JOB_FEATURED:
-		return ROW_MENU_ALBUM_ADD;
+		return ytm_album_state(result_albums[index].id_text).favorite ? ROW_MENU_LIBRARY_REMOVE : ROW_MENU_ALBUM_ADD;
 	case JOB_FAV_ALBUMS:
 		return result_albums[index].remove_id[0] ? ROW_MENU_LIBRARY_REMOVE : ROW_MENU_NONE;
 	case JOB_USER_PLAYLISTS:
@@ -337,8 +336,13 @@ static void do_library_remove(void *user) {
 		return;
 	}
 	// YTM stores both kinds of favourite as a like on a playlist.
-	const char *id = list_kind == JOB_FAV_ALBUMS ? result_albums[menu_index].remove_id
-												 : result_playlists[menu_index].id;
+	const char *id;
+	if (list_kind == JOB_USER_PLAYLISTS) {
+		id = result_playlists[menu_index].id;
+	} else {
+		const ytm_album_t *album = &result_albums[menu_index];
+		id = list_kind == JOB_FAV_ALBUMS ? album->remove_id : album->id_text;
+	}
 	ytmsync_album_favorite(id, false, row_sync_done, (void *)(intptr_t)1);
 }
 

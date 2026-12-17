@@ -43,10 +43,8 @@ typedef void (*ytmsync_done_cb)(bool ok, const char *error, void *user);
 void ytmsync_favorite_toggle(long track_id, bool want, ytmsync_done_cb done, void *user);
 
 
-// Adds or removes an album from the favourites. Albums have no mirror like
-// tracks do: in the lists the menu already states which way it will go (add
-// among search results, remove in the favourites list), so the answer is known
-// without asking.
+// The provider resolves album browse ids and updates the menu state after
+// a successful write. Library removals can also pass the playlist id directly.
 void ytmsync_album_favorite(const char *album_id, bool want, ytmsync_done_cb done, void *user);
 
 void ytmsync_playlist_remove(const char *playlist_id, ytmsync_done_cb done, void *user);
