@@ -55,6 +55,63 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *le
 	return true;
 }
 
+static void test_playlist_search(void) {
+	ytm_playlist_t row;
+	browse_reply = "{\"musicResponsiveListItemRenderer\":{\"navigationEndpoint\":{\"browseEndpoint\":{"
+				   "\"browseId\":\"VLRDCLAKexample\",\"pageType\":\"MUSIC_PAGE_TYPE_PLAYLIST\"}}}}";
+	assert(ytm_search_playlists("query", 0, &row, 1) == 1);
+	assert(!strcmp(row.id, "VLRDCLAKexample") && !ytm_album_state(row.id).favorite);
+	int reads = browses;
+	action_reply = NULL;
+	assert(!ytm_favorite_add_album(row.id) && !ytm_album_state(row.id).favorite);
+	action_reply = "{}";
+	assert(ytm_favorite_add_album(row.id));
+	assert(browses == reads && liked && !strcmp(target, "RDCLAKexample"));
+	assert(ytm_album_state(row.id).favorite);
+
+	// A row without a Library toggle doesn't undo a successful write.
+	assert(ytm_search_playlists("query", 0, &row, 1) == 1);
+	assert(ytm_album_state(row.id).favorite);
+	action_reply = NULL;
+	assert(!ytm_favorite_remove_album(row.id));
+	assert(ytm_album_state(row.id).favorite);
+	action_reply = "{}";
+	assert(ytm_favorite_remove_album(row.id));
+	assert(!liked && !strcmp(target, "RDCLAKexample") && !ytm_album_state(row.id).favorite);
+
+	// Search can also return an already saved playlist.
+	browse_reply = "{\"musicResponsiveListItemRenderer\":{\"navigationEndpoint\":{\"browseEndpoint\":{"
+				   "\"browseId\":\"VLPLsaved\",\"pageType\":\"MUSIC_PAGE_TYPE_PLAYLIST\"}},"
+				   "\"menu\":{\"menuRenderer\":{\"items\":[{\"toggleMenuServiceItemRenderer\":{"
+				   "\"isToggled\":true,\"toggledServiceEndpoint\":{\"likeEndpoint\":{"
+				   "\"status\":\"INDIFFERENT\",\"target\":{\"playlistId\":\"PLsaved\"}}}}}]}}}}";
+	assert(ytm_search_playlists("query", 0, &row, 1) == 1);
+	assert(row.can_remove && ytm_album_state(row.id).favorite);
+
+	// Only a matching toggle can override the cached state.
+	browse_reply = "{\"musicResponsiveListItemRenderer\":{\"navigationEndpoint\":{\"browseEndpoint\":{"
+				   "\"browseId\":\"VLPLsaved\",\"pageType\":\"MUSIC_PAGE_TYPE_PLAYLIST\"}},"
+				   "\"menu\":{\"menuRenderer\":{\"items\":[{\"toggleMenuServiceItemRenderer\":{"
+				   "\"isToggled\":true,\"toggledServiceEndpoint\":{\"likeEndpoint\":{"
+				   "\"status\":\"INDIFFERENT\",\"target\":{\"playlistId\":\"PLother\"}}}}},"
+				   "{\"toggleMenuServiceItemRenderer\":{\"isToggled\":false,\"defaultServiceEndpoint\":{"
+				   "\"likeEndpoint\":{\"status\":\"LIKE\",\"target\":{\"playlistId\":\"PLsaved\"}}}}}]}}}}";
+	assert(ytm_search_playlists("query", 0, &row, 1) == 1);
+	assert(!row.can_remove && !ytm_album_state(row.id).favorite);
+
+	browse_reply = "{\"musicResponsiveListItemRenderer\":{\"navigationEndpoint\":{\"browseEndpoint\":{"
+				   "\"browseId\":\"VLPL012345678901234567890123456789012345678901234567890123456789\","
+				   "\"pageType\":\"MUSIC_PAGE_TYPE_PLAYLIST\"}}}}";
+	assert(ytm_search_playlists("query", 0, &row, 1) == 0);
+
+	int before = writes;
+	assert(!ytm_favorite_add_album("VL"));
+	assert(!ytm_favorite_add_album("VLMPREb_wrong"));
+	assert(!ytm_favorite_add_album("VLPL/bad"));
+	assert(!ytm_favorite_add_album("RDAMradio"));
+	assert(writes == before);
+}
+
 int main(void) {
 	char dir[] = "build_tests/ytm-album-XXXXXX", path[128];
 	assert(mkdtemp(dir));
@@ -136,12 +193,16 @@ int main(void) {
 	assert(!strcmp(ytm_last_error(), "ytm_playlist_without_id"));
 	assert(writes == before && !ytm_album_state("MPREb_missing").favorite);
 
+	test_playlist_search();
+	before = writes;
+	int reads = browses;
 	ytm_logout();
+	assert(!ytm_album_state("VLPLsaved").playlist_id[0]);
 	assert(!ytm_album_state("MPREb_second").favorite);
 	assert(!ytm_album_state("MPREb_second").playlist_id[0]);
 	assert(!ytm_favorite_add_album("MPREb_first"));
 	assert(!strcmp(ytm_last_error(), "ytm_not_signed_in"));
-	assert(browses == 6 && writes == before);
+	assert(browses == reads && writes == before);
 	assert(!unlink(path));
 	assert(!rmdir(dir));
 	puts("test_ytm_album: ok");

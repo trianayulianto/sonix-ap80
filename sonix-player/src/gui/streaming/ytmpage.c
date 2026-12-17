@@ -208,7 +208,7 @@ static void list_nav_drop(void);
 // ---------------------------------------------------------------------------
 // the per-row menu
 //
-// A track or album can be added or removed without leaving the results.
+// Tracks, albums and playlists can be favourited without leaving the results.
 // Removing a favourite and deleting a playlist both ask for confirmation.
 // ---------------------------------------------------------------------------
 
@@ -225,10 +225,18 @@ typedef enum {
 	ROW_MENU_NONE = 0,
 	ROW_MENU_TRACK_ADD,	   // "add to favourites" on a track
 	ROW_MENU_TRACK_REMOVE, // "remove from favourites" on a track
-	ROW_MENU_ALBUM_ADD,
+	ROW_MENU_LIBRARY_ADD,
 	ROW_MENU_LIBRARY_REMOVE,
 	ROW_MENU_PLAYLIST_DELETE,
 } row_menu_t;
+
+// YTM stores both kinds of favourite as a like on a playlist.
+static const char *library_id(job_kind_t kind, int index) {
+	if (kind == JOB_SEARCH_PLAYLISTS || kind == JOB_USER_PLAYLISTS) {
+		return result_playlists[index].id;
+	}
+	return kind == JOB_FAV_ALBUMS ? result_albums[index].remove_id : result_albums[index].id_text;
+}
 
 static row_menu_t row_menu_kind(job_kind_t kind, int index) {
 	switch (kind) {
@@ -238,10 +246,15 @@ static row_menu_t row_menu_kind(job_kind_t kind, int index) {
 		return ROW_MENU_TRACK_ADD;
 	case JOB_FAV_TRACKS:
 		return ROW_MENU_TRACK_REMOVE;
+	case JOB_SEARCH_PLAYLISTS:
+		if (result_playlists[index].can_delete || !ytm_playlist_browse_valid(result_playlists[index].id)) {
+			return ROW_MENU_NONE;
+		}
+		// fall through
 	case JOB_SEARCH_ALBUMS:
 	case JOB_ARTIST_ALBUMS:
 	case JOB_FEATURED:
-		return ytm_album_state(result_albums[index].id_text).favorite ? ROW_MENU_LIBRARY_REMOVE : ROW_MENU_ALBUM_ADD;
+		return ytm_album_state(library_id(kind, index)).favorite ? ROW_MENU_LIBRARY_REMOVE : ROW_MENU_LIBRARY_ADD;
 	case JOB_FAV_ALBUMS:
 		return result_albums[index].remove_id[0] ? ROW_MENU_LIBRARY_REMOVE : ROW_MENU_NONE;
 	case JOB_USER_PLAYLISTS:
@@ -321,12 +334,13 @@ static void do_track_remove(void *user) {
 	ytmsync_favorite_toggle(result_tracks[menu_index].id, false, row_sync_done, (void *)(intptr_t)1);
 }
 
-static void do_album_add(void *user) {
+static void do_library_add(void *user) {
 	(void)user;
-	if (menu_index < 0 || menu_index >= result_count) {
+	if (menu_index < 0 || menu_index >= result_count ||
+		row_menu_kind(list_kind, menu_index) != ROW_MENU_LIBRARY_ADD) {
 		return;
 	}
-	ytmsync_album_favorite(result_albums[menu_index].id_text, true, row_added_done, NULL);
+	ytmsync_album_favorite(library_id(list_kind, menu_index), true, row_added_done, NULL);
 }
 
 static void do_library_remove(void *user) {
@@ -335,15 +349,7 @@ static void do_library_remove(void *user) {
 		row_menu_kind(list_kind, menu_index) != ROW_MENU_LIBRARY_REMOVE) {
 		return;
 	}
-	// YTM stores both kinds of favourite as a like on a playlist.
-	const char *id;
-	if (list_kind == JOB_USER_PLAYLISTS) {
-		id = result_playlists[menu_index].id;
-	} else {
-		const ytm_album_t *album = &result_albums[menu_index];
-		id = list_kind == JOB_FAV_ALBUMS ? album->remove_id : album->id_text;
-	}
-	ytmsync_album_favorite(id, false, row_sync_done, (void *)(intptr_t)1);
+	ytmsync_album_favorite(library_id(list_kind, menu_index), false, row_sync_done, (void *)(intptr_t)1);
 }
 
 static void do_playlist_delete(void *user) {
@@ -373,7 +379,7 @@ static void ask_library_remove(void *user) {
 	if (menu_index < 0 || menu_index >= result_count) {
 		return;
 	}
-	if (list_kind == JOB_USER_PLAYLISTS) {
+	if (list_kind == JOB_USER_PLAYLISTS || list_kind == JOB_SEARCH_PLAYLISTS) {
 		confirm_show("remove_from_favourites_2", result_playlists[menu_index].name, "remove", do_library_remove, NULL);
 		return;
 	}
@@ -443,9 +449,9 @@ static void row_menu_cb(lv_event_t *e) {
 		items[count].action = ask_track_remove;
 		count++;
 		break;
-	case ROW_MENU_ALBUM_ADD:
+	case ROW_MENU_LIBRARY_ADD:
 		items[count].label = "medialist_add_to_favourites";
-		items[count].action = do_album_add;
+		items[count].action = do_library_add;
 		count++;
 		break;
 	case ROW_MENU_LIBRARY_REMOVE:

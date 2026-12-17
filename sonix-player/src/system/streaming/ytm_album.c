@@ -47,14 +47,43 @@ void ytm_album_changed(const char *playlist_id, bool favorite) {
 	pthread_mutex_unlock(&lock);
 }
 
-// A saved mix may be removed, but only an album's own audio playlist can
-// be learned from a card or header. A radio mix can appear right beside it.
+// A playlist can be liked directly. An album must use its own audio
+// playlist, never a radio mix that appears beside it on the same card.
 bool ytm_playlist_id_valid(const char *id, bool audio_only) {
 	size_t len = strspn(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
 	if (!len || len >= YTM_ID_MAX || id[len] || !strncmp(id, "MPRE", 4)) {
 		return false;
 	}
 	return !audio_only || (len > 8 && !strncmp(id, "OLAK5uy_", 8));
+}
+
+bool ytm_playlist_browse_valid(const char *browse_id) {
+	return !strncmp(browse_id, "VL", 2) && strlen(browse_id) < YTM_ID_MAX &&
+		   ytm_playlist_id_valid(browse_id + 2, false);
+}
+
+static void remember(const char *browse_id, const char *playlist, int favorite) {
+	pthread_mutex_lock(&lock);
+	ytm_album_state_t *state = lookup_locked(browse_id);
+	if (!state) {
+		strcpy(albums[next_slot].browse_id, browse_id);
+		state = &albums[next_slot].state;
+		next_slot = (next_slot + 1) % ALBUM_SLOTS;
+	}
+	if (strcmp(state->playlist_id, playlist)) {
+		state->favorite = false;
+	}
+	strcpy(state->playlist_id, playlist);
+	if (favorite >= 0) {
+		state->favorite = favorite;
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+void ytm_playlist_observe(const char *browse_id, bool favorite) {
+	if (ytm_playlist_browse_valid(browse_id)) {
+		remember(browse_id, browse_id + 2, favorite);
+	}
 }
 
 static bool audio_id(const json_doc_t *doc, int token, char *out) {
@@ -105,23 +134,7 @@ void ytm_album_observe(const char *browse_id, const json_doc_t *doc, int node) {
 			audio_id(doc, json_path(doc, i, "watchPlaylistEndpoint.playlistId"), playlist);
 		}
 	}
-	if (!playlist[0]) {
-		return;
+	if (playlist[0]) {
+		remember(browse_id, playlist, favorite);
 	}
-
-	pthread_mutex_lock(&lock);
-	ytm_album_state_t *state = lookup_locked(browse_id);
-	if (!state) {
-		strcpy(albums[next_slot].browse_id, browse_id);
-		state = &albums[next_slot].state;
-		next_slot = (next_slot + 1) % ALBUM_SLOTS;
-	}
-	if (strcmp(state->playlist_id, playlist)) {
-		state->favorite = false;
-	}
-	strcpy(state->playlist_id, playlist);
-	if (favorite >= 0) {
-		state->favorite = favorite;
-	}
-	pthread_mutex_unlock(&lock);
 }

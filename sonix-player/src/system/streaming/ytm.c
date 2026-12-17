@@ -721,7 +721,11 @@ static bool browse_target(const json_doc_t *doc, int tok, char *page_type, size_
 	if (be < 0) {
 		return false;
 	}
-	json_obj_str(doc, be, "browseId", browse_id, id_size);
+	// A truncated browse id must never become a Library write target.
+	int id = json_get(doc, be, "browseId");
+	if (!json_str(doc, id, browse_id, id_size) || !key_is(doc, id, browse_id)) {
+		return false;
+	}
 	find_str(doc, be, "pageType", page_type, pt_size);
 	return browse_id[0] != '\0';
 }
@@ -924,20 +928,20 @@ typedef struct {
 
 static const char *bare_playlist(const char *id) { return strncmp(id, "VL", 2) == 0 ? id + 2 : id; }
 
-// Both saved mixes and albums expose an active Library toggle. Other toggles
-// on the same card (e.g. recommendations) are unrelated to removing the item.
-static int library_remove_id(const json_doc_t *doc, int menu) {
+// Only the Library toggle for this playlist, not a recommendation on the same card.
+static int library_toggle_id(const json_doc_t *doc, int menu, bool active, const char *playlist_id) {
 	int items = json_path(doc, menu, "menuRenderer.items");
 	for (int i = 0; i < json_len(doc, items); i++) {
 		int toggle = json_get(doc, json_at(doc, items, i), "toggleMenuServiceItemRenderer");
-		if (!json_obj_bool(doc, toggle, "isToggled", false)) {
+		if (toggle < 0 || json_obj_bool(doc, toggle, "isToggled", false) != active) {
 			continue;
 		}
-		int like = json_path(doc, toggle, "toggledServiceEndpoint.likeEndpoint");
+		const char *endpoint = active ? "toggledServiceEndpoint.likeEndpoint" : "defaultServiceEndpoint.likeEndpoint";
+		int like = json_path(doc, toggle, endpoint);
 		int status = json_get(doc, like, "status");
 		int id = json_path(doc, like, "target.playlistId");
-		if (status >= 0 && key_is(doc, status, "INDIFFERENT") && id >= 0 &&
-			doc->toks[id].end - doc->toks[id].start < YTM_ID_MAX) {
+		if (status >= 0 && key_is(doc, status, active ? "INDIFFERENT" : "LIKE") && id >= 0 &&
+			doc->toks[id].end - doc->toks[id].start < YTM_ID_MAX && (!playlist_id || key_is(doc, id, playlist_id))) {
 			return id;
 		}
 	}
@@ -960,7 +964,7 @@ static bool album_from_item(const json_doc_t *doc, int item, void *user) {
 	snprintf(a->id_text, sizeof(a->id_text), "%s", bid);
 	a->id = ytm_id_for(bid);
 	ytm_album_observe(bid, doc, item);
-	int remove = library_remove_id(doc, json_get(doc, item, "menu"));
+	int remove = library_toggle_id(doc, json_get(doc, item, "menu"), true, NULL);
 	json_str(doc, remove, a->remove_id, sizeof(a->remove_id));
 
 	int title = json_get(doc, item, "title");
@@ -1136,8 +1140,11 @@ static bool playlist_from_item(const json_doc_t *doc, int item, void *user) {
 		int del = find_in(doc, menu, menu, "deletePlaylistEndpoint");
 		int target = json_get(doc, del, "playlistId");
 		p->can_delete = id[0] && target >= 0 && key_is(doc, target, id);
-		int remove = library_remove_id(doc, menu);
-		p->can_remove = id[0] && remove >= 0 && key_is(doc, remove, id);
+		p->can_remove = id[0] && library_toggle_id(doc, menu, true, id) >= 0;
+		// A missing toggle says nothing about a previously saved playlist.
+		if (p->can_remove || library_toggle_id(doc, menu, false, id) >= 0) {
+			ytm_playlist_observe(bid, p->can_remove);
+		}
 	}
 	int title = json_get(doc, item, "title");
 	if (title >= 0) {
@@ -1850,9 +1857,10 @@ static bool like_playlist(const char *id, bool want) {
 		set_error("%s", tr("ytm_album_without_id"));
 		return false;
 	}
-	// The sync worker can browse just the tapped album for its header, with
-	// no track output. Saved mixes already have a playlist id (prefixed VL).
-	ytm_album_state_t album = ytm_album_state(id);
+	// Playlist rows already have their target. Only an album can need a
+	// separate browse for its audio playlist.
+	bool direct = !strncmp(id, "VL", 2);
+	ytm_album_state_t album = direct ? (ytm_album_state_t){0} : ytm_album_state(id);
 	if (!album.playlist_id[0] && !strncmp(id, "MPRE", 4)) {
 		if (ytm_album_tracks(id, 0, NULL, 0) < 0) {
 			return false;
@@ -1860,7 +1868,7 @@ static bool like_playlist(const char *id, bool want) {
 		album = ytm_album_state(id);
 	}
 	const char *playlist_id = album.playlist_id[0] ? album.playlist_id : bare_playlist(id);
-	if (!ytm_playlist_id_valid(playlist_id, want)) {
+	if (strlen(id) >= YTM_ID_MAX || !ytm_playlist_id_valid(playlist_id, want && !direct)) {
 		set_error("%s", tr("ytm_playlist_without_id"));
 		return false;
 	}
@@ -1868,6 +1876,9 @@ static bool like_playlist(const char *id, bool want) {
 	snprintf(fields, sizeof(fields), "\"target\":{\"playlistId\":\"%s\"}", playlist_id);
 	if (!simple_action(want ? "like/like" : "like/removelike", fields) || need_login()) {
 		return false;
+	}
+	if (direct) {
+		ytm_playlist_observe(id, want);
 	}
 	ytm_album_changed(playlist_id, want);
 	return true;
