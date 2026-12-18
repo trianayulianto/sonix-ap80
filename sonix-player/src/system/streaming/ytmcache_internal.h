@@ -48,6 +48,7 @@ typedef struct {
 
 void ytmcache_set_error(const char *what);
 unsigned ytmcache_current_generation(void);
+void ytmcache_cancel_range(void);
 long ytmcache_prebuffer_target(const download_t *d, int duration_secs);
 bool ytmcache_pump_file(download_t *d, long until, bool *finished);
 

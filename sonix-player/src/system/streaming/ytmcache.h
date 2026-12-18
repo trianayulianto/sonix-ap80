@@ -58,6 +58,9 @@ bool ytmcache_has(long track_id, const char *mime, char *out, size_t size);
 // manifest, and the manifest is only seen at play time.
 bool ytmcache_find(long track_id, char *out, size_t size);
 
+// True only for a YTM cache path whose download is still running or failed.
+bool ytmcache_incomplete(const char *path);
+
 // Starts downloading the track described by `stream` and puts the local path in
 // `out`.
 //

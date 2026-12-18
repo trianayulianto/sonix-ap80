@@ -22,6 +22,9 @@ void player_play_file(const char *filepath);
 // playback).
 void player_refresh_now_playing(void);
 
+// Late artwork for the displayed track must not reset its clocks or slider.
+void player_refresh_cover(const char *path);
+
 // Redraws only the artist line, after "Use track artist" has been switched.
 void player_refresh_artist(void);
 

@@ -4374,6 +4374,12 @@ static void refresh_cover(const char *filepath) {
 	reload_cover_with_fade(filepath);
 }
 
+void player_refresh_cover(const char *path) {
+	if (path && strcmp(path, cover_shown_path) == 0) {
+		refresh_cover(path);
+	}
+}
+
 // The answer to whichever question was asked, picked up on the progress poll.
 static void apply_cover_id_result(void) {
 	if (cover_id_state == COVER_ID_IDLE) {
@@ -4611,7 +4617,6 @@ static void update_qobuz_badge(void);
 // device state and resets the per-track length cache. Used both when the user
 // picks a file and when playback auto-advances to a new track.
 static void refresh_now_playing(void) {
-	current_total_length = 0; // unknown until the playback thread reports it
 	chapter_line_index = -2; // another book may have a chapter of the same number
 
 	// The library lists carry an accent mark on the playing track (and on the
@@ -4622,13 +4627,20 @@ static void refresh_now_playing(void) {
 	trackmenu_notify_now_playing();
 	carousel_refresh_sides();
 
-	// Wind the progress display back to the start straight away, so the bar
-	// never sits at the previous track's position while the new one loads.
-	lv_slider_set_value(progress_slider, 0, LV_ANIM_OFF);
-	set_progress_label(0, 0);
-
 	device_state_t state;
 	device_state_get(&state);
+
+	// YTM already knows the duration from the manifest, even while the
+	// decoder is opening. Don't flash 0:00 until the next progress poll.
+	current_total_length = ytmcache_owns(state.current_file) ? state.progress_total_secs : 0;
+	if (current_total_length > 0) {
+		progress_anchor_secs = state.progress_current_secs;
+		progress_anchor_tick = lv_tick_get();
+		set_progress_label(state.progress_current_secs, current_total_length);
+	} else {
+		lv_slider_set_value(progress_slider, 0, LV_ANIM_OFF);
+		set_progress_label(0, 0);
+	}
 
 	apply_live_mode(state.live);
 	apply_connecting();

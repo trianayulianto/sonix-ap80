@@ -876,13 +876,8 @@ bool ytmpage_prepare_track(const char *path) {
 // player has already checked for one. If it belongs to the playing track the
 // player has to be told, or the grey note stays until the next track.
 static void cover_ready_async(void *user) {
-	char *path = user;
-	device_state_t state;
-	device_state_get(&state);
-	if (path && strcmp(path, state.current_file) == 0) {
-		player_refresh_now_playing();
-	}
-	free(path);
+	player_refresh_cover(user);
+	free(user);
 }
 
 static void play_started_async(void *user) {
@@ -941,8 +936,13 @@ static void pf_wait_idle(void *user) {
 
 static streampage_prefetch_result_t pf_prepare(void *user, long id) {
 	(void)user;
-	(void)id;
+	// The queue may have started playing this id during the idle wait,
+	// before the next watchdog tick can withdraw the request.
 	char path[512];
+	audio_get_current_file(path, sizeof(path));
+	if (ytmcache_track_id(path) == id && audio_get_status() != AUDIO_STATUS_STOPPED) {
+		return STREAMPAGE_PREFETCH_OK;
+	}
 	return prepare_track(&prefetch_track, path, sizeof(path)) ? STREAMPAGE_PREFETCH_OK : STREAMPAGE_PREFETCH_FAILED;
 }
 
@@ -1283,7 +1283,16 @@ static bool qwatch_transfer_on(void *user) {
 
 static bool qwatch_have_tracks(void *user) {
 	(void)user;
-	return queued_count > 0;
+	if (queued_count == 0) {
+		return false;
+	}
+	// A missing cache entry is not a request to restart a loaded track.
+	// Reopening it with "wb" would truncate the decoder's file. Keep the
+	// queue protected but leave the worker idle until completion or an
+	// explicit play/next request, even after a failed download stops.
+	char loaded[512];
+	audio_get_current_file(loaded, sizeof(loaded));
+	return waiting_for_track || !ytmcache_incomplete(loaded);
 }
 
 static void qwatch_set_protected(void *user, const char *const *paths, int count) {

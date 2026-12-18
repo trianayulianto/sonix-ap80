@@ -18,6 +18,7 @@
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
 #include "src/system/core/utils.h"
+#include "src/system/streaming/ytmcache.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -4296,10 +4297,18 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// not downloaded yet -- is truncated in turn.
 			uint64_t declared = decoder_total_pcm_frames(dec);
 			uint64_t reached = (uint64_t)(bytes_played / frame_bytes);
-			bool cut_short = declared > 0 && sample_rate > 0 && reached + (uint64_t)sample_rate < declared;
+			// Growing AAC and Opus can report zero frames for their entire
+			// lifetime. A failed download still ends in a decodable file, not
+			// in a completed song, even if only its last range was lost.
+			bool cut_short = ytmcache_incomplete(filepath) ||
+							 (declared > 0 && sample_rate > 0 && reached + (uint64_t)sample_rate < declared);
 
 			pthread_mutex_lock(&audio_mutex);
-			bool natural_end = audio_command != AUDIO_CMD_STOP && !play_request && !cut_short;
+			if (audio_command != AUDIO_CMD_PLAY || play_request || seek_request) {
+				pthread_mutex_unlock(&audio_mutex);
+				continue;
+			}
+			bool natural_end = !cut_short;
 			audio_command = AUDIO_CMD_STOP;
 			playback_status = AUDIO_STATUS_STOPPED;
 			track_completed = natural_end;
@@ -4318,8 +4327,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			}
 
 			if (cut_short) {
+				double duration = declared ? (double)declared / sample_rate : ytmcache_duration_secs(filepath);
 				fprintf(stderr, "audio[%ld]: '%s' stopped at %.1f s of %.1f: cut short, the queue stays put\n", log_ms(),
-						filepath, (double)reached / sample_rate, (double)declared / sample_rate);
+						filepath, (double)reached / sample_rate, duration);
 			}
 			break;
 		}

@@ -171,6 +171,10 @@ static bool have_file(const char *path, char *out, size_t size) {
 	return streamcache_store_have_file(path, out, size);
 }
 
+bool ytmcache_incomplete(const char *path) {
+	return ytmcache_owns(path) && !have_file(path, NULL, 0);
+}
+
 bool ytmcache_has(long track_id, const char *mime, char *out, size_t size) {
 	char path[512];
 	ytmcache_path(track_id, mime, path, sizeof(path));
@@ -282,7 +286,10 @@ bool ytmcache_downloading_path(char *out, size_t size) { return streamcache_fetc
 void ytmcache_set_network_wanted(bool wanted) { streamcache_fetch_set_network_wanted(&fetch, wanted); }
 bool ytmcache_network_wanted(void) { return streamcache_fetch_network_wanted(&fetch); }
 
-void ytmcache_abandon_all(void) { streamcache_fetch_abandon_all(&fetch); }
+void ytmcache_abandon_all(void) {
+	streamcache_fetch_abandon_all(&fetch);
+	ytmcache_cancel_range();
+}
 
 static unsigned current_generation(void) { return streamcache_fetch_generation(&fetch); }
 
@@ -340,10 +347,13 @@ static void download_end(download_t *d, bool ok) {
 		ok = false;
 	}
 
+	// Publish completion before waking a decoder waiting at EOF. It checks
+	// this exact file, not another cached format of the same track.
+	if (ok && remove(d->marker) != 0) {
+		ok = false;
+	}
 	growfile_finish(d->path, ok);
-
 	if (ok) {
-		remove(d->marker); // complete now
 		printf("ytmcache: %ld complete (%ld KB)\n", d->track_id, d->done / 1024);
 	} else {
 		// The marker is left in place: next time round the track counts as
@@ -431,8 +441,9 @@ static bool open_output(download_t *d) {
 	// orphan marker (which does nothing) is better than an incomplete file
 	// that looks good.
 	FILE *marker = fopen(d->marker, "wb");
-	if (marker) {
-		fclose(marker);
+	if (!marker || fclose(marker) != 0) {
+		ytmcache_set_error(errno == ENOSPC ? tr("card_full") : tr("card_write_failed"));
+		return false;
 	}
 
 	d->f = fopen(d->path, "wb");
@@ -679,6 +690,13 @@ bool ytmcache_start(long track_id, const ytm_stream_t *stream, int duration_secs
 	// done by whoever received a user command -- the page, via
 	// streamturn_abandon_all().
 	streamcache_fetch_acquire();
+
+	// The previous holder may have finished this very file during the wait.
+	if (have_file(path, out, size)) {
+		streamcache_fetch_release_turn();
+		free(d);
+		return true;
+	}
 
 	// The generation is taken AFTER the wait: a value read before it would be
 	// stale by the time the turn arrives, and a track change that happened
