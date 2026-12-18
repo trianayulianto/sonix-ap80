@@ -1,4 +1,5 @@
 #include "albumart.h"
+#include "coverchoice.h"
 
 #include "src/system/library/cue.h"
 #include "src/system/decode/decode.h"
@@ -1197,6 +1198,10 @@ bool albumart_load_candidate(const char *filepath, int index, albumart_t *out) {
 	}
 
 	if (index == 0) {
+		// A cover chosen for the folder outranks the one in the file.
+		if (coverchoice_epoch(filepath)) {
+			return false;
+		}
 		return read_embedded(filepath, out);
 	}
 

@@ -37,6 +37,7 @@
 #include "src/gui/ebook/ebookreader.h"
 #include "src/gui/ebook/ebooksettings.h"
 #include "src/gui/settings/processespage.h"
+#include "src/gui/settings/cardpage.h"
 #include "src/gui/settings/language.h"
 #include "src/gui/library/libraryscan.h"
 #include "src/gui/wireless/dlna.h"
@@ -636,6 +637,7 @@ void gui_init(gui_config_t *cfg) {
 	processespage_screen = lv_obj_create(NULL);
 	systempage_screen = lv_obj_create(NULL);
 	sysinfo_screen = lv_obj_create(NULL);
+	cardpage_screen = lv_obj_create(NULL);
 	libraryscan_screen = lv_obj_create(NULL);
 	musicsettings_screen = lv_obj_create(NULL);
 	powersettings_screen = lv_obj_create(NULL);
@@ -753,6 +755,7 @@ void gui_init(gui_config_t *cfg) {
 	settings_init(cfg); labels_settle();
 	devoptions_init(cfg); labels_settle();
 	processespage_init(cfg); labels_settle(); // the processes page the devoptions entry opens
+	cardpage_init(cfg); labels_settle(); // before the system page: its row carries the screen
 	// after devoptions: the system entry opens the page that can unlock it
 	systempage_init(cfg); labels_settle();
 	bootlogopage_init(cfg); labels_settle(); // before appearance: its row carries the screen
@@ -803,7 +806,7 @@ void gui_init(gui_config_t *cfg) {
 	// menu.
 	lv_obj_t *const back_swipe_screens[] = {
 		main_menu_screen, music_screen,			browser_screen,	  settings_screen,
-		devoptions_screen, processespage_screen, musicsettings_screen, powersettings_screen, appearance_screen,
+		devoptions_screen, processespage_screen, cardpage_screen, musicsettings_screen, powersettings_screen, appearance_screen,
 		playerstylepage_screen, menustylepage_screen,
 		language_screen,
 		medialist_screen,  medialist_tracks_screen, medialist_albums_screen, audiobooks_screen, audiobooksettings_screen,

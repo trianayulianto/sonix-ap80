@@ -6,7 +6,7 @@
 
 #include "lvgl/lvgl.h"
 
-// The lyrics LRCLIB found for a track, to pick one from: a list of the records,
+// The lyrics found online for a track, to pick one from: a list of the records,
 // likeliest first, each with its title, artist, album, length and whether it is
 // timed. Tapping one shows its words in full, with Apply to save them beside
 // the track; back from there returns to the list, and back from the list to the
@@ -17,7 +17,9 @@ extern lv_obj_t *lyricsearch_screen;
 void lyricsearch_init(gui_config_t *cfg);
 
 // Opens the list for the file at `path`, over the player. Takes the records,
-// which are freed when the page is left.
-void lyricsearch_open(const char *path, lrclib_record_t *records, int count);
+// which are freed when the page is left. On top is "Search another way", with
+// `title` and `artist` ready to change; with no records the page opens on it.
+void lyricsearch_open(const char *path, const char *title, const char *artist, const char *album, int duration_secs,
+					  lrclib_record_t *records, int count);
 
 #endif /* LYRICSEARCH_H */

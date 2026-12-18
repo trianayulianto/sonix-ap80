@@ -23,6 +23,7 @@
 #include "src/system/device/power.h"
 #include "src/system/device/sonixpkg.h"
 #include "src/system/device/sysinfo.h"
+#include "src/gui/settings/cardpage.h"
 #include "src/system/device/usb.h"
 #include "src/system/device/system.h"
 
@@ -376,6 +377,7 @@ void systempage_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(systempage_screen, cfg, "system");
 
 	settingsrow_add(container, "system_about", NULL, switch_screen_cb, sysinfo_screen);
+	settingsrow_add(container, "cardpage_title", NULL, switch_screen_cb, cardpage_screen);
 	// Actions, not pages: settingsrow_action leaves off the chevron.
 	if (sonixpkg_active()) {
 		// Beside the stock firmware this updates Sonix on the card, never the

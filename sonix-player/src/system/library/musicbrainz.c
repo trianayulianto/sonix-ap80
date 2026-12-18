@@ -18,6 +18,11 @@
 #endif
 #define MB_AGENT "User-Agent: Sonix/" SONIXPKG_VERSION " ( https://github.com/Fos4ity/sonix-ap80 )\r\n" \
 				 "Accept: application/json\r\n"
+#ifndef COVERART_API
+#define COVERART_API "https://coverartarchive.org"
+#endif
+#define CA_AGENT "User-Agent: Sonix/" SONIXPKG_VERSION " ( https://github.com/Fos4ity/sonix-ap80 )\r\n"
+#define CA_MAX_BYTES (4 * 1024 * 1024)
 #define MB_TIMEOUT_SECS 20
 #define MB_ATTEMPTS 3
 // A release of a box set runs to a few hundred kilobytes.
@@ -321,4 +326,38 @@ void musicbrainz_release_free(mb_release_full_t *release) {
 	}
 	free(release->tracks);
 	memset(release, 0, sizeof(*release));
+}
+
+// The Cover Art Archive keeps the pictures of MusicBrainz releases; the front
+// one comes in a few sizes, and the archive answers with a redirect to where
+// the file is. No pacing: the one-a-second rule is MusicBrainz's own.
+mb_result_t musicbrainz_cover(const char *id, int size, char **jpeg, size_t *len) {
+	*jpeg = NULL;
+	*len = 0;
+	if (!id || !id[0]) {
+		return MB_NO_TAGS;
+	}
+	int px = size >= 1200 ? 1200 : size >= 500 ? 500 : 250;
+	char url[256];
+	snprintf(url, sizeof(url), COVERART_API "/release/%s/front-%d", id, px);
+	for (int attempt = 1; attempt <= 2; attempt++) {
+		int status = 0;
+		if (http_get_ex(url, CA_AGENT, false, jpeg, len, CA_MAX_BYTES, MB_TIMEOUT_SECS, &status)) {
+			if (*len < 4) {
+				free(*jpeg);
+				*jpeg = NULL;
+				*len = 0;
+				return MB_NOT_FOUND;
+			}
+			return MB_OK;
+		}
+		if (status == 404) {
+			return MB_NOT_FOUND; // the release has no front picture
+		}
+		if (status > 0 && status < 500) {
+			break;
+		}
+		sleep((unsigned)attempt);
+	}
+	return MB_NETWORK;
 }

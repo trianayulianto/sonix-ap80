@@ -36,7 +36,9 @@
 #define YTM_TIMEOUT_SECS 20
 #define YTM_BODY_LIMIT (6 * 1024 * 1024) // a search answer is a few hundred KB
 
+#ifndef YTM_MUSIC_API
 #define YTM_MUSIC_API "https://music.youtube.com/youtubei/v1/"
+#endif
 #define YTM_PLAYER_API "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
 #define YTM_OAUTH_DEVICE "https://oauth2.googleapis.com/device/code"
 #define YTM_OAUTH_TOKEN "https://oauth2.googleapis.com/token"
@@ -1888,4 +1890,104 @@ bool ytm_playlist_add_track(const char *playlist_id, long track_id) {
 			 "\"playlistId\":\"%s\",\"actions\":[{\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":\"%s\"}]",
 			 bare_playlist(playlist_id), vid);
 	return simple_action("browse/edit_playlist", fields);
+}
+
+// ---------------------------------------------------------------------------
+// lyrics
+// ---------------------------------------------------------------------------
+
+// The lyrics page of a song is a browse id ("MPLYt...") on the "Lyrics" tab
+// that the watch page ("next") lists beside "Up next".
+static bool lyrics_browse_id(const json_doc_t *doc, char *out, size_t size) {
+	for (int i = 0; i < doc->count; i++) {
+		if (!is_key(doc, i) || !key_is(doc, i, "browseId") || i + 1 >= doc->count) {
+			continue;
+		}
+		if (json_str(doc, i + 1, out, size) && strncmp(out, "MPLYt", 5) == 0) {
+			return true;
+		}
+	}
+	out[0] = '\0';
+	return false;
+}
+
+// Every run of a {"runs":[...]} joined, without a size limit per run: the
+// words of a whole song are one run.
+static char *runs_text(const json_doc_t *doc, int obj) {
+	int runs = json_get(doc, obj, "runs");
+	int n = json_len(doc, runs);
+	size_t total = 1;
+	for (int i = 0; i < n; i++) {
+		int t = json_get(doc, json_at(doc, runs, i), "text");
+		if (t >= 0) {
+			total += (size_t)(doc->toks[t].end - doc->toks[t].start) + 1;
+		}
+	}
+	char *out = n > 0 ? malloc(total) : NULL;
+	if (!out) {
+		return NULL;
+	}
+	size_t used = 0;
+	out[0] = '\0';
+	for (int i = 0; i < n; i++) {
+		int t = json_get(doc, json_at(doc, runs, i), "text");
+		if (t >= 0 && json_str(doc, t, out + used, total - used)) {
+			used += strlen(out + used);
+		}
+	}
+	return out;
+}
+
+char *ytm_lyrics(const char *video_id, char *source, size_t source_size) {
+	clear_error();
+	if (source && source_size) {
+		source[0] = '\0';
+	}
+	if (!video_id || !video_id[0]) {
+		return NULL;
+	}
+	char fields[256], escaped[128];
+	json_escape(video_id, escaped, sizeof(escaped));
+	snprintf(fields, sizeof(fields), "\"videoId\":\"%s\"", escaped);
+
+	char *text;
+	json_doc_t doc;
+	if (!music_call("next", NULL, fields, &text, &doc)) {
+		return NULL;
+	}
+	char browse_id[160];
+	bool has = lyrics_browse_id(&doc, browse_id, sizeof(browse_id));
+	json_free(&doc);
+	free(text);
+	if (!has) {
+		return NULL;
+	}
+
+	json_escape(browse_id, escaped, sizeof(escaped));
+	snprintf(fields, sizeof(fields), "\"browseId\":\"%s\"", escaped);
+	if (!music_call("browse", NULL, fields, &text, &doc)) {
+		return NULL;
+	}
+	char *words = NULL;
+	for (int i = 0; i < doc.count && !words; i++) {
+		if (!is_key(&doc, i) || !key_is(&doc, i, "musicDescriptionShelfRenderer") || i + 1 >= doc.count) {
+			continue;
+		}
+		int shelf = i + 1;
+		int desc = json_get(&doc, shelf, "description");
+		if (desc >= 0) {
+			words = runs_text(&doc, desc);
+		}
+		int footer = json_get(&doc, shelf, "footer");
+		if (words && footer >= 0 && source && source_size) {
+			text_of(&doc, footer, source, source_size);
+		}
+	}
+	json_free(&doc);
+	free(text);
+	if (words && !words[0]) {
+		free(words);
+		words = NULL;
+	}
+	return words;
 }

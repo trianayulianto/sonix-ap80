@@ -14,6 +14,7 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Tidal and Qobuz** read the app keys from the original HiBy player on your own device; a subscription is still needed.
 - **Not yet confirmed on the AP80 Pro Max**: Bluetooth receiver mode, the SD card showing up on a computer over USB while Sonix runs, and the battery screen when the player is switched off. They are in the program, but have not been checked on this player yet. Reports are welcome.
 - **Only in this port**: YouTube Music, Navidrome / Subsonic, Audiobookshelf, Rockbox DSP effects, PEQdB targets for AutoEq, skins, fonts, icon packs and more. See the [README](README.md).
+- **Also only in this port** (since 2.1.2): SD card check, level meter, cover search, more lyrics sources and the power-off timer, described below.
 - **Also only in this port** (since 2.1): listening statistics, Discover, star ratings with a Top rated playlist, the Cover player layout, and audiobooks from any album folder. They are described in the sections below.
 
 ---
@@ -42,7 +43,7 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Sorting works with every alphabet**, ignores upper and lower case and accents, and skips words like "The" at the start (you can turn that off).
 - **Albums with the same name stay apart** when they belong to different artists or folders.
 - **Multi-disc albums are one album** - names like "Album (CD1)" and "Album (CD2)", or CD01 / CD02 folders, are shown as one album with a heading for each disc.
-- **Find tags online** - look up an album on MusicBrainz from its page or a track's menu and fix wrong or missing titles. The fixes are kept in Sonix's library (`sonix/tag_fixes.txt`); your music files are never changed, and *Original tags* undoes them.
+- **Find tags online** - look up an album on MusicBrainz from its page or a track's menu and fix wrong or missing titles. The fixes are kept in Sonix's library (`sonix/tag_fixes.txt`); your music files are never changed, and *Original tags* undoes them. *(this port, since 2.1.2)* The same search shows the album cover from the Cover Art Archive; *Apply* takes tags and cover, *Cover only* just the cover. The cover is saved as `cover.jpg` in the album folder (an old `cover.jpg` is kept as `cover.old.jpg`).
 - **Filter field** in the album and artist lists: type a few letters to keep only the matching rows.
 - **Natural sort** - "Track 2" comes before "Track 10".
 - **Split artists and genres** - a track with "A & B" or "A feat. B" shows up under both names. You choose the symbols that split them, and you can add names that must never be split.
@@ -57,7 +58,7 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Go to current track** - the lists open on what is playing.
 - **Favourites** and **Most played** - the player counts how many times you listen to every track.
 - **Star ratings** *(this port)* - rate a track from 1 to 5 stars from its menu. *Top rated* in Playlists lists the tracks with 4 or 5 stars, *All tracks* can be sorted by rating, and *Music > Library > Show ratings* puts the stars in the lists.
-- **Listening statistics** *(this port)* - the *Statistics* tile on the Music page shows listening time and plays per week, month, year and all time, a chart by day, a calendar of the year, and top artists, albums and tracks. It is all counted on the player.
+- **Listening statistics** *(this port)* - the *Statistics* tile on the Music page shows listening time and plays per week, month, year and all time, a chart by day, a calendar of the year, and top artists, albums, tracks and genres. It is all counted on the player.
 - **Selection** - long press a track, album or artist to select more, then add them all to the queue, to the favourites or to a playlist, or remove them from a playlist.
 - **Delete tracks** from the card, after asking (turn it on in the settings first).
 - **Playlists** - create, rename, reorder and delete. You can back them up to the card as `.m3u` files that other players can read, and import `.m3u` playlists back, even when some files were moved.
@@ -87,12 +88,14 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Cover Flow** - swipe up from the bottom edge of the Music page to flip through your albums.
 - **Queue**, **Details** (format, bitrate, size, ReplayGain and more) and **Show album** from the menu.
 - **Chapters** and **speed** when an audiobook or a podcast is playing.
+- *(this port)* **Level meter** - bars, two dials or a 10-band spectrum under the cover. *Settings > Music > Player style > Level meter.*
 
 ## Lyrics
 
 - Swipe on the cover to show the lyrics. Synced lyrics follow the song line by line, and the screen stays on while you read them.
 - Lyrics are read from a `.lrc` or `.txt` file with the same name as the track, or from the tags of the file.
 - **Download from LRCLIB** - when a track has no lyrics, the player can look for them online and you pick the one you want (synced or text only). If Wi-Fi is off, it asks to turn it on and starts the search by itself.
+- *(this port)* The search also asks NetEase Cloud Music and YouTube Music, and shows where each result comes from. If nothing is found you can change the title and artist and search again.
 
 ## Sound
 
@@ -187,14 +190,14 @@ This is everything Sonix Player can do today. The list comes from the original S
 ## Wireless
 
 - **Wi-Fi** - see the networks around you, connect, forget, and see the details of the one you are on. A network that does not broadcast its name is joined by typing the name and the password on the same page.
-- **Bluetooth headphones and speakers** - pair, connect and forget. The best codec your device supports is chosen by itself, and you can see the list. The volume can be synced with the headphones, and you can rename your paired devices.
+- **Bluetooth headphones and speakers** - pair, connect and forget. *(this port)* A paired car system is reconnected by itself, a stalled Bluetooth stream is restarted, and quick track changes no longer skip or cut the start of a song. The best codec your device supports is chosen by itself, and you can see the list. The volume can be synced with the headphones, and you can rename your paired devices.
 - **AirPods** - battery for each earbud and the case, and noise control (off, noise cancellation, transparency, adaptive). You choose which modes the stem switches between.
 - **Bluetooth receiver** - a phone or a computer connects to the player and plays through it, like a speaker. The codec and the quality of what comes in are shown.
 - **AirPlay** - play from an iPhone, iPad or Mac on the player.
 - **DLNA** - send music to the player from an app on your phone (needs a microSD card).
 - **Wi-Fi transfer** - open `sonix-transfer.local` (or the address on screen) in a browser on the same Wi-Fi to upload files and folders, download, rename, move and delete, and see hidden files. Music stops while it is on.
 - **SonixLink** - control the player from the SonixLink app on your phone, over Wi-Fi or Bluetooth: browse the library, the queue and the favourites, with covers.
-- **USB storage** - with the player on, connect it to a computer or a phone with the cable and the microSD shows up as a drive. With Detect changes on, the library picks up the new music when you unplug it.
+- **USB storage** - with the player on, connect it to a computer or a phone with the cable and the microSD shows up as a drive. With Detect changes on, the library picks up the new music when you unplug it. *(this port)* On the AP80 Pro Max the player asks first, each time you plug in, because Sonix runs from the card.
 
 ## Control centre and status bar
 
@@ -230,6 +233,7 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Charge limit** - stop charging before 100% to make the battery last longer: at 80% on the R1, at about 85% on the AP80 Pro Max, or anywhere from 80% to 100% on the R3 Pro II. On the R1 and the AP80 Pro Max you can also limit the charging current to 500 mA.
 - **Low battery** - a warning at 5%, and at 1% the player turns itself off with a 10 second countdown, also in standby.
 - **LED** - on or off, and off in standby.
+- *(this port)* **Power-off timer** - switch the player off after 15 minutes to 3 hours, even while music plays. *Settings > Power > Power-off timer.* Auto power-off when idle also has its own control-centre button.
 - **Power menu** - slide to power off or restart.
 
 ## System
@@ -238,5 +242,6 @@ This is everything Sonix Player can do today. The list comes from the original S
 - **Languages** - English, Italiano, Deutsch, Español, Français, Nederlands, Norsk, Polski, Português BR, Čeština, Russian, Українська, Chinese and Japanese. Titles in Korean, Thai and Arabic are shown too.
 - **Firmware update** - over the internet with the full list of changes, or from a `.upt` file on the card. On the AP80 Pro Max this is **Update Sonix** instead: it updates Sonix from this repository's releases and leaves HiBy OS alone.
 - **About** - device, serial number, card space and version.
+- *(this port)* **SD card** - used and free space, file system and whether the card was removed safely. *Check card* finds space lost after a power cut and frees it; music stops for the minute it takes. Deeper damage has to be fixed on a computer. *Settings > System > SD card.*
 - **Factory reset** - settings, Wi-Fi networks and Bluetooth devices are erased. The music on the card is not touched.
 - **Developer options** - tap "Build number" five times in About: ADB, log to the microSD, database log, Bluetooth log, and running processes and memory.

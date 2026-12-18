@@ -325,4 +325,10 @@ bool ytm_playlist_delete(const char *playlist_id);
 bool ytm_playlist_create(const char *name, char *out_id, size_t out_size);
 bool ytm_playlist_add_track(const char *playlist_id, long track_id);
 
+// The words of a song as YouTube Music shows them on its Lyrics tab, plain
+// text without times; NULL when it has none. `video_id` is the song's key (see
+// ytm_key_for()). `source`, when given, gets the credit line under them
+// ("Source: LyricFind"). Blocks on the network; free the result.
+char *ytm_lyrics(const char *video_id, char *source, size_t source_size);
+
 #endif /* YTM_H */

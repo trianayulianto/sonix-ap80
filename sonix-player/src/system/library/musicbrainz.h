@@ -2,6 +2,7 @@
 #define MUSICBRAINZ_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 // Album tags from MusicBrainz (musicbrainz.org), the free music database: a
 // search for the releases that match an album's name and artist, and one
@@ -55,5 +56,10 @@ mb_result_t musicbrainz_search(const char *album, const char *artist, int local_
 mb_result_t musicbrainz_release(const char *id, mb_release_full_t *out);
 
 void musicbrainz_release_free(mb_release_full_t *release);
+
+// The front cover of release `id` from the Cover Art Archive, as JPEG bytes,
+// `size` pixels across (250, 500 or 1200, the nearest at or below). MB_NOT_FOUND
+// when the release has no picture there. Free *jpeg with free().
+mb_result_t musicbrainz_cover(const char *id, int size, char **jpeg, size_t *len);
 
 #endif /* MUSICBRAINZ_H */

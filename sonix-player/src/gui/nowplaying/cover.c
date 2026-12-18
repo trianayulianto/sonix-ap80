@@ -1,4 +1,5 @@
 #include "cover.h"
+#include "src/system/library/coverchoice.h"
 
 #include <dirent.h>
 #include <pthread.h>
@@ -2041,6 +2042,13 @@ static uint64_t thumb_hash(const char *path, int box, bool is_dir) {
 	} else {
 		snprintf(material, sizeof(material), "%s|%d|%c|?%s", path, box, is_dir ? 'd' : 'f', epoch);
 	}
+	// A cover chosen for the track's folder is a new picture for it, though
+	// the file is the same.
+	long chosen = is_dir ? 0 : coverchoice_epoch(path);
+	if (chosen) {
+		size_t used = strlen(material);
+		snprintf(material + used, sizeof(material) - used, "|c%ld", chosen);
+	}
 
 	for (const char *p = material; *p; p++) {
 		h ^= (uint8_t)*p;
@@ -2470,6 +2478,11 @@ static bool player_id_key(const char *path, char *out, size_t out_size) {
 	}
 	char material[700];
 	snprintf(material, sizeof(material), "pid|%s|%lld|%lld", path, (long long)st.st_mtime, (long long)st.st_size);
+	long chosen = coverchoice_epoch(path);
+	if (chosen) {
+		size_t used = strlen(material);
+		snprintf(material + used, sizeof(material) - used, "|c%ld", chosen);
+	}
 	snprintf(out, out_size, "%016llx", (unsigned long long)fnv1a(material));
 	return true;
 }

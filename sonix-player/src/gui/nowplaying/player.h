@@ -103,6 +103,9 @@ bool player_show_format_get(void);
 void player_show_format_set(bool show);
 
 bool player_show_queue_pos_get(void);
+// The level meter over the sleeve: 0 off, 1 bars, 2 dials, 3 spectrum.
+int player_vu_mode(void);
+void player_vu_mode_set(int mode);
 void player_show_queue_pos_set(bool show);
 
 typedef enum {

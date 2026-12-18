@@ -539,6 +539,32 @@ void power_set_auto_off(bool enabled, uint32_t minutes) {
 	g_auto_off_ms = minutes * 60u * 1000u;
 }
 
+bool power_auto_off_enabled(void) { return g_auto_off_enabled; }
+
+// The power-off timer: a fixed time from when it was set, playing or not.
+// CLOCK_BOOTTIME, so a suspend in between still counts; 0 when not set.
+static uint32_t g_off_timer_at;
+
+void power_off_timer_start(uint32_t minutes) {
+	if (minutes == 0) {
+		g_off_timer_at = 0;
+		return;
+	}
+	g_off_timer_at = boottime_ms() + minutes * 60u * 1000u;
+	if (g_off_timer_at == 0) {
+		g_off_timer_at = 1;
+	}
+	printf("power: power-off timer set for %u minutes\n", minutes);
+}
+
+uint32_t power_off_timer_remaining_s(void) {
+	if (!g_off_timer_at) {
+		return 0;
+	}
+	int32_t left = (int32_t)(g_off_timer_at - boottime_ms());
+	return left > 0 ? (uint32_t)left / 1000u + 1u : 1u;
+}
+
 
 static bool g_double_tap_wake; // rearmed at every blank; see power_set_double_tap_wake
 
@@ -1275,6 +1301,16 @@ static void rtc_alarm_arm(void) {
 		// Already expired: the normal awake tick handles it.
 		if (idle_wall < g_auto_off_ms) {
 			auto_off_s = (long)((g_auto_off_ms - idle_wall) / 1000u) + 5; // margin
+		}
+	}
+	// The power-off timer wakes the device the same way, whichever comes first.
+	if (g_off_timer_at) {
+		int32_t left = (int32_t)(g_off_timer_at - boottime_ms());
+		if (left > 0) {
+			long timer_s = (long)(left / 1000) + 5;
+			if (auto_off_s == 0 || timer_s < auto_off_s) {
+				auto_off_s = timer_s;
+			}
 		}
 	}
 	long battery_s = battery_check_after_s();
@@ -2101,6 +2137,12 @@ static void power_timer_cb(lv_timer_t *timer) {
 		char why[64];
 		snprintf(why, sizeof(why), "%u minutes idle", g_auto_off_ms / 60000u);
 		power_auto_off_now(why);
+	}
+
+	// 4a-bis-1. the power-off timer: a fixed time, whatever is playing.
+	if (g_off_timer_at && (int32_t)(boottime_ms() - g_off_timer_at) >= 0) {
+		g_off_timer_at = 0;
+		power_auto_off_now("the power-off timer has run out");
 	}
 
 	// 4a-bis-2. the radios, a minute after the screen goes dark

@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "lvgl/lvgl.h"
 
@@ -33,6 +34,17 @@ static const struct {
 };
 #define AUTO_OFF_COUNT ((int)(sizeof(AUTO_OFF) / sizeof(AUTO_OFF[0])))
 
+// The power-off timer's lengths: a fixed time from when it is switched on.
+static const struct {
+	int minutes;
+	const char *label;
+} OFF_TIMER[] = {
+	{15, "power_15_minutes"}, {30, "power_30_minutes"}, {45, "power_45_minutes"}, {60, "power_1_hour"},
+	{90, "power_90_minutes"}, {120, "power_2_hours"}, {180, "power_3_hours"},
+};
+#define OFF_TIMER_COUNT ((int)(sizeof(OFF_TIMER) / sizeof(OFF_TIMER[0])))
+#define OFF_TIMER_DEFAULT 1 // 30 minutes
+
 // How long the screen stays dark before standby. Saved in seconds under
 // [power] standby_mem_seconds, which power.c reads at startup.
 #define STANDBY_MIN_MINUTES 1
@@ -49,6 +61,8 @@ static const int STANDBY_AFTER[] = {1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 45, 60, 7
 
 static lv_obj_t *charge_value, *charge_slider;
 static lv_obj_t *auto_off_switch, *auto_off_value, *auto_off_slider, *auto_off_card;
+static lv_obj_t *off_timer_switch, *off_timer_value, *off_timer_slider, *off_timer_card;
+static lv_timer_t *off_timer_tick; // the time left, kept current while the page is up
 static lv_obj_t *led_on_switch, *led_off_switch, *led_off_card;
 static lv_obj_t *key_lock_switch;
 static lv_obj_t *saver_switch;
@@ -72,6 +86,16 @@ static int charge_index(void) {
 		index = CHARGE_LIMIT_COUNT - 1;
 	}
 	return index;
+}
+
+static int off_timer_index(void) {
+	int minutes = (int)config_get_int("power", "off_timer_minutes", OFF_TIMER[OFF_TIMER_DEFAULT].minutes);
+	for (int i = 0; i < OFF_TIMER_COUNT; i++) {
+		if (OFF_TIMER[i].minutes == minutes) {
+			return i;
+		}
+	}
+	return OFF_TIMER_DEFAULT;
 }
 
 static int auto_off_index(void) {
@@ -377,9 +401,57 @@ static void standby_toggled_cb(lv_event_t *e) {
 	refresh_labels();
 }
 
+// The length chosen, and while it runs, the time it will switch off at.
+static void off_timer_refresh(void) {
+	if (!off_timer_card) {
+		return;
+	}
+	uint32_t left = power_off_timer_remaining_s();
+	if (left) {
+		lv_obj_add_state(off_timer_switch, LV_STATE_CHECKED);
+		time_t at = time(NULL) + (time_t)left;
+		struct tm tm;
+		localtime_r(&at, &tm);
+		char at_text[64];
+		snprintf(at_text, sizeof(at_text), tr("power_off_timer_at"), tm.tm_hour, tm.tm_min);
+		lv_label_set_text_fmt(off_timer_value, "%s · %s", tr(OFF_TIMER[off_timer_index()].label), at_text);
+	} else {
+		lv_obj_remove_state(off_timer_switch, LV_STATE_CHECKED);
+		lv_label_set_text(off_timer_value, tr(OFF_TIMER[off_timer_index()].label));
+	}
+	settingsrow_toggle_slider_expanded(off_timer_card, left != 0);
+}
+
+static void off_timer_tick_cb(lv_timer_t *t) {
+	(void)t;
+	if (lv_screen_active() == powersettings_screen) {
+		off_timer_refresh();
+	}
+}
+
+static void off_timer_toggled_cb(lv_event_t *e) {
+	(void)e;
+	bool on = lv_obj_has_state(off_timer_switch, LV_STATE_CHECKED);
+	power_off_timer_start(on ? (uint32_t)OFF_TIMER[off_timer_index()].minutes : 0);
+	off_timer_refresh();
+}
+
+// A new length while it runs starts it again from now, as on a phone.
+static void off_timer_changed_cb(lv_event_t *e) {
+	(void)e;
+	int index = (int)lv_slider_get_value(off_timer_slider);
+	config_set_int("power", "off_timer_minutes", OFF_TIMER[index].minutes);
+	config_save();
+	if (power_off_timer_remaining_s()) {
+		power_off_timer_start((uint32_t)OFF_TIMER[index].minutes);
+	}
+	off_timer_refresh();
+}
+
 static void screen_loaded_cb(lv_event_t *e) {
 	(void)e;
 	refresh_labels();
+	off_timer_refresh();
 }
 
 static void standby_input_screen_cb(lv_event_t *e) {
@@ -553,6 +625,19 @@ void powersettings_init(gui_config_t *cfg) {
 	lv_obj_add_style(charge_note, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(charge_note, &font_ui_22, 0);
 	lv_label_set_text(charge_note, pmic || power_charge_limit_supported() ? tr("power_auto_off_note") : tr("power_charge_limit_unavailable"));
+
+	// The power-off timer: switched on, the player goes off after the chosen
+	// time whatever it is doing, then the switch is off again.
+	off_timer_card = settingsrow_toggle_slider(container, "power_off_timer", OFF_TIMER_COUNT, &off_timer_switch, &off_timer_value, &off_timer_slider, off_timer_toggled_cb, off_timer_changed_cb);
+	lv_slider_set_value(off_timer_slider, off_timer_index(), LV_ANIM_OFF);
+	lv_obj_t *off_timer_note = lv_label_create(container);
+	lv_label_set_long_mode(off_timer_note, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(off_timer_note, lv_pct(100));
+	lv_obj_add_style(off_timer_note, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(off_timer_note, &font_ui_22, 0);
+	lv_label_set_text(off_timer_note, tr("power_off_timer_note"));
+	off_timer_refresh();
+	off_timer_tick = lv_timer_create(off_timer_tick_cb, 20000, NULL);
 
 	// The control centre has the same Energy Saver switch: the page shows
 	// whatever it was last set to, wherever.

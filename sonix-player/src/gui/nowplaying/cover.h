@@ -130,6 +130,7 @@ bool cover_blur_copy(const cover_image_t *src, cover_image_t *out);
 // of out_w x out_h, then blurred and dimmed at that size. What the lyrics put
 // behind the whole screen in the arrangements whose own blurred copy only
 // covers the controls. The caller owns `out` and must cover_free() it.
+
 bool cover_blur_fill(const cover_image_t *src, int out_w, int out_h, cover_image_t *out);
 
 // The one colour that stands for a sleeve, as 0xRRGGBB. Cover Flow throws it

@@ -894,7 +894,6 @@ void settingsrow_toggle_slider_expanded(lv_obj_t *card, bool expanded) {
 	}
 
 	if (expanded) {
-		lv_obj_set_height(card, ts->open_h);
 		lv_obj_set_hidden(ts->slider, false);
 		lv_obj_set_hidden(ts->ticks, false);
 		lv_obj_set_hidden(ts->value, false);
@@ -902,6 +901,20 @@ void settingsrow_toggle_slider_expanded(lv_obj_t *card, bool expanded) {
 		// the slider below them.
 		lv_obj_align(ts->name, LV_ALIGN_TOP_LEFT, 0, 0);
 		lv_obj_align(ts->toggle, LV_ALIGN_TOP_RIGHT, 0, -4);
+
+		// A name that wraps beside the switch would run into the value under
+		// it: the card grows by the extra lines and the rest moves down.
+		lv_obj_update_layout(ts->name);
+		int line_h = lv_font_get_line_height(lv_obj_get_style_text_font(ts->name, LV_PART_MAIN));
+		int extra = lv_obj_get_height(ts->name) - line_h;
+		if (extra < 0) {
+			extra = 0;
+		}
+		lv_obj_set_height(card, ts->open_h + extra);
+		lv_obj_align(ts->value, LV_ALIGN_TOP_LEFT, 0, 42 + extra);
+		lv_obj_update_layout(card);
+		lv_obj_set_pos(ts->ticks, lv_obj_get_x(ts->slider),
+					   lv_obj_get_y(ts->slider) + (SLIDER_TRACK_HEIGHT - SLIDER_TICK_HEIGHT) / 2);
 	} else {
 		lv_obj_set_height(card, ts->closed_h);
 		lv_obj_set_hidden(ts->slider, true);
@@ -995,6 +1008,7 @@ lv_obj_t *settingsrow_toggle_slider(lv_obj_t *parent, const char *name, int step
 		*slider_out = slider;
 	}
 	lv_obj_move_foreground(slider);
+	settingsrow_toggle_slider_expanded(card, true);
 	return card;
 }
 

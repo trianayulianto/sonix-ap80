@@ -9405,6 +9405,52 @@ static void stats_copy(sqlite3_stmt *s, int col, char *out, size_t size) {
 	snprintf(out, size, "%s", text ? text : "");
 }
 
+// The most played genres of the period, by the genre tags of the tracks as the
+// library has them now: a tag that names several genres counts for each of
+// them (GENRE_LINK). `tracks` is how many tracks of the library carry the
+// genre, played or not. Called with db_lock held.
+static void stats_read_genres(listening_stats_t *out, const char *source) {
+	listening_stats_t *o = out;
+	char sql[4096];
+	const char *genre = genre_links ? "COALESCE(l.genre,m.genre)" : "m.genre";
+	snprintf(sql, sizeof(sql),
+	         "SELECT g,MIN(path),SUM(plays) FROM (SELECT t.path path,t.plays plays,%s g FROM (%s) t"
+	         " JOIN MEDIA_TABLE m ON m.rowid=(SELECT rowid FROM MEDIA_TABLE WHERE path=t.path LIMIT 1)%s)"
+	         " WHERE plays>0 AND g IS NOT NULL AND TRIM(g)<>'' GROUP BY g COLLATE NOCASE"
+	         " ORDER BY SUM(plays) DESC,1 COLLATE NOCASE LIMIT %d",
+	         genre, source, genre_links ? " LEFT JOIN GENRE_LINK l ON l.path=t.path" : "", LISTENING_STATS_TOP);
+	sqlite3_stmt *s = NULL;
+	if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK) {
+		fprintf(stderr, "stats: genre query: %s\n", sqlite3_errmsg(db));
+		return;
+	}
+	stats_bind(s, o);
+	while (sqlite3_step(s) == SQLITE_ROW && o->counts[STATS_GENRES] < LISTENING_STATS_TOP) {
+		stats_rank_t *r = &o->ranks[STATS_GENRES][o->counts[STATS_GENRES]++];
+		stats_copy(s, 0, r->title, sizeof(r->title));
+		stats_copy(s, 0, r->value, sizeof(r->value));
+		stats_copy(s, 1, r->path, sizeof(r->path));
+		r->plays = sqlite3_column_int64(s, 2);
+	}
+	sqlite3_finalize(s);
+	s = NULL;
+	char count_sql[256];
+	snprintf(count_sql, sizeof(count_sql), "SELECT COUNT(*) FROM MEDIA_TABLE WHERE %s",
+	         filter_where(LIBRARY_FILTER_GENRE));
+	if (sqlite3_prepare_v2(db, count_sql, -1, &s, NULL) != SQLITE_OK) {
+		return;
+	}
+	for (int i = 0; i < o->counts[STATS_GENRES]; i++) {
+		stats_rank_t *r = &o->ranks[STATS_GENRES][i];
+		sqlite3_reset(s);
+		sqlite3_bind_text(s, 1, r->value, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(s) == SQLITE_ROW) {
+			r->tracks = sqlite3_column_int(s, 0);
+		}
+	}
+	sqlite3_finalize(s);
+}
+
 void library_stats_read(stats_period_t period, time_t now, listening_stats_t *out) {
 	memset(out, 0, sizeof(*out));
 	if (period < STATS_WEEK || period > STATS_ALL)
@@ -9490,6 +9536,9 @@ void library_stats_read(stats_period_t period, time_t now, listening_stats_t *ou
 		         "m.rowid=(SELECT rowid FROM MEDIA_TABLE WHERE path=d.path LIMIT 1)", source);
 	}
 	for (int kind = 0; kind < STATS_KINDS; kind++) {
+		if (kind == STATS_GENRES) {
+			continue; // below: a genre comes from the library's tags, not from the play rows
+		}
 		const char *artist = artist_links ? "COALESCE(l.artist,t.artist,'')" : "COALESCE(t.artist,'')";
 		const char *group = kind == STATS_ARTISTS  ? artist
 		                    : kind == STATS_ALBUMS ? "t.album_value COLLATE NOCASE"
@@ -9518,5 +9567,6 @@ void library_stats_read(stats_period_t period, time_t now, listening_stats_t *ou
 		sqlite3_finalize(s);
 		s = NULL;
 	}
+	stats_read_genres(out, source);
 	pthread_mutex_unlock(&db_lock);
 }

@@ -75,6 +75,8 @@ typedef enum {
 	QP_BTN_ENERGY_SAVER,
 	// Sound character (tube voicing): tap on/off, hold for its page.
 	QP_BTN_TUBE,
+	// Automatic power-off: tap on/off, hold for the Power settings.
+	QP_BTN_AUTO_OFF,
 	QP_BTN_COUNT,
 	QP_BTN_NONE = QP_BTN_COUNT, // an empty place in the grid
 } quickpanel_button_t;

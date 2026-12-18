@@ -3,6 +3,7 @@
 #include "src/system/device/adb.h"
 #include "src/system/device/power.h"
 #include "src/system/device/sysinfo.h"
+#include "src/system/device/system.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -30,7 +31,9 @@
 #include "lvgl/lvgl.h"
 
 #include "src/gui/library/browser.h"
+#include "src/gui/shell/confirm.h"
 #include "src/gui/shell/gui.h"
+#include "src/system/core/lang.h"
 #include "src/system/audio/audio.h"
 #include "src/system/playback/device_state.h"
 
@@ -127,6 +130,31 @@ bool usb_storage_active(void) { return storage_active; }
 static void popup_connected_cb(void *unused) {
 	(void)unused;
 	gui_notify_popup("usb_storage_shared");
+}
+
+// The card is shared with a computer only when the user says so. Sonix runs
+// from that card: handing it over unmounts it from under the program, and a
+// host that is not a PC asking for files (a charger with data lines, a car, a
+// hub) must not take it away by merely being plugged in.
+enum { SHARE_NONE, SHARE_ASKED, SHARE_YES, SHARE_NO };
+static volatile int share_answer = SHARE_NONE;
+
+static void share_yes_cb(void *unused) {
+	(void)unused;
+	share_answer = SHARE_YES;
+}
+
+static void ask_share_cb(void *unused) {
+	(void)unused;
+	if (share_answer != SHARE_ASKED) {
+		return;
+	}
+	confirm_show(tr("usb_share_title"), tr("usb_share_message"), tr("usb_share_ok"), share_yes_cb, NULL);
+}
+
+static void share_close_cb(void *unused) {
+	(void)unused;
+	confirm_close();
 }
 
 static void popup_disconnected_cb(void *unused) {
@@ -687,6 +715,8 @@ static bool host_ejected(void) {
 // The databases, the queue and the log, opened again on the card. After the
 // card comes back from the host, and after an export that was given up before
 // the card left.
+static void storage_restore(void);
+
 static void storage_reattach_card(void) {
 	// The databases and the log live on the card that just came back.
 	char db_path[512];
@@ -799,6 +829,12 @@ static bool card_mappings_pin(void) {
 // Hands the card to the host. Ordering is what the stock player does: stop
 // touching the filesystem, unmount, then export the raw device.
 static void storage_export(void) {
+	if (storage_check_active()) {
+		// The card is being checked and is read-only for it: handing it to a
+		// computer now would put a second writer on a card mid-check.
+		fprintf(stderr, "usb: the card is being checked; not exported\n");
+		return;
+	}
 	fprintf(stderr, "usb: host attached, exporting %s\n", sd_device);
 
 	// Said first, not last.
@@ -857,13 +893,15 @@ static void storage_export(void) {
 
 	// Handing the raw device to a PC while the card is still mounted here would
 	// corrupt the filesystem. If the first unmount did not take (a straggler
-	// still holding a file), escalate: plain, forced, then lazy.
+	// still holding a file), try again, then forced. Never lazily: a lazy
+	// unmount only hides the mount point, the files still open on it keep
+	// being written, and the PC writes to the same blocks.
 	//
 	// The loop also gives up if DAC mode takes the controller meanwhile:
 	// carrying on would insert the medium into what is by then the audio
 	// gadget, and the card would appear on the PC in DAC mode.
 	for (int attempt = 0; attempt < 3 && mount_still_up() && !dac_owns_usb; attempt++) {
-		const char *flags = (attempt == 0) ? "" : (attempt == 1) ? "-f " : "-l ";
+		const char *flags = (attempt == 2) ? "-f " : "";
 		char cmd[512];
 		snprintf(cmd, sizeof(cmd), "umount %s%s", flags, sd_mount);
 		fprintf(stderr, "usb: card still mounted, retrying: %s\n", cmd);
@@ -877,7 +915,11 @@ static void storage_export(void) {
 		return;
 	}
 	if (mount_still_up()) {
-		fprintf(stderr, "usb: could not unmount %s; exporting anyway (read-mostly card)\n", sd_mount);
+		fprintf(stderr, "usb: could not unmount %s; the card stays with the player\n", sd_mount);
+		card_mappings_unpin();
+		storage_reattach_card();
+		storage_active = false;
+		return;
 	}
 
 	// With ADB holding the USB controller its gadget must carry the storage
@@ -893,6 +935,13 @@ static void storage_export(void) {
 		int rc = system(cmd);
 		fprintf(stderr, "usb: medium inserted (%s), exit code %d\n", sd_device, rc);
 		export_mode = EXPORT_OWN_GADGET;
+		if (rc != 0) {
+			// The host would see a reader with no card while the player has
+			// lost it too: take it straight back.
+			fprintf(stderr, "usb: the medium could not be inserted; the card stays with the player\n");
+			storage_restore();
+			return;
+		}
 
 		// And then the host is asked to look again. It enumerated a card reader
 		// with no card in it -- that emptiness is what tells a PC apart from a
@@ -1089,6 +1138,10 @@ static void *usb_thread(void *arg) {
 		bool vbus = vbus_present() || udc_configured();
 
 		if (!vbus) {
+			if (share_answer == SHARE_ASKED) {
+				gui_post(share_close_cb, NULL);
+			}
+			share_answer = SHARE_NONE;
 			if (exported) {
 				locked_restore();
 				exported = false;
@@ -1184,6 +1237,18 @@ static void *usb_thread(void *arg) {
 		if (!udc_configured()) {
 			continue;
 		}
+
+		// A computer is there: ask once per plug-in, share only on a yes.
+		if (share_answer == SHARE_NONE) {
+			share_answer = SHARE_ASKED;
+			fprintf(stderr, "usb: a computer is attached; asking before sharing the card\n");
+			gui_post(ask_share_cb, NULL);
+			continue;
+		}
+		if (share_answer != SHARE_YES) {
+			continue;
+		}
+		share_answer = SHARE_NO; // one share per yes; the next needs a new plug-in
 
 		locked_export();
 		exported = storage_active;

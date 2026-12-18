@@ -141,6 +141,7 @@ static lv_obj_t *gapless_btn;
 static lv_obj_t *rockbox_btn;
 static lv_obj_t *bit_perfect_btn;
 static lv_obj_t *energy_saver_btn;
+static lv_obj_t *auto_off_btn;
 static lv_obj_t *tube_btn;
 
 // ---------------------------------------------------------------------------
@@ -180,6 +181,7 @@ static const char *const button_key[QP_BTN_COUNT] = {
 	[QP_BTN_BIT_PERFECT] = "bit_perfect",
 	[QP_BTN_ENERGY_SAVER] = "energy_saver",
 	[QP_BTN_TUBE] = "tube",
+	[QP_BTN_AUTO_OFF] = "auto_off",
 };
 
 static const char *const button_tag[QP_BTN_COUNT] = {
@@ -204,6 +206,7 @@ static const char *const button_tag[QP_BTN_COUNT] = {
 	[QP_BTN_BIT_PERFECT] = "musicsettings_bit_perfect",
 	[QP_BTN_ENERGY_SAVER] = "power_energy_saver",
 	[QP_BTN_TUBE] = "tube_title",
+	[QP_BTN_AUTO_OFF] = "power_auto_power_off",
 };
 
 static uint8_t slots[QP_SLOT_COUNT];  // the grid, QP_BTN_NONE where it is empty
@@ -1332,6 +1335,8 @@ static lv_obj_t *button_widget(quickpanel_button_t which) {
 		return bit_perfect_btn;
 	case QP_BTN_ENERGY_SAVER:
 		return energy_saver_btn;
+	case QP_BTN_AUTO_OFF:
+		return auto_off_btn;
 	case QP_BTN_TUBE:
 		return tube_btn;
 	default:
@@ -1555,6 +1560,8 @@ const lv_image_dsc_t *quickpanel_button_icon(quickpanel_button_t button) {
 		return &icon_bit_perfect_quick;
 	case QP_BTN_ENERGY_SAVER:
 		return &icon_energy_saver_quick;
+	case QP_BTN_AUTO_OFF:
+		return &icon_auto_off_quick;
 	case QP_BTN_TUBE:
 		return &icon_tube_sound_quick;
 	default:
@@ -1654,6 +1661,7 @@ static void refresh_audio_buttons(void) {
 	circle_button_set_on(rockbox_btn, rbdsp_enabled());
 	circle_button_set_on(bit_perfect_btn, audio_get_bit_perfect());
 	circle_button_set_on(energy_saver_btn, power_energy_saver());
+	circle_button_set_on(auto_off_btn, power_auto_off_enabled());
 	circle_button_set_on(tube_btn, tubesim_get_mode() != TUBESIM_OFF);
 
 	// Bit-perfect holds the effects off (musicsettings.c): their buttons are
@@ -1869,6 +1877,20 @@ static void energy_saver_clicked_cb(lv_event_t *e) {
 		return;
 	}
 	config_set_bool("power", "energy_saver", !power_energy_saver());
+	config_save();
+	powersettings_apply();
+	toggled();
+}
+
+// Automatic power-off: the same switch as the one in Settings > Power. The
+// delay and whether it also counts during playback stay as set there.
+static void auto_off_clicked_cb(lv_event_t *e) {
+	(void)e;
+	if (long_press_consumed) {
+		long_press_consumed = false;
+		return;
+	}
+	config_set_bool("power", "auto_off", !power_auto_off_enabled());
 	config_save();
 	powersettings_apply();
 	toggled();
@@ -2608,6 +2630,9 @@ static void pod_refresh_controls(void) {
 		case QP_BTN_ENERGY_SAVER:
 			on = power_energy_saver();
 			break;
+		case QP_BTN_AUTO_OFF:
+			on = power_auto_off_enabled();
+			break;
 		case QP_BTN_TUBE:
 			on = tubesim_get_mode() != TUBESIM_OFF;
 			disabled = pure;
@@ -2962,6 +2987,8 @@ static void pod_create_all_buttons(lv_obj_t *home, int size) {
 
 	lv_obj_add_event_cb(pod_btns[QP_BTN_ENERGY_SAVER], energy_saver_clicked_cb, LV_EVENT_CLICKED, NULL);
 	lv_obj_add_event_cb(pod_btns[QP_BTN_ENERGY_SAVER], open_page_cb, LV_EVENT_LONG_PRESSED, powersettings_screen);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_AUTO_OFF], auto_off_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(pod_btns[QP_BTN_AUTO_OFF], open_page_cb, LV_EVENT_LONG_PRESSED, powersettings_screen);
 
 	if (TUBESIM_AVAILABLE) {
 		lv_obj_add_event_cb(pod_btns[QP_BTN_TUBE], tube_clicked_cb, LV_EVENT_CLICKED, NULL);
@@ -3541,6 +3568,12 @@ void quickpanel_init(gui_config_t *cfg) {
 	energy_saver_btn = make_circle_button(row, &icon_energy_saver_quick);
 	lv_obj_add_event_cb(energy_saver_btn, energy_saver_clicked_cb, LV_EVENT_CLICKED, NULL);
 	lv_obj_add_event_cb(energy_saver_btn, open_page_cb, LV_EVENT_LONG_PRESSED, powersettings_screen);
+
+	// Automatic power-off: tap on/off, hold for the Power settings with the
+	// delay and the while-playing choice.
+	auto_off_btn = make_circle_button(row, &icon_auto_off_quick);
+	lv_obj_add_event_cb(auto_off_btn, auto_off_clicked_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(auto_off_btn, open_page_cb, LV_EVENT_LONG_PRESSED, powersettings_screen);
 
 	// Sound character: tap on/off, hold for its page. Not created at all while
 	// the effect is not offered (tubesim.h): order_load() keeps its button out

@@ -42,6 +42,7 @@ static const struct {
 static lv_obj_t *layout_pill[LAYOUT_COUNT];
 static lv_obj_t *backdrop_pill[3];
 static lv_obj_t *radius_pill[4];
+static lv_obj_t *vu_pill[4];
 static lv_obj_t *border_pill[3];
 static lv_obj_t *dtap_pill[4];
 static lv_obj_t *cover_accent_toggle;
@@ -89,6 +90,13 @@ static void refresh_pills(void) {
 	int rad = player_art_radius_get();
 	for (int i = 0; i < 4; i++) {
 		settingsrow_pill_active(radius_pill[i], rad == RADIUS_VALUES[i]);
+	}
+
+	int vu = player_vu_mode();
+	for (int i = 0; i < 4; i++) {
+		if (vu_pill[i]) {
+			settingsrow_pill_active(vu_pill[i], vu == i);
+		}
 	}
 
 	player_art_border_t ab = player_art_border_get();
@@ -177,6 +185,12 @@ static void border_cb(lv_event_t *e) {
 	refresh_pills();
 }
 
+static void vu_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) return;
+	player_vu_mode_set((int)(intptr_t)lv_event_get_user_data(e));
+	refresh_pills();
+}
+
 static void dtap_cb(lv_event_t *e) {
 	if (switcher_back_drag_active()) return;
 	player_double_tap_set((player_double_tap_action_t)(intptr_t)lv_event_get_user_data(e));
@@ -218,6 +232,7 @@ void playerstylepage_reset_defaults(void) {
 	player_show_queue_pos_set(true);
 	player_double_tap_set(PLAYER_DOUBLE_TAP_NEXT);
 	back_btn_invisible_in_player_set(false);
+	player_vu_mode_set(0);
 	if (!cover_accent_toggle) {
 		return;
 	}
@@ -325,6 +340,14 @@ void playerstylepage_init(gui_config_t *cfg) {
 	if (back_btn_invisible_in_player()) {
 		lv_obj_add_state(hide_back_toggle, LV_STATE_CHECKED);
 	}
+
+	// The level meter over the sleeve: one choice, off or one of its shapes.
+	lv_obj_t *vu_pills;
+	settingsrow_pills(container, "playerstyle_vu_meter", &vu_pills);
+	vu_pill[0] = settingsrow_pill(vu_pills, "playerstyle_vu_off", 0, vu_cb);
+	vu_pill[1] = settingsrow_pill(vu_pills, "playerstyle_vu_bars", 1, vu_cb);
+	vu_pill[2] = settingsrow_pill(vu_pills, "playerstyle_vu_dials", 2, vu_cb);
+	vu_pill[3] = settingsrow_pill(vu_pills, "playerstyle_vu_spectrum", 3, vu_cb);
 
 	lv_obj_t *dtap_pills;
 	settingsrow_pills(container, "Cover double-tap", &dtap_pills);

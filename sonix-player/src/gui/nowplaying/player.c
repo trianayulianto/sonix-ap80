@@ -47,6 +47,7 @@
 #include "src/system/library/lrclib.h"
 #include "src/system/library/lyrics.h"
 #include "src/gui/nowplaying/podplayer.h"
+#include "src/gui/nowplaying/vumeter.h"
 #include "src/system/device/led.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/audiobookshelf.h"
@@ -202,7 +203,10 @@ static bool progress_running;
 // seen: sixteen wake-ups a second for a panel that is closed or dark are pure
 // drain. Asked again by every poll, which is how it comes back after a wake,
 // and at every opening and closing of the sheet.
+static void vu_sync_visibility(void);
+
 static void smooth_timer_sync(void) {
+	vu_sync_visibility();
 	if (!smooth_timer) {
 		return;
 	}
@@ -2440,6 +2444,7 @@ static void lyrics_progress_apply(int32_t progress) {
 		progress = LYRICS_FULL;
 	}
 	lyrics_progress = progress;
+	vu_sync_visibility();
 	lyrics_find_sync(progress == LYRICS_FULL);
 	bool rest = progress == 0;
 	int32_t travel = cover_box_w - lyrics_pane_x;
@@ -2626,7 +2631,7 @@ static void lyrics_settle(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Words from LRCLIB, for a file with none
+// Words found online, for a file with none
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -2670,18 +2675,34 @@ static void lyrics_fetched(void *user) {
 	lyrics_fetching = false;
 	toast_busy_end();
 
-	switch (job->result) {
-	case LRCLIB_OK: {
-		// The list is for the track it was asked about, over the player it was
-		// asked from; with either gone it is no longer wanted.
-		device_state_t state;
-		device_state_get(&state);
-		if (sheet_open && strcmp(state.current_file, job->path) == 0) {
-			lyricsearch_open(job->path, job->records, job->count);
+	// The list is for the track it was asked about, over the player it was
+	// asked from; with either gone it is no longer wanted. When nothing was
+	// found it still opens, on the fields to search another way.
+	device_state_t state;
+	device_state_get(&state);
+	bool wanted = sheet_open && strcmp(state.current_file, job->path) == 0;
+	if (wanted && job->result != LRCLIB_NETWORK) {
+		const char *title = job->title;
+		char stem[256];
+		if (!title[0]) {
+			// No title in the tags: the file name is the best first guess.
+			const char *slash = strrchr(job->path, '/');
+			snprintf(stem, sizeof(stem), "%s", slash ? slash + 1 : job->path);
+			char *dot = strrchr(stem, '.');
+			if (dot && dot != stem) {
+				*dot = '\0';
+			}
+			title = stem;
+		}
+		lyricsearch_open(job->path, title, job->artist, job->album, job->duration,
+						 job->result == LRCLIB_OK ? job->records : NULL, job->result == LRCLIB_OK ? job->count : 0);
+		if (job->result == LRCLIB_OK) {
 			job->records = NULL;
 		}
-		break;
 	}
+	switch (job->result) {
+	case LRCLIB_OK:
+		break;
 	case LRCLIB_INSTRUMENTAL:
 		toast_plain("lyrics_instrumental");
 		break;
@@ -2689,8 +2710,7 @@ static void lyrics_fetched(void *user) {
 		toast_plain("lyrics_not_found");
 		break;
 	case LRCLIB_NO_TAGS:
-		toast_error("lyrics_no_tags");
-		break;
+		break; // the page is already open on the fields, with the file name
 	default:
 		toast_error("lyrics_download_failed");
 		break;
@@ -2792,12 +2812,14 @@ static bool lyrics_offer_wifi(void) {
 	return true;
 }
 
-// The file playing looked up on LRCLIB, on a thread of its own; what is found
+// The file playing looked up online, on a thread of its own; what is found
 // is listed to pick from.
 static void lyrics_search_start(void) {
+#ifndef HOST_BUILD // the simulator goes out through the computer's network
 	if (!lyrics_fetching && lyrics_offer_wifi()) {
 		return;
 	}
+#endif
 	lyrics_search_run();
 }
 
@@ -2806,12 +2828,14 @@ static void lyrics_search_run(void) {
 		toast_busy_dismissable("lyrics_downloading");
 		return;
 	}
+#ifndef HOST_BUILD
 	wifi_status_t wifi;
 	wifi_get_status(&wifi);
 	if (wifi.state != WIFI_STATE_CONNECTED) {
 		toast_error("lyrics_no_wifi");
 		return;
 	}
+#endif
 	device_state_t state;
 	device_state_get(&state);
 	if (!state.current_file[0] || !playing_local_file(&state)) {
@@ -3763,6 +3787,7 @@ static void apply_custom_art_layout(void) {
 		cover_base_scale = LV_SCALE_NONE;
 		art_base_box = 0;
 		pause_visuals_apply(pause_progress);
+		vu_sync_visibility();
 		return;
 	}
 
@@ -3805,6 +3830,7 @@ static void apply_custom_art_layout(void) {
 		carousel_refresh_sides();
 	}
 	pause_visuals_apply(pause_progress);
+	vu_sync_visibility();
 }
 
 // Moves the pieces between the two arrangements.
@@ -6816,6 +6842,73 @@ void player_sheet_attach_drag(lv_obj_t *obj, bool opening) {
 #include "src/gui/nowplaying/textplayer.inc"
 #include "src/gui/nowplaying/turntable.inc"
 #include "src/gui/nowplaying/coverscreen.inc"
+
+// ---------------------------------------------------------------------------
+// The level meter over the foot of the sleeve (vumeter.h)
+//
+// One choice, [screen] vu_meter: 0 off, 1 bars, 2 dials, 3 spectrum. It is up
+// only on the arrangements that show the sleeve as a square (Standard,
+// Square, Carousel), with the page open, the screen on and the words away;
+// the pages a whole skin brings, the cover screen and Studio have their own
+// pictures and keep them.
+// ---------------------------------------------------------------------------
+
+static int vu_mode;
+static bool vu_built;
+
+static void vu_sync_visibility(void) {
+	if (!vu_built) {
+		return;
+	}
+	bool custom = layout_compact_now || layout_carousel_now;
+	bool show = vu_mode > 0 && sheet_open && power_screen_is_on() && lyrics_progress == 0 && !studio_up &&
+				!tnp_on() && !ntp_page_on() && !cvs_up && !glass_page_wanted() && cover_panel &&
+				!lv_obj_is_hidden(cover_panel);
+	if (show) {
+		static uint32_t vu_painted = 0xFFFFFFFFu;
+		lv_color_t accent = chrome_accent();
+		uint32_t rgb = ((uint32_t)accent.red << 16) | ((uint32_t)accent.green << 8) | accent.blue;
+		if (rgb != vu_painted) {
+			vu_painted = rgb;
+			vumeter_set_color(accent);
+		}
+		if (custom && art_frame && !lv_obj_is_hidden(art_frame)) {
+			int box = lv_obj_get_width(art_frame);
+			vumeter_place(art_frame, 10, box - 10, box - 20);
+		} else {
+			vumeter_place(cover_panel, 10, cover_box_h - 10, cover_box_w - 20);
+		}
+	}
+	vumeter_show(show);
+}
+
+int player_vu_mode(void) { return vu_mode; }
+
+void player_vu_mode_set(int mode) {
+	if (mode < 0 || mode > VUMETER_STYLES) {
+		mode = 0;
+	}
+	vu_mode = mode;
+	if (mode > 0) {
+		vumeter_set_style((vumeter_style_t)(mode - 1));
+	}
+	config_set_int("screen", "vu_meter", mode);
+	config_save();
+	vu_sync_visibility();
+}
+
+static void vu_build(void) {
+	vumeter_create(cover_panel);
+	vu_mode = config_get_int("screen", "vu_meter", 0);
+	if (vu_mode < 0 || vu_mode > VUMETER_STYLES) {
+		vu_mode = 0;
+	}
+	if (vu_mode > 0) {
+		vumeter_set_style((vumeter_style_t)(vu_mode - 1));
+	}
+	vu_built = true;
+	vu_sync_visibility();
+}
 static bool ntp_page_on(void) { return ntp_root != NULL; }
 
 // Builds the player sheet: artwork, controls and the poll that drives them.
@@ -7338,6 +7431,8 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_scrollable(art_frame, false);
 	lv_obj_set_clickable(art_frame, false);
 	lv_obj_set_hidden(art_frame, true);
+
+	vu_build();
 
 	// Carousel left (prev track) faded card
 	carousel_prev_frame = lv_obj_create(cover_panel);

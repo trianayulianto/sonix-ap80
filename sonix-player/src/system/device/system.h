@@ -2,6 +2,8 @@
 #define SYSTEM_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
 	// Preferred block device, e.g. "/dev/mmcblk0p1". May be NULL: the player
@@ -115,6 +117,40 @@ void storage_recheck_card(void);
 // the card busy, which leaves FAT and exFAT with their volume-dirty flag set.
 // Call it last, after anything that still writes to the card.
 void storage_release_for_shutdown(void);
+
+// The card's filesystem as the kernel names it ("vfat", "exfat"). False when
+// the card is not mounted.
+bool storage_card_fstype(char *out, size_t out_size);
+
+typedef enum {
+	STORAGE_CHECK_CLEAN,	   // nothing wrong
+	STORAGE_CHECK_LOST,		   // lost clusters and nothing else, not freed (a check only)
+	STORAGE_CHECK_REPAIRED,	   // lost clusters, freed
+	STORAGE_CHECK_DAMAGED,	   // something only a computer's chkdsk can put right
+	STORAGE_CHECK_UNSUPPORTED, // neither FAT32 nor exFAT, or the simulator
+	STORAGE_CHECK_NO_CARD,
+	STORAGE_CHECK_BUSY,		   // something kept a file open for writing: nothing was checked
+	STORAGE_CHECK_FAILED,
+	STORAGE_CHECK_READ_ONLY,   // checked, but the card would not become writable again
+} storage_check_result_t;
+
+// Whether the card in the slot can be checked here (FAT32 or exFAT).
+bool storage_check_supported(void);
+
+// Checks the card while it stays mounted: playback stops, everything kept open
+// on the card is closed, and the card is remounted read-only for the length of
+// the check (see fatcheck.h). With `repair`, lost clusters are freed when
+// they are all that is wrong. Afterwards the card is made writable again, which
+// also brings back a card the kernel had turned read-only after an error.
+// Blocks for as long as the card takes to read: run it on its own thread.
+storage_check_result_t storage_check_card(bool repair, uint64_t *lost_bytes);
+
+// While a check runs: the USB export waits for it.
+bool storage_check_active(void);
+
+// Whether the last check found the card's volume-dirty flag up and could not
+// lower it: the card was not put away cleanly and was not found whole.
+bool storage_check_found_unclean(void);
 
 // "Lock keys while the screen is off": with it on, volume down + power pressed
 // with the screen off locks the buttons on the case, and pressed again unlocks

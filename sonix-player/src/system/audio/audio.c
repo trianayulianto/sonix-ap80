@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "visualizer.h"
+#include "levelmeter.h"
 #include "src/system/audio/alsa-controls.h"
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/decode/decode.h"
@@ -1235,6 +1236,67 @@ static bool bt_hold_usable(snd_pcm_t *pcm) {
 	return queued >= (snd_pcm_sframes_t)(rate * BT_HOLD_MIN_QUEUE_MS / 1000);
 }
 
+// How much silence a Bluetooth stream is kept running on across a switch of
+// track. See bt_hold_for_switch(). [bluetooth] switch_silence_ms overrides it;
+// 0 turns it off and every switch closes and reopens the stream as before.
+#define BT_SWITCH_SILENCE_MS 250
+
+static snd_pcm_sframes_t bt_write_silence(snd_pcm_t *pcm, snd_pcm_hw_params_t *hw, snd_pcm_uframes_t buffer_frames,
+										  long ms, const char *what);
+
+// Keeps a Bluetooth stream open across a track the listener switched away from.
+//
+// Closing a bluealsa PCM is what costs a switch most of its time: the last
+// client closing makes bluealsa release the transport (AVDTP SUSPEND), the
+// next track's open acquires it again (AVDTP START), and the headphones then
+// want several hundred milliseconds before they render anything. Measured on
+// a switch by hand: 1.7 s from the tap to the next open finishing.
+//
+// A drop only flushes the queue: the transport stays acquired and streaming.
+// So the old track is dropped, the stream prepared again and given a short run
+// of silence at once -- which starts it, so packets never stop going out --
+// and the handle is held, the way gapless holds one, for the next track to
+// append to. One that cannot (another format, another output, a queue run
+// too low: bt_hold_usable) has it dropped and closed, and opens as before.
+//
+// Only for a switch (a new track already asked for), not a stop or a pause:
+// those should let the headphones go.
+static bool bt_hold_for_switch(snd_pcm_t *pcm, bool is_paused, bool passthrough) {
+	if (!pcm || is_paused || passthrough || !pcm_is_bluetooth(pcm)) {
+		return false;
+	}
+	long ms = config_get_int("bluetooth", "switch_silence_ms", BT_SWITCH_SILENCE_MS);
+	if (ms <= 0) {
+		return false;
+	}
+	pthread_mutex_lock(&audio_mutex);
+	bool switching = play_request;
+	pthread_mutex_unlock(&audio_mutex);
+	if (!switching) {
+		return false;
+	}
+
+	snd_pcm_drop(pcm);
+	int err = snd_pcm_prepare(pcm);
+	snd_pcm_hw_params_t *hw;
+	snd_pcm_hw_params_alloca(&hw);
+	snd_pcm_uframes_t buffer_frames = 0;
+	if (err < 0 || snd_pcm_hw_params_current(pcm, hw) < 0 || snd_pcm_hw_params_get_buffer_size(hw, &buffer_frames) < 0) {
+		fprintf(stderr, "audio[%ld]: Bluetooth switch: the stream would not prepare again (%s): closing it\n", log_ms(),
+				snd_strerror(err));
+		return false;
+	}
+	snd_pcm_sframes_t n = bt_write_silence(pcm, hw, buffer_frames, ms, "switch");
+	if (n <= 0) {
+		return false;
+	}
+	// Too short a run never reaches the start threshold; start it by hand.
+	if (snd_pcm_state(pcm) == SND_PCM_STATE_PREPARED) {
+		snd_pcm_start(pcm);
+	}
+	return true;
+}
+
 // The held PCM, when it is the one needed. On a format mismatch it is closed
 // and NULL returned, so the caller opens a device as usual.
 static snd_pcm_t *gapless_take(int channels, int rate, int bits, snd_pcm_uframes_t *period_out) {
@@ -1476,6 +1538,65 @@ static void release_page_cache(void) {
 	fprintf(stderr, "audio: page cache released for the driver's buffer\n");
 	log_buddyinfo("after");
 #endif
+}
+
+// How many periods a Bluetooth stream waits for before it starts: two, about
+// 190 ms at 44.1 kHz, instead of the whole buffer. See open_pcm_device_now().
+// [bluetooth] start_periods overrides it; 0 means the whole buffer.
+#define BT_START_PERIODS 2
+
+// How much silence goes out ahead of the first frames of a freshly opened
+// Bluetooth stream. See bt_write_lead_in(). [bluetooth] lead_in_ms overrides
+// it. With the first packet about 100 ms after the AVDTP START, 300 ms of
+// silence still lost the first notes on a pair of headphones and 371 ms did
+// not; 500 leaves a margin for slower ones. Capped at three quarters of the
+// buffer, so the music always has room behind it.
+#define BT_LEAD_IN_MS 500
+
+// Writes `ms` of silence into a Bluetooth stream. `what` names it in the log.
+static snd_pcm_sframes_t bt_write_silence(snd_pcm_t *pcm, snd_pcm_hw_params_t *hw, snd_pcm_uframes_t buffer_frames,
+										  long ms, const char *what) {
+	unsigned int rate = 0;
+	unsigned int channels = 0;
+	snd_pcm_format_t format = SND_PCM_FORMAT_UNKNOWN;
+	if (ms <= 0 || snd_pcm_hw_params_get_rate(hw, &rate, NULL) < 0 ||
+		snd_pcm_hw_params_get_channels(hw, &channels) < 0 || snd_pcm_hw_params_get_format(hw, &format) < 0 ||
+		rate == 0 || channels == 0) {
+		return 0;
+	}
+	snd_pcm_uframes_t frames = (snd_pcm_uframes_t)((long)rate * ms / 1000);
+	if (buffer_frames > 0 && frames > buffer_frames - buffer_frames / 4) {
+		frames = buffer_frames - buffer_frames / 4; // a quarter left for the music behind it
+	}
+	ssize_t frame_bytes = snd_pcm_frames_to_bytes(pcm, 1);
+	if (frames == 0 || frame_bytes <= 0) {
+		return 0;
+	}
+	void *zeros = malloc((size_t)frames * (size_t)frame_bytes);
+	if (!zeros) {
+		return -ENOMEM;
+	}
+	snd_pcm_format_set_silence(format, zeros, (unsigned int)(frames * channels));
+	snd_pcm_sframes_t n = snd_pcm_writei(pcm, zeros, frames);
+	free(zeros);
+	fprintf(stderr, "audio[%ld]: Bluetooth %s: %ld of %lu frames of silence (%ld ms)\n", log_ms(), what, (long)n,
+			(unsigned long)frames, (long)(frames * 1000 / rate));
+	return n;
+}
+
+// Silence ahead of the first frames of a freshly opened Bluetooth stream.
+//
+// Every open of a bluealsa PCM -- a track that is not gapless, an unpause, a
+// recovery -- has the transport acquired again, and with it an AVDTP START.
+// Headphones take a moment after that START before they render anything, and
+// what arrives in that moment is thrown away: with the stream starting after
+// a couple of periods, that would be the first notes of the track. So the
+// moment is given silence to throw away instead. Written right after the
+// software parameters, it is past the start threshold on its own: the stream
+// starts at once, and the decoder has the lead-in's length to queue the music
+// behind it. A seek or a gapless track keeps the transport and needs none.
+static void bt_write_lead_in(snd_pcm_t *pcm, snd_pcm_hw_params_t *hw, snd_pcm_uframes_t buffer_frames) {
+	bt_write_silence(pcm, hw, buffer_frames, config_get_int("bluetooth", "lead_in_ms", BT_LEAD_IN_MS), "lead-in");
 }
 
 static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_per_sample, snd_pcm_uframes_t *period_size_out) {
@@ -1822,15 +1943,40 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 		snd_pcm_uframes_t buffer_frames = 0;
 		snd_pcm_hw_params_get_buffer_size(hw_params, &buffer_frames);
 
+		// Except over Bluetooth. There the full buffer (some 740 ms at 44.1
+		// kHz) is heard as a wait before every track, seek and unpause, on top
+		// of the transport being taken back and the headphones' own buffering.
+		// And the reason for it is not there: bluealsa is not a card whose DMA
+		// turns a starved stream into EIO; its ring running dry only stops its
+		// IO thread, and the write after it gets -EPIPE. So the stream starts
+		// after BT_START_PERIODS periods, and the decoder, faster than real
+		// time, builds the rest of the reserve while the first of them plays.
+		snd_pcm_uframes_t start_frames = buffer_frames;
+		bool bt_pcm = pcm_is_bluetooth(pcm_handle);
+		if (bt_pcm && buffer_frames > 0) {
+			long periods_cfg = config_get_int("bluetooth", "start_periods", BT_START_PERIODS);
+			if (periods_cfg > 0 && (snd_pcm_uframes_t)periods_cfg * period_size < buffer_frames) {
+				start_frames = (snd_pcm_uframes_t)periods_cfg * period_size;
+			}
+		}
+
 		snd_pcm_sw_params_t *sw_params;
 		snd_pcm_sw_params_alloca(&sw_params);
 		if (snd_pcm_sw_params_current(pcm_handle, sw_params) >= 0) {
 			snd_pcm_sw_params_set_avail_min(pcm_handle, sw_params, period_size);
-			// Start threshold = the whole buffer (see above).
-			if (buffer_frames > 0) {
-				snd_pcm_sw_params_set_start_threshold(pcm_handle, sw_params, buffer_frames);
+			// Start threshold = the whole buffer, or a few periods over
+			// Bluetooth (see above).
+			if (start_frames > 0) {
+				snd_pcm_sw_params_set_start_threshold(pcm_handle, sw_params, start_frames);
 			}
 			snd_pcm_sw_params(pcm_handle, sw_params);
+		}
+		if (bt_pcm && start_frames != buffer_frames) {
+			fprintf(stderr, "audio: Bluetooth stream starts after %lu of %lu frames\n", (unsigned long)start_frames,
+					(unsigned long)buffer_frames);
+		}
+		if (bt_pcm) {
+			bt_write_lead_in(pcm_handle, hw_params, buffer_frames);
 		}
 	}
 
@@ -2601,6 +2747,21 @@ static void pcm_write_start_silence(snd_pcm_t *pcm) {
 	}
 }
 
+// Hands what was just written to the level meter (levelmeter.h), stamped with
+// how long it waits in the output before it is heard. Only while the meter is
+// up, and never for DSD, whose words are packed bits and not levels.
+static void level_tap(snd_pcm_t *pcm, const void *buf, size_t frames, int channels, int rate, int bits) {
+	if (stream_dsd_multiple > 0 || rate <= 0) {
+		return;
+	}
+	snd_pcm_sframes_t waiting = 0;
+	unsigned latency_ms = 0;
+	if (pcm && snd_pcm_delay(pcm, &waiting) == 0 && waiting > 0) {
+		latency_ms = (unsigned)((long long)waiting * 1000 / rate);
+	}
+	levelmeter_feed(buf, frames, channels, rate, bits, latency_ms);
+}
+
 static snd_pcm_sframes_t pcm_write_recover(snd_pcm_t **pcm, const void *buf, snd_pcm_uframes_t frames, int channels,
 										   int rate, int bits, snd_pcm_uframes_t *period) {
 	for (int attempt = 0; attempt < 8; attempt++) {
@@ -2656,6 +2817,9 @@ static snd_pcm_sframes_t pcm_write_recover(snd_pcm_t **pcm, const void *buf, snd
 			written = snd_pcm_writei(*pcm, buf, frames);
 		}
 		if (written >= 0) {
+			if (levelmeter_wanted()) {
+				level_tap(*pcm, buf, (size_t)written, channels, rate, bits);
+			}
 			playback_wrote(*pcm, (snd_pcm_uframes_t)written);
 			return written;
 		}
@@ -3356,8 +3520,15 @@ static void play_wav_file(const char *filepath) {
 	// Gapless, on the same conditions as the decoded path.
 	bool keep_open = pcm_handle && gapless_enabled && played_to_the_end && !is_paused &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
-	if (keep_open) {
+	bool switch_hold = !keep_open && !played_to_the_end && bt_hold_for_switch(pcm_handle, is_paused, false);
+	if (keep_open || switch_hold) {
 		gapless_hold(pcm_handle, info.channels, info.sample_rate, info.out_bits, period_size);
+		if (switch_hold) {
+			pthread_mutex_lock(&held_lock);
+			held_after_switch = true; // only silence queued: dropped, not drained, if not taken
+			pthread_mutex_unlock(&held_lock);
+		}
+		keep_open = true;
 		pcm_handle = NULL;
 	}
 
@@ -4267,8 +4438,15 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// Over Bluetooth only while the handle is live: see bt_hold_usable().
 	bool keep_open = pcm_handle && gapless_enabled && played_to_the_end && !is_paused && !passthrough &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
-	if (keep_open) {
+	bool switch_hold = !keep_open && !played_to_the_end && bt_hold_for_switch(pcm_handle, is_paused, passthrough);
+	if (keep_open || switch_hold) {
 		gapless_hold(pcm_handle, channels, out_rate, out_bits, period_size);
+		if (switch_hold) {
+			pthread_mutex_lock(&held_lock);
+			held_after_switch = true; // only silence queued: dropped, not drained, if not taken
+			pthread_mutex_unlock(&held_lock);
+		}
+		keep_open = true;
 		pcm_handle = NULL;
 	}
 

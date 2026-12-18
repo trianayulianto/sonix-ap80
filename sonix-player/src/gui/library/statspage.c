@@ -64,7 +64,8 @@ static bool year_focus_pending;
 static uint32_t last_refresh, session_checked, art_checked;
 static lv_timer_t *tick_timer;
 static const char *const period_tags[] = {"stats_week", "stats_month", "stats_year", "stats_all"};
-static const char *const kind_tags[] = {"stats_top_artists", "stats_top_albums", "stats_top_tracks"};
+static const char *const kind_tags[] = {"stats_top_artists", "stats_top_albums", "stats_top_tracks",
+                                        "stats_top_genres"};
 static pthread_mutex_t result_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct {
 	unsigned ticket, revision;
@@ -252,6 +253,9 @@ static void row_clicked(lv_event_t *e) {
 		medialist_open_artist(entry->value);
 	else if (r->kind == STATS_ALBUMS && entry->value[0])
 		medialist_open(entry->title, LIBRARY_LIST_TRACKS, LIBRARY_FILTER_ALBUM, entry->value);
+	else if (r->kind == STATS_GENRES && entry->value[0])
+		medialist_open(entry->title, medialist_album_view() ? LIBRARY_LIST_ALBUMS : LIBRARY_LIST_TRACKS,
+		               LIBRARY_FILTER_GENRE, entry->value);
 	else {
 		const char *paths[] = {entry->path}, *names[] = {entry->title};
 		medialist_open_paths(entry->title, paths, names, NULL, 1, NULL);
@@ -274,7 +278,8 @@ static void bind_row(int slot, int kind, int index, lv_obj_t *parent, int y) {
 	lv_obj_set_hidden(r->box, false);
 	lv_label_set_text_fmt(r->rank, "%d", index + 1);
 	lv_label_set_text(r->title, entry->title[0] ? entry->title : tr("stats_unknown"));
-	if (kind == STATS_ARTISTS)
+	// An artist: the tracks of it played; a genre: all its tracks in the library.
+	if (kind == STATS_ARTISTS || kind == STATS_GENRES)
 		lv_label_set_text_fmt(r->subtitle, tr(entry->tracks == 1 ? "stats_one_track" : "stats_tracks_count"),
 		                      entry->tracks);
 	else
@@ -321,7 +326,7 @@ static void paint_rows(void) {
 	for (int k = 0; k < STATS_KINDS; k++)
 		for (int i = 0; i < 3; i++)
 			bind_row(k * 3 + i, k, i, bodies[0], section_rows[k] + i * ROW_PITCH);
-	for (int i = 9; i < STATS_ROWS; i++) {
+	for (int i = STATS_KINDS * 3; i < STATS_ROWS; i++) {
 		release_row(i);
 		lv_obj_set_hidden(rows[i].box, true);
 	}

@@ -130,6 +130,8 @@ bool btstack_connect_a2dp(const char *address, int timeout_ms);
 // The other direction: a phone or a computer's A2DP source, streaming to this
 // device, on a link that is already up.
 bool btstack_connect_a2dp_source(const char *address, int timeout_ms);
+// Drops the A2DP sink profile only, leaving the link and the other profiles up.
+bool btstack_disconnect_a2dp(const char *address);
 
 bool btstack_disconnect(const char *address);
 bool btstack_trust(const char *address, bool on);

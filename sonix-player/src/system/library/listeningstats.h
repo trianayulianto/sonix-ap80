@@ -13,11 +13,11 @@
 #define LISTENING_STATS_BUCKETS 31
 #define LISTENING_STATS_YEAR_DAYS 366
 typedef enum { STATS_WEEK, STATS_MONTH, STATS_YEAR, STATS_ALL } stats_period_t;
-typedef enum { STATS_ARTISTS, STATS_ALBUMS, STATS_TRACKS, STATS_KINDS } stats_kind_t;
+typedef enum { STATS_ARTISTS, STATS_ALBUMS, STATS_TRACKS, STATS_GENRES, STATS_KINDS } stats_kind_t;
 typedef struct {
 	char title[256], artist[256], value[768], path[512];
 	long long plays;
-	int tracks;
+	int tracks; // played in the period; for a genre, all its tracks in the library
 } stats_rank_t;
 typedef struct {
 	bool available;

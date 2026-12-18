@@ -11,6 +11,7 @@
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/library/medialist.h"
+#include "src/gui/nowplaying/cover.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
@@ -21,6 +22,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/library/library.h"
 #include "src/system/library/metadata.h"
+#include "src/system/library/coverchoice.h"
 #include "src/system/library/musicbrainz.h"
 #include "src/system/library/tagfix.h"
 #include "src/system/net/wifi.h"
@@ -31,6 +33,9 @@ lv_obj_t *tagsearch_screen;
 #define ROW_HEIGHT 92
 #define ROW_RADIUS 12
 #define APPLY_W 230
+#define COVER_ONLY_W 150
+#define COVER_PREVIEW 220 // the picture of the release on its preview
+#define COVER_FETCH 1200  // the size saved to the card
 #define APPLY_H 64
 // An album bigger than this is a folder of everything, not a record.
 #define MAX_LOCAL 300
@@ -50,6 +55,15 @@ static lv_obj_t *list;		   // the releases
 static lv_obj_t *preview;	   // what one of them would make of the tracks
 static lv_obj_t *preview_text; // inside `preview`
 static lv_obj_t *apply_bar;	   // Apply, under the preview
+static lv_obj_t *apply_btn;
+static lv_obj_t *cover_only_btn; // saves the cover alone, beside Apply
+static lv_obj_t *preview_cover;		 // the release's front cover, on top of the preview
+static lv_obj_t *preview_cover_note; // or why there is none
+// The front cover of the release on the preview, from the Cover Art Archive:
+// the file as it came (what is saved) and the picture shown.
+static char *cover_jpeg;
+static size_t cover_len;
+static cover_image_t cover_pic;
 
 static local_t *locals;
 static int local_count;
@@ -72,6 +86,8 @@ static bool opened_from_player;
 static char album_before[256];
 static char album_file[1024];
 static lv_timer_t *retag_timer;
+static gui_config_t *page_cfg;
+static int page_pad(void) { return page_cfg ? page_cfg->padding : 16; }
 
 // ---------------------------------------------------------------------------
 // matching the files to the release's tracks
@@ -234,6 +250,15 @@ static void show_preview(void) {
 
 	previewing = true;
 	lv_label_set_text(title_label, r->title[0] ? r->title : tr("tags_results"));
+	lv_image_set_src(preview_cover, NULL);
+	if (cover_pic.pixels) {
+		lv_image_set_src(preview_cover, &cover_pic.dsc);
+	}
+	lv_obj_set_hidden(preview_cover, !cover_pic.pixels);
+	lv_label_set_text(preview_cover_note, tr("tags_cover_none"));
+	lv_obj_set_hidden(preview_cover_note, cover_pic.pixels != NULL);
+	lv_obj_set_hidden(cover_only_btn, !cover_jpeg);
+	lv_obj_align(apply_btn, cover_jpeg ? LV_ALIGN_RIGHT_MID : LV_ALIGN_CENTER, cover_jpeg ? -page_pad() : 0, 0);
 	lv_label_set_text(preview_text, text);
 	free(text);
 	lv_obj_scroll_to_y(preview, 0, LV_ANIM_OFF);
@@ -244,6 +269,16 @@ static void show_preview(void) {
 
 static bool query_open(void);
 static void query_hide(void);
+
+static void cover_forget(void) {
+	if (preview_cover) {
+		lv_image_set_src(preview_cover, NULL);
+	}
+	cover_free(&cover_pic);
+	free(cover_jpeg);
+	cover_jpeg = NULL;
+	cover_len = 0;
+}
 
 static bool back_guard(void) {
 	if (query_open()) {
@@ -333,11 +368,37 @@ static void apply_cb(lv_event_t *e) {
 		return;
 	}
 	library_retag_files(paths, local_count);
+	// The release's cover with its tags, when it has one.
+	bool cover_saved = cover_jpeg && coverchoice_save(paths, local_count, cover_jpeg, cover_len);
 	free(paths);
 	retag_watch();
 	show_list();
 	back_btn_cb(NULL); // back into the player
-	toast_success("tags_saved");
+	if (cover_saved) {
+		player_refresh_now_playing();
+	}
+	toast_success(cover_saved ? "tags_saved_with_cover" : "tags_saved");
+}
+
+static void cover_only_cb(lv_event_t *e) {
+	(void)e;
+	if (switcher_back_drag_active() || !previewing || !cover_jpeg) {
+		return;
+	}
+	const char **paths = local_paths();
+	if (!paths) {
+		return;
+	}
+	bool saved = coverchoice_save(paths, local_count, cover_jpeg, cover_len);
+	free(paths);
+	if (!saved) {
+		toast_error("tags_cover_not_saved");
+		return;
+	}
+	show_list();
+	back_btn_cb(NULL);
+	player_refresh_now_playing();
+	toast_success("tags_cover_saved");
 }
 
 static void restore_cb(lv_event_t *e) {
@@ -356,6 +417,10 @@ static void restore_cb(lv_event_t *e) {
 	bool removed = tagfix_remove_many(paths, local_count);
 	if (removed) {
 		library_retag_files(paths, local_count);
+	}
+	if (coverchoice_remove(paths, local_count)) {
+		removed = true;
+		player_refresh_now_playing();
 	}
 	free(paths);
 	if (!removed) {
@@ -390,7 +455,17 @@ typedef struct {
 	char id[40];
 	mb_result_t result;
 	mb_release_full_t release;
+	char *jpeg; // the release's front cover, or NULL
+	size_t jpeg_len;
+	cover_image_t pic; // it, made small for the preview
 } lookup_job_t;
+
+static void lookup_job_free(lookup_job_t *job) {
+	musicbrainz_release_free(&job->release);
+	free(job->jpeg);
+	cover_free(&job->pic);
+	free(job);
+}
 
 static void search_error(mb_result_t result) {
 	toast_error(result == MB_NETWORK ? "tags_network" : result == MB_NO_TAGS ? "tags_no_album" : "tags_not_found");
@@ -473,7 +548,7 @@ static void *search_worker(void *arg) {
 		snprintf(l->title, sizeof(l->title), "%s", tags->title);
 		l->track = tags->track_number;
 		l->disc = tags->disc_number;
-		job->has_fixes |= tagfix_has(l->path);
+		job->has_fixes |= tagfix_has(l->path) || coverchoice_epoch(l->path) != 0;
 		free(tags);
 	}
 	if (!job->ask) {
@@ -497,22 +572,37 @@ static void lookup_done(void *arg) {
 		if (job->result != MB_OK) {
 			search_error(job->result);
 		}
-		musicbrainz_release_free(&job->release);
-		free(job);
+		lookup_job_free(job);
 		return;
 	}
 	musicbrainz_release_free(&picked);
 	picked = job->release;
-	free(job);
+	memset(&job->release, 0, sizeof(job->release));
+	cover_forget();
+	cover_jpeg = job->jpeg;
+	cover_len = job->jpeg_len;
+	cover_pic = job->pic;
+	cover_pic.dsc.data = cover_pic.pixels;
+	job->jpeg = NULL;
+	memset(&job->pic, 0, sizeof(job->pic));
+	lookup_job_free(job);
 	show_preview();
 }
 
 static void *lookup_worker(void *arg) {
 	lookup_job_t *job = arg;
 	job->result = musicbrainz_release(job->id, &job->release);
+	if (job->result == MB_OK &&
+		musicbrainz_cover(job->id, COVER_FETCH, &job->jpeg, &job->jpeg_len) == MB_OK) {
+		if (!cover_load_image_memory(job->jpeg, job->jpeg_len, COVER_PREVIEW, COVER_PREVIEW, COVER_FIT_CONTAIN,
+									 &job->pic)) {
+			free(job->jpeg); // not a picture that can be shown: not one to save either
+			job->jpeg = NULL;
+			job->jpeg_len = 0;
+		}
+	}
 	if (!gui_post(lookup_done, job)) {
-		musicbrainz_release_free(&job->release);
-		free(job);
+		lookup_job_free(job);
 	}
 	return NULL;
 }
@@ -773,7 +863,6 @@ static void add_query_row(void) {
 // the query layer: album and artist typed by hand
 // ---------------------------------------------------------------------------
 
-static gui_config_t *page_cfg;
 static lv_obj_t *query_layer;
 static lv_obj_t *album_field;
 static lv_obj_t *artist_field;
@@ -958,6 +1047,7 @@ static void unloaded_cb(lv_event_t *e) {
 	releases = NULL;
 	release_count = 0;
 	musicbrainz_release_free(&picked);
+	cover_forget();
 	free(match);
 	match = NULL;
 	free(locals);
@@ -1002,6 +1092,25 @@ void tagsearch_init(gui_config_t *cfg) {
 	lv_obj_set_event_bubble(preview, true);
 	switcher_attach_back_gesture(preview);
 
+	lv_obj_set_flex_flow(preview, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(preview, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_row(preview, 10, 0);
+
+	preview_cover = lv_image_create(preview);
+	lv_obj_set_size(preview_cover, COVER_PREVIEW, COVER_PREVIEW);
+	lv_image_set_inner_align(preview_cover, LV_IMAGE_ALIGN_CENTER);
+	lv_obj_set_style_radius(preview_cover, 10, 0);
+	lv_obj_set_style_clip_corner(preview_cover, true, 0);
+	lv_obj_set_hidden(preview_cover, true);
+
+	preview_cover_note = lv_label_create(preview);
+	lv_obj_set_width(preview_cover_note, lv_pct(100));
+	lv_obj_add_style(preview_cover_note, &theme_style_text, 0);
+	lv_obj_set_style_text_font(preview_cover_note, &font_ui_20, 0);
+	lv_obj_set_style_text_opa(preview_cover_note, LV_OPA_60, 0);
+	lv_label_set_text(preview_cover_note, "");
+	lv_obj_set_hidden(preview_cover_note, true);
+
 	preview_text = lv_label_create(preview);
 	lv_label_set_long_mode(preview_text, LV_LABEL_LONG_WRAP);
 	lv_obj_set_width(preview_text, lv_pct(100));
@@ -1016,8 +1125,29 @@ void tagsearch_init(gui_config_t *cfg) {
 	lv_obj_align(apply_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
 	lv_obj_set_scrollable(apply_bar, false);
 
+	// The cover alone, left of Apply (which saves it too).
+	cover_only_btn = lv_btn_create(apply_bar);
+	lv_obj_set_size(cover_only_btn, COVER_ONLY_W, APPLY_H);
+	lv_obj_align(cover_only_btn, LV_ALIGN_LEFT_MID, cfg->padding, 0);
+	lv_obj_add_style(cover_only_btn, &theme_style_card, 0);
+	lv_obj_add_style(cover_only_btn, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_radius(cover_only_btn, LV_RADIUS_CIRCLE, 0);
+	lv_obj_set_style_border_width(cover_only_btn, 0, 0);
+	lv_obj_set_style_shadow_width(cover_only_btn, 0, 0);
+	lv_obj_add_event_cb(cover_only_btn, cover_only_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_t *cover_only_label = lv_label_create(cover_only_btn);
+	lv_label_set_text(cover_only_label, tr("tags_cover_only"));
+	lv_obj_add_style(cover_only_label, &theme_style_text, 0);
+	lv_obj_set_style_text_font(cover_only_label, &font_ui_22, 0);
+	lv_obj_center(cover_only_label);
+	lv_obj_set_hidden(cover_only_btn, true);
+
 	lv_obj_t *apply = lv_btn_create(apply_bar);
-	lv_obj_set_size(apply, APPLY_W, APPLY_H);
+	apply_btn = apply;
+	lv_obj_set_size(apply, cfg->screen_width - 3 * cfg->padding - COVER_ONLY_W > APPLY_W
+							   ? APPLY_W
+							   : cfg->screen_width - 3 * cfg->padding - COVER_ONLY_W,
+					APPLY_H);
 	lv_obj_center(apply);
 	lv_obj_add_style(apply, &theme_style_card, 0);
 	lv_obj_add_style(apply, &theme_style_accent_bg, 0);

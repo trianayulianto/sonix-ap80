@@ -56,6 +56,7 @@
 #include "src/system/core/logging.h"
 #include "src/system/library/playlists.h"
 #include "src/system/device/usb.h"
+#include "src/system/device/fatcheck.h"
 #include "src/system/device/power.h"
 #include "src/system/device/screenshot.h"
 #include "src/system/device/sysserver.h"
@@ -1156,6 +1157,9 @@ static void log_open_on_card(void) {
 	closedir(proc);
 }
 
+static bool dirty_flag_ours;
+static bool fat32_set_flag(const char *device, bool dirty);
+
 void storage_release_for_shutdown(void) {
 	if (!g_storage_cfg || !g_storage_cfg->manage_mount) {
 		return;
@@ -1181,10 +1185,16 @@ void storage_release_for_shutdown(void) {
 	// nothing to be open for writing.
 	if (umount(sd_root) == 0) {
 		printf("storage: card unmounted for the power-off\n");
+		if (dirty_flag_ours && sd_device_used[0] && fat32_set_flag(sd_device_used, false)) {
+			printf("storage: dirty flag lowered for the power-off\n");
+		}
 	} else {
 		int busy = errno;
 		if (mount(NULL, sd_root, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0) {
 			printf("storage: card busy (%s), remounted read-only for the power-off\n", strerror(busy));
+			if (dirty_flag_ours && sd_device_used[0] && fat32_set_flag(sd_device_used, false)) {
+				printf("storage: dirty flag lowered for the power-off\n");
+			}
 		} else {
 			int err = errno;
 			// Still writable, so the log goes back onto it and says why.
@@ -1198,6 +1208,294 @@ void storage_release_for_shutdown(void) {
 	}
 
 	pthread_mutex_unlock(&card_lock);
+}
+
+// ---------------------------------------------------------------------------
+// Checking the card from Settings
+//
+// This player runs from the card it checks, so the card cannot be unmounted:
+// it is remounted read-only for the check instead. The kernel refuses that
+// while any file is open for writing, or deleted but still open, which is
+// exactly the state in which clusters that look lost might still be in use.
+// With the mount read-only, fatcheck reads the card through the same page
+// cache the filesystem uses, frees lost clusters when that is all that is
+// wrong, and the card is made writable again.
+// ---------------------------------------------------------------------------
+
+#define FAT32_STATE_OFFSET 0x41
+#define FAT_STATE_DIRTY_BIT 0x01
+#define FAT_BYTES_PER_SECTOR_OFFSET 11
+#define FAT_RESERVED_SECTORS_OFFSET 14
+#define FAT32_BACKUP_SECTOR_OFFSET 50
+
+static bool check_active;
+static bool check_last_unclean;
+// Set when the volume-dirty flag was raised by this player after a check:
+// the kernel leaves a flag it found raised at mount alone for the rest of that
+// mount, so lowering it after a clean check also means raising it again while
+// the card is writable, and lowering it once more at power-off.
+static bool dirty_flag_ours;
+
+bool storage_check_active(void) { return check_active; }
+bool storage_check_found_unclean(void) { return check_last_unclean; }
+
+static unsigned le16_of(const unsigned char *p) { return (unsigned)p[0] | (unsigned)p[1] << 8; }
+
+static bool fat32_boot_ok(const unsigned char *sector) {
+	return sector[510] == 0x55 && sector[511] == 0xAA && memcmp(sector + 82, "FAT32", 5) == 0;
+}
+
+// Reads the first sector. True for a FAT32 card; `dirty` says whether its
+// volume-dirty flag is up.
+static bool fat32_read_state(const char *device, unsigned char boot[512], bool *dirty) {
+	int fd = open(device, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	bool got = pread(fd, boot, 512, 0) == 512;
+	close(fd);
+	if (!got || !fat32_boot_ok(boot)) {
+		return false;
+	}
+	*dirty = (boot[FAT32_STATE_OFFSET] & FAT_STATE_DIRTY_BIT) != 0;
+	return true;
+}
+
+static bool fat32_set_flag_at(int fd, off_t offset, bool dirty) {
+	unsigned char sector[512];
+	if (pread(fd, sector, sizeof(sector), offset) != (ssize_t)sizeof(sector) || !fat32_boot_ok(sector)) {
+		return false;
+	}
+	unsigned char was = sector[FAT32_STATE_OFFSET];
+	if (dirty) {
+		sector[FAT32_STATE_OFFSET] |= FAT_STATE_DIRTY_BIT;
+	} else {
+		sector[FAT32_STATE_OFFSET] &= (unsigned char)~FAT_STATE_DIRTY_BIT;
+	}
+	if (sector[FAT32_STATE_OFFSET] == was) {
+		return true;
+	}
+	return pwrite(fd, sector, sizeof(sector), offset) == (ssize_t)sizeof(sector);
+}
+
+// Raises or lowers the volume-dirty flag of a FAT32 card, in the boot sector
+// and in its backup copy. Only that one bit is ever changed.
+static bool fat32_set_flag(const char *device, bool dirty) {
+	unsigned char boot[512];
+	bool was_dirty;
+	if (!fat32_read_state(device, boot, &was_dirty)) {
+		return false;
+	}
+	int fd = open(device, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		fprintf(stderr, "storage: cannot open %s to change its dirty flag: %s\n", device, strerror(errno));
+		return false;
+	}
+	bool ok = fat32_set_flag_at(fd, 0, dirty);
+	unsigned sector_bytes = le16_of(boot + FAT_BYTES_PER_SECTOR_OFFSET);
+	unsigned spare = le16_of(boot + FAT32_BACKUP_SECTOR_OFFSET);
+	bool sane_size = sector_bytes == 512 || sector_bytes == 1024 || sector_bytes == 2048 || sector_bytes == 4096;
+	if (ok && sane_size && spare > 0 && spare < le16_of(boot + FAT_RESERVED_SECTORS_OFFSET)) {
+		fat32_set_flag_at(fd, (off_t)spare * (off_t)sector_bytes, dirty);
+	}
+	if (ok && fsync(fd) != 0) {
+		ok = false;
+	}
+	close(fd);
+	return ok;
+}
+
+bool storage_card_fstype(char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	char wanted[PATH_MAX];
+	if (!sd_root[0] || !realpath(sd_root, wanted)) {
+		return false;
+	}
+	FILE *f = fopen("/proc/mounts", "r");
+	if (!f) {
+		return false;
+	}
+	char device[256], point[PATH_MAX], type[64];
+	bool found = false;
+	while (fscanf(f, "%255s %4095s %63s %*[^\n]", device, point, type) == 3) {
+		if (strcmp(point, wanted) == 0) {
+			snprintf(out, out_size, "%s", type);
+			found = true;
+		}
+	}
+	fclose(f);
+	return found;
+}
+
+bool storage_check_supported(void) {
+#ifdef HOST_BUILD
+	// The simulator's card is a folder on the developer's disk: the row only
+	// shows there for a look at the page.
+	return getenv("SONIX_TEST_CARD_CHECK") != NULL;
+#else
+	char type[64];
+	return sd_device_used[0] && storage_card_fstype(type, sizeof(type)) &&
+		   (strcmp(type, "vfat") == 0 || strcmp(type, "exfat") == 0);
+#endif
+}
+
+static bool count_tree(char *path, size_t path_size, int depth, long *files, long *folders) {
+	if (depth > 64) {
+		return false;
+	}
+	DIR *d = opendir(path);
+	if (!d) {
+		return false;
+	}
+	size_t len = strlen(path);
+	bool ok = true;
+	struct dirent *entry;
+	while (ok && (entry = readdir(d)) != NULL) {
+		if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+			continue;
+		}
+		if ((size_t)snprintf(path + len, path_size - len, "/%s", entry->d_name) >= path_size - len) {
+			ok = false;
+			break;
+		}
+		bool is_dir = entry->d_type == DT_DIR;
+		if (entry->d_type == DT_UNKNOWN) {
+			struct stat st;
+			if (lstat(path, &st) != 0) {
+				ok = false;
+				break;
+			}
+			is_dir = S_ISDIR(st.st_mode);
+		}
+		if (is_dir) {
+			(*folders)++;
+			ok = count_tree(path, path_size, depth + 1, files, folders);
+		} else {
+			(*files)++;
+		}
+	}
+	path[len] = '\0';
+	closedir(d);
+	return ok;
+}
+
+static bool remount_writable(void) {
+	for (int attempt = 0; attempt < 10; attempt++) {
+		if (attempt) {
+			usleep(300 * 1000);
+		}
+		if (mount(NULL, sd_root, NULL, MS_REMOUNT, NULL) == 0 && mount_is_writable(sd_root)) {
+			return true;
+		}
+	}
+	fprintf(stderr, "storage: %s stays read-only after the check: %s\n", sd_root, strerror(errno));
+	return false;
+}
+
+storage_check_result_t storage_check_card(bool repair, uint64_t *lost_bytes) {
+	if (lost_bytes) {
+		*lost_bytes = 0;
+	}
+	if (!storage_check_supported()) {
+		return STORAGE_CHECK_UNSUPPORTED;
+	}
+	pthread_mutex_lock(&card_lock);
+	if (card_released || usb_storage_active() || !card_attached || !sd_root[0] || !is_mounted(sd_root) ||
+		!mount_is_alive(sd_root) || !sd_device_used[0]) {
+		pthread_mutex_unlock(&card_lock);
+		return STORAGE_CHECK_NO_CARD;
+	}
+	check_active = true;
+	char device[sizeof(sd_device_used)];
+	snprintf(device, sizeof(device), "%s", sd_device_used);
+	bool was_writable = mount_is_writable(sd_root);
+	printf("storage: checking %s (mounted on %s, %s)%s\n", device, sd_root, was_writable ? "read-write" : "read-only",
+		   repair ? ", freeing lost clusters" : "");
+
+	card_databases_detach();
+	cover_set_cache_dir(NULL);
+	radio_store_close();
+	sync();
+
+	long files = 0, folders = 0;
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "%s", sd_root);
+	bool counted = count_tree(path, sizeof(path), 0, &files, &folders);
+
+	if (mount(NULL, sd_root, NULL, MS_REMOUNT | MS_RDONLY, NULL) != 0) {
+		int busy = errno;
+		fprintf(stderr, "storage: the card is in use (%s); not checked\n", strerror(busy));
+		log_open_on_card();
+		card_databases_attach(sd_root);
+		check_active = false;
+		pthread_mutex_unlock(&card_lock);
+		return STORAGE_CHECK_BUSY;
+	}
+	sync();
+
+	// With the card read-only, a FAT32 flag still up is one the last mount
+	// found and kept: the card was not put away cleanly before this start.
+	unsigned char boot[512];
+	bool fat32 = false, dirty = false;
+	fat32 = fat32_read_state(device, boot, &dirty);
+	check_last_unclean = fat32 && dirty;
+
+	fatcheck_result_t found;
+	bool ran = fatcheck_run(device, repair && counted, true, counted ? files : -1, counted ? folders : -1, &found);
+	bool whole = ran && (found.status == FATCHECK_CLEAN || (found.status == FATCHECK_LOST && found.repaired));
+	bool lowered = false;
+	if (whole && fat32 && dirty) {
+		lowered = fat32_set_flag(device, false);
+		if (lowered) {
+			check_last_unclean = false;
+			printf("storage: the card checked clean; its dirty flag is lowered\n");
+		}
+	}
+	sync();
+
+	bool writable = remount_writable();
+	sd_writable = writable;
+	if (writable && fat32) {
+		// A mount that found the flag raised never touches it again, so the
+		// card is marked in use the way a fresh mount would mark it, and the
+		// flag is lowered again when the card is put away for the power-off.
+		bool now_dirty = false;
+		unsigned char again[512];
+		if (fat32_read_state(device, again, &now_dirty) && !now_dirty && fat32_set_flag(device, true)) {
+			dirty_flag_ours = true;
+		}
+	}
+	card_databases_attach(sd_root);
+	check_active = false;
+	pthread_mutex_unlock(&card_lock);
+
+	printf("storage: check of %s: %u files in %u folders (the card showed %ld in %ld), %u lost clusters (%llu "
+		   "bytes)%s%s%s%s\n",
+		   device, (unsigned)found.files, (unsigned)found.folders, counted ? files : -1L, counted ? folders : -1L,
+		   (unsigned)found.lost_clusters, (unsigned long long)found.lost_bytes, found.repaired ? ", freed" : "",
+		   lowered ? ", dirty flag lowered" : "", found.problem[0] ? " -- " : "", found.problem);
+	if (lost_bytes) {
+		*lost_bytes = found.lost_bytes;
+	}
+	if (!writable) {
+		return STORAGE_CHECK_READ_ONLY;
+	}
+	switch (found.status) {
+	case FATCHECK_CLEAN:
+		return STORAGE_CHECK_CLEAN;
+	case FATCHECK_LOST:
+		return found.repaired ? STORAGE_CHECK_REPAIRED : STORAGE_CHECK_LOST;
+	case FATCHECK_DAMAGED:
+	case FATCHECK_MISMATCH:
+		return STORAGE_CHECK_DAMAGED;
+	case FATCHECK_UNSUPPORTED:
+		return STORAGE_CHECK_UNSUPPORTED;
+	default:
+		return STORAGE_CHECK_FAILED;
+	}
 }
 
 static void *card_supervisor_thread(void *arg) {

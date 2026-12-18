@@ -205,6 +205,15 @@ void power_shutdown(void);
 // charger_run() -- and this is the only place that knows them.
 void power_set_charging_allowed(bool allowed);
 
+// Whether the automatic power-off is switched on.
+bool power_auto_off_enabled(void);
+
+// The power-off timer, as on a phone: the device switches off `minutes` from
+// now, playing or not. 0 cancels it. It is not kept across a restart.
+void power_off_timer_start(uint32_t minutes);
+// Seconds until it fires, 0 when it is not set.
+uint32_t power_off_timer_remaining_s(void);
+
 // Powers the device off after `minutes` with no input and nothing playing.
 void power_set_auto_off(bool enabled, uint32_t minutes);
 
